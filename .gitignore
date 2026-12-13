@@ -1,0 +1,6 @@
+external/
+Games/
+
+/target
+/crates/yuno-web/pkg/
+/web/pkg/

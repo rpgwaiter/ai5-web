@@ -1,0 +1,11 @@
+//! Platform-independent core of the ai5-sdl2 engine, ported to Rust.
+//!
+//! This crate must not depend on browser APIs so it can be tested natively.
+//! Game-specific data (YU-NO and friends) is loaded from the user's own files.
+
+pub mod arc;
+pub mod config;
+pub mod lzss;
+
+pub use arc::{Archive, ArcError, Compression, Entry};
+pub use config::{Config, ConfigError};

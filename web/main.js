@@ -1,12 +1,9 @@
-// YU-NO Web Renderer - Simple framebuffer display
-// Loads Rust engine from wasm and draws output to canvas
+// YU-NO Web Renderer - Loads Rust engine from wasm and draws output to canvas
+// Port of ai5-sdl2 engine for browser
 
-// Import the wasm module using WebAssembly
 async function loadWasm() {
   const bytes = await fetch('./pkg/yuno_web_bg.wasm').then(r => r.arrayBuffer());
   const { instance } = await WebAssembly.instantiate(bytes);
-  
-  // The engine exports: run_script, get_framebuffer_size
   
   return instance;
 }
@@ -26,7 +23,7 @@ function createCanvas() {
   return { canvas, ctx };
 }
 
-// Draw raw pixel buffer to canvas (BGRA from Rust)
+// Draw raw pixel buffer to canvas (RGBA from Rust)
 function drawBuffer(buffer) {
   if (!buffer || buffer.length === 0) {
     const canvas = document.getElementById('game-canvas');
@@ -73,19 +70,43 @@ async function init() {
   try {
     console.log('Loading YU-NO wasm engine...');
     
-    // For now, just create a canvas with black screen
+    // Load the WASM instance
+    const instance = await loadWasm();
+    
+    // Create canvas
     const { canvas } = createCanvas();
     document.body.appendChild(canvas);
     
-    drawBuffer([]);
-    
     status.textContent = 'YU-NO Engine loaded. Canvas ready.';
     console.log('Game canvas: 320x240');
+    console.log('WASM instance:', instance);
     
-    // TODO: Later we'll call engine functions like:
-    // await instance.exports.run_script("START.MES");
-    // const framebuffer = new Uint32Array(instance.exports.get_framebuffer());
-    // drawBuffer(framebuffer);
+    // The engine exports functions like:
+    // - run_script(mes_path) -> Uint8Array (BGRA pixels as u32)
+    // - get_framebuffer_size() -> usize
+    
+    // Try to call the WASM function to execute the title screen script
+    try {
+      console.log('Calling run_script("mes://START.MES")...');
+      const framebuffer = instance.exports.run_script("mes://START.MES");
+      
+      console.log('Script executed successfully!');
+      console.log('Framebuffer type:', ArrayBuffer.isView(framebuffer) ? 'ArrayBuffer' : typeof framebuffer);
+      
+      // If we got back a Uint8Array (Vec<u8>), draw it
+      if (framebuffer instanceof Uint8Array) {
+        console.log('Drawing framebuffer with', framebuffer.length, 'bytes');
+        drawBuffer(framebuffer);
+        status.textContent = 'Title screen rendered!';
+      } else {
+        // If it's a different type, log for debugging
+        console.warn('Unexpected return type:', typeof framebuffer);
+      }
+      
+    } catch (err) {
+      console.error('Script execution error:', err);
+      status.textContent = 'Error: Script execution failed - ' + err.message;
+    }
     
   } catch (err) {
     console.error('Init error:', err);
@@ -95,4 +116,3 @@ async function init() {
 
 // Initialize when DOM is ready
 document.addEventListener('DOMContentLoaded', init);
-

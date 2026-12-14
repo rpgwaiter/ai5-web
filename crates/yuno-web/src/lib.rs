@@ -7,17 +7,17 @@
 use wasm_bindgen::prelude::*;
 use ai5_core::{Vm, ArcReader};
 
-/// Execute a MES script by path and return the framebuffer as u32 array (BGRA).
+/// Execute a MES script by path and return the framebuffer as Vec<u8> (BGRA u32 pixels).
 #[wasm_bindgen]
-pub fn run_script(path: &str) -> Result<JsValue, JsValue> {
+pub fn run_script(path: &str) -> Result<Vec<u8>, String> {
     // For the title screen, we use "START.MES" from YU-NO
     let arc_path = match path.strip_prefix("mes://") {
         Some(p) => p,
-        None => return Err(JsValue::from_str(format!(
+        None => return Err(format!(
             "Invalid MES path. Use 'mes://<path>' format."
-        ).as_str())),
+        )),
     };
-    
+
     // Try to read from the arc file
     match ArcReader::read_from_file(arc_path) {
         Ok(entries) => {
@@ -27,61 +27,43 @@ pub fn run_script(path: &str) -> Result<JsValue, JsValue> {
             }) {
                 if let Ok(mut reader) = mes_data.data() {
                     let mut buffer = vec![0u8; reader.size() as usize];
-                    reader.read(&mut buffer[..]).unwrap();
-                    
+                    if let Err(_) = reader.read(&mut buffer[..]) {
+                        return Err("Failed to read MES data".to_string());
+                    }
+
                     // Parse the MES file
                     match ai5_core::mes::parse_mes(&buffer) {
                         Ok(statements) => {
-                            // Create VM and execute
+                            // Create VM and execute all statements
                             let mut vm = Vm::new(statements);
-                            
-                            // Execute all statements (simplified - full implementation would handle jumps)
+
                             loop {
                                 if vm.pc >= vm.statements.len() {
                                     break;
                                 }
-                                
-                                match vm.execute_statement(&vm.statements[vm.pc]) {
+
+                                match vm.execute(&vm.statements[vm.pc]) {
                                     Ok(_) => {}
                                     Err(e) => {
                                         eprintln!("VM error: {:?}", e);
                                     }
                                 }
                             }
-                            
-                            // Return the framebuffer as typed array
+
+                            // Return the framebuffer as BGRA u32 pixels
                             let fb = vm.graphics.pixel_data();
-                            
-                            // Convert BGRA to RGBA for canvas (swap R and B)
-                            let rgba_size = fb.len() * 4;
-                            let data = wasm_bindgen::convert::JsValue::from_serde(&serde_wasm_bindgen::JsValue::from({
-                                let bytes: Vec<u8> = fb.iter()
-                                    .flat_map(|pixel| {
-                                        // BGRA to RGBA conversion
-                                        let bgra = *pixel as u32;
-                                        vec![
-                                            ((bgra >> 16) & 0xFF) as u8,  // R
-                                            ((bgra >> 8) & 0xFF) as u8,    // G
-                                            (bgra & 0xFF) as u8,          // B
-                                            ((bgra >> 24) & 0xFF) as u8, // A
-                                        ]
-                                    })
-                                    .collect();
-                                bytes
-                            }));
-                            
-                            Ok(data)
+                            Ok(fb.iter().copied().collect())
                         }
-                        Err(e) => Err(JsValue::from_str(&format!("MES parse error: {:?}", e))),
+                        Err(e) => return Err(format!("MES parse error: {}", e)),
                     }
                 } else {
-                    Err(JsValue::from_str("Failed to read MES data"))
+                    return Err("Failed to read MES data".to_string());
                 }
             } else {
-                Err(JsValue::from_str("No .mes file found in archive"))
+                return Err("No .mes file found in archive".to_string());
             }
         }
-        Err(e) => Err(JsValue::from_str(&format!("Archive read error: {:?}", e))),
+        Err(e) => return Err(format!("Archive read error: {}", e)),
     }
 }
 
@@ -89,5 +71,5 @@ pub fn run_script(path: &str) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn get_framebuffer_size() -> usize {
     // 320x240 pixels * 4 bytes per pixel = 307200 bytes
-    320 * 240 * 4
+    ai5_core::graphics::SCREEN_WIDTH as usize * ai5_core::graphics::SCREEN_HEIGHT as usize * 4
 }

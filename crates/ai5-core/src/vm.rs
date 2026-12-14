@@ -530,7 +530,7 @@ impl Vm {
     }
 
     /// Evaluate an expression and return its result.
-    fn eval_expr(&self, expr: &Expr) -> Result<u32, VmError> {
+    pub fn eval_expr(&self, expr: &Expr) -> Result<u32, VmError> {
         match expr {
             Expr::Imm(v) => Ok(*v as u32),
             Expr::Imm16(v) => Ok(*v as u32),

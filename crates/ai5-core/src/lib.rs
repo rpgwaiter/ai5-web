@@ -12,5 +12,5 @@ pub mod lzss;
 
 pub use arc::{Archive, ArcError, Compression, Entry};
 pub use config::{Config, ConfigError};
-pub use mes::{MesError, Expr, BinOp};
+pub use mes::{MesError, Expr, BinOp, Statement};
 pub use vm::{Vm, VmError};

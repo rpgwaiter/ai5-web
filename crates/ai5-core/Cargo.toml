@@ -5,4 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+yuno = []  # Enable tests using real YU-NO game files
+
 [dependencies]

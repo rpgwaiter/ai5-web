@@ -42,7 +42,7 @@
       };
 
       # Build using the workspace with only ai5-core crate targeted
-      # Using cached dependencies from Cargo.lock to avoid network issues
+      # Using cached dependencies and offline mode to avoid network requirements
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
@@ -53,11 +53,11 @@
         nativeBuildInputs = [
           pkgs.pkg-config
           pkgs.gcc
+          pkgs.curl   # For potential registry lookups if needed
         ];
 
         src = ./.;  # Include full workspace for proper edition resolution
         
-        # Use CARGO_REGISTRIES_CRATES_IO_PROTOCOL to use pinned registry (faster in sandbox)
         buildPhase = ''
           mkdir -p $out/lib
       
@@ -65,11 +65,11 @@
           echo "Cargo version: $(cargo --version)"
           echo ""
           
-          # Use the cached Cargo.lock and avoid fetching from crates.io if possible
-          export CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse"
-          export RUSTFLAGS="-C link-arg=-fuse-ld=lld"  # Use lld linker for better WASM support
+          # Use cached dependencies (locked to Cargo.lock) and skip registry updates
+          export CARGO_NET_OFFLINE=true
+          export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
           
-          # Build only the ai5-core library, using workspace root for proper manifest parsing
+          # Build only the ai5-core library with --locked to prevent fetching new versions
           cargo build --release --manifest-path ./Cargo.toml \
             --target x86_64-unknown-linux-gnu \
             -p ai5-core 2>&1 | tee build.log

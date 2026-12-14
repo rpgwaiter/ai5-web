@@ -41,14 +41,17 @@
         '';
       };
 
-      # Simple package providing source reference and Cargo.lock for dependency resolution
+      # Use rustup from nixpkgs for building
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [];
+        buildInputs = [
+          pkgs.rustup  # Rust toolchain manager with cargo
+        ];
         
         nativeBuildInputs = [
-          pkgs.makeWrapper
+          pkgs.gcc
+          pkgs.pkg-config
         ];
 
         src = ./.;
@@ -56,10 +59,9 @@
         buildPhase = ''
           mkdir -p $out/lib
       
-          # Add cargo from profile to PATH for the build
-          export PATH="$PATH:/home/robots/.cargo/bin"
+          export PATH="$PATH:${(pkgs.rustup)/bin}"
           
-          echo "Building ai5-core with cargo..."
+          echo "Building ai5-core with cargo from rustup..."
           cargo build --release --manifest-path ./Cargo.toml \
             --target x86_64-unknown-linux-gnu \
             -p ai5-core 2>&1 | tee build.log || true

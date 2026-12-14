@@ -41,14 +41,14 @@
         '';
       };
 
-      # Build using pkgs.rustup which provides cargo bundled with it
-      rustup = pkgs.rustup;
+      # Get the path to rustup's cargo binary
+      cargoPath = "${pkgs.rustup}/bin/cargo";
       
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
         buildInputs = [
-          rustup
+          pkgs.rustup
         ];
         
         nativeBuildInputs = [
@@ -61,8 +61,8 @@
         buildPhase = ''
           mkdir -p $out/lib
       
-          # Add cargo from rustup to PATH
-          export PATH="$PATH:${(pkgs.rustup)/bin}"
+          # Add cargo from rustup to PATH using its path
+          export PATH="$PATH:${cargoPath}"
       
           echo "Building ai5-core with cargo..."
           cargo build --release --manifest-path ./Cargo.toml \

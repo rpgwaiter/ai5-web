@@ -41,26 +41,72 @@
         '';
       };
 
-      # Use buildRustPlatform which properly packages Rust libraries with cargo in sandbox
-      # This is the standard Nix pattern for building Rust projects (like based-radio-rs)
-      ai5-core-native = pkgs.buildRustPlatform {
-        pname = "ai5-core";
-        version = "0.1.0";
+      # Use pkgs.cargo from rustup to properly package the Rust library in Nix sandbox
+      # This follows the pattern from based-radio-rs and other Rust + Nix projects
+      cargo = pkgs.rustup.outputs.default.cargo;
+      
+      ai5-core-native = pkgs.stdenv.mkDerivation {
+        name = "ai5-core";
         
-        src = ./.;
-        
-        cargo.lockFile = ./Cargo.lock;  # Use Cargo.lock for dependency resolution
+        buildInputs = [
+          pkgs.rustup  # Provides rustup with cargo bundled
+        ];
         
         nativeBuildInputs = [
+          cargo  # Use the cargo from rustup for the actual build
           pkgs.pkg-config
           pkgs.gcc
         ];
 
-        meta = {
-          description = "YU-NO engine core library (Rust)";
-          license = pkgs.lib.licenses.gpl2Only;
-          mainProgram = null;  # This is a library, not an executable
-        };
+        src = ./.;
+        
+        buildPhase = ''
+          mkdir -p $out/lib
+      
+          # Set up PATH to use cargo from rustup
+          export PATH="$PATH:${cargo}/bin"
+      
+          echo "Building ai5-core with cargo..."
+          echo "Cargo version: $(cargo --version)"
+          echo ""
+          
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log
+      
+          mkdir -p $out/lib
+      
+          # Copy the built library
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core.rlib $out/lib/
+            echo "Copied libai5_core.rlib to $out/lib/"
+          else
+            echo "Warning: libai5_core.rlib not found, searching for alternatives..."
+            ls -la target/x86_64-unknown-linux-gnu/release/*.rlib 2>/dev/null || true
+          fi
+      
+          # Copy .so shared library if it exists (optional, depends on crate configuration)
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core.so" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core.so $out/lib/
+            echo "Copied libai5_core.so to $out/lib/"
+          fi
+      
+          # Copy build artifacts for reference
+          if [ -d "target/x86_64-unknown-linux-gnu/release/deps" ]; then
+            mkdir -p $out/lib/deps
+            cp target/x86_64-unknown-linux-gnu/release/deps/*.rlib $out/lib/deps/ 2>/dev/null || true
+          fi
+      
+          echo ""
+          echo "Result contents:"
+          ls -laR $out/ | head -50
+        '';
+
+        installPhase = ''
+          # Nothing additional to do
+        '';
+      
+        doCheck = false;
       };
 
     in

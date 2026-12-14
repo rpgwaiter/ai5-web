@@ -8,6 +8,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    emsdk = nixpkgs.emsdk;
   };
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay }:
@@ -42,10 +43,22 @@
             pkgs.binaryen
             pkgs.pkg-config
             pkgs.python3
+            emsdk
           ];
 
           shellHook = ''
             echo "yuno-web dev shell: $(rustc --version)"
+            # Set Emscripten environment variables
+            export EM_CACHE="$HOME/.emsdk/cache"
+            export EMSDK=$(dirname $EMSDK)
+            # Initialize and activate latest emsdk
+            if [ -d "$EMSDK" ]; then
+              source "$EMSDK/emsdk_env.sh" || true
+              emsdk update latest || true
+              emsdk install latest || true
+              emsdk activate latest || true
+              export PATH="$EMSDK/upstream/emscripten/bin:$PATH"
+            fi
           '';
         };
       });

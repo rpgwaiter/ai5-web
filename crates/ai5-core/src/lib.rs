@@ -5,7 +5,11 @@
 
 pub mod arc;
 pub mod config;
+pub mod mes;
+pub mod vm;
 pub mod lzss;
 
 pub use arc::{Archive, ArcError, Compression, Entry};
 pub use config::{Config, ConfigError};
+pub use mes::{MesError, Expr, BinOp};
+pub use vm::{Vm, VmError};

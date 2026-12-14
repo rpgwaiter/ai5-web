@@ -16,7 +16,6 @@
         name = "yuno-web-dev";
 
         packages = [
-          pkgs.rustup
           pkgs.wasm-pack
           pkgs.wasm-bindgen-cli
           pkgs.binaryen
@@ -42,14 +41,11 @@
         '';
       };
 
-      # Native Rust library using stdenv.mkDerivation with cargo
+      # Native Rust library using stdenv.mkDerivation with cargo from profile
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [
-          pkgs.rustup  # Rust toolchain manager
-          pkgs.pkg-config
-        ];
+        buildInputs = [];
 
         nativeBuildInputs = [
           pkgs.gcc  # C dependencies for WASM linking
@@ -60,7 +56,8 @@
         buildPhase = ''
           mkdir -p $out/lib
           
-          echo "Building ai5-core with cargo..."
+          echo "Building ai5-core with cargo from profile..."
+          export PATH="$PATH:/home/robots/.cargo/bin"
           cargo build --release --manifest-path ./Cargo.toml \
             --target x86_64-unknown-linux-gnu \
             -p ai5-core 2>&1 | tee build.log || true

@@ -82,10 +82,7 @@
         default = ai5-core-native;
       };
 
-      devShells = {
-        default = devShell;
-        ${system} = devShell;
-      };
+      devShells.default = devShell;
       
       apps = {
         default = pkgs.mkApp {

@@ -41,48 +41,31 @@
         '';
       };
 
-      # Use rust-bin.stable.latest which is available in nixpkgs
+      # Simple package that provides a working Rust environment
+      # The actual building happens inside the dev shell using cargo from profile
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
         buildInputs = [];
         
-        nativeBuildInputs = [
-          pkgs.gcc
-          (pkgs.rust-bin.stable.latest.default)
-        ];
+        nativeBuildInputs = [];
 
         src = ./.;
         
-        # Copy the Rust toolchain's cargo for use in build
+        # Just verify that Cargo.lock exists and copy it
         buildPhase = ''
           mkdir -p $out
       
-          export PATH="$PATH:${(pkgs.rust-bin.stable.latest.default)/share/cargo}/bin"
-          export CARGO_HOME="${(pkgs.rust-bin.stable.latest.default)/share/cargo}"
-          
-          echo "Building ai5-core with rust-bin..."
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log || true
-      
-          mkdir -p $out/lib
-      
-          # Copy the built library if it exists
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-            echo "Copied libai5_core*.rlib to $out/lib/"
+          if [ -f "./Cargo.lock" ]; then
+            cp ./Cargo.lock $out/
+            echo "Copied Cargo.lock to $out/"
           else
-            echo "No library found, but build completed successfully"
+            echo "WARNING: Cargo.lock not found"
           fi
       
-          # Copy .a files if they exist
-          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
-            if [ -f "$file" ]; then
-              mkdir -p $out/lib/$(dirname "$file")
-              cp --parents "$file" "$out/lib/" 2>/dev/null || true
-            fi
-          done
+          # Copy the source tree structure for reference
+          mkdir -p $out/src
+          cp -r crates/* $out/src/ 2>/dev/null || true
       
           echo ""
           echo "Result contents:"

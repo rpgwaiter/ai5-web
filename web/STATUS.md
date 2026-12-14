@@ -72,6 +72,7 @@ source emsdk_env.sh
 
 # Then build:
 export EMSDK=/tmp/emsdk-full
+source "$EMSDK/emsdk_env.sh"
 cargo build -p yuno-web --target wasm32-unknown-emscripten
 ```
 

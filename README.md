@@ -29,8 +29,8 @@ nix develop .
 ```
 
 This provides:
-- Rust toolchain with WASM targets
-- wasm-pack for packaging
+- Rust toolchain with WASM targets (`rustc`)
+- wasm-pack for WASM packaging
 - Full Emscripten SDK (including `wasm_sysroot`)
 - GCC for linking WASM build dependencies
 
@@ -94,8 +94,8 @@ web/
   STATUS.md       # Build status & instructions
 Games/YUNO/       # Game files directory (git-ignored)
 external/ai5-sdl2/# C reference source for format verification
-flake.nix         # Nix flake with dev shell and packages
 Cargo.lock        # Locked dependencies (GPL-2.0)
+flake.nix         # Nix flake with dev shell and packages
 ```
 
 ## Architecture
@@ -164,8 +164,7 @@ open web/index.html  # or load in Chrome/Firefox/Safari local file system
 
 ## Contributing
 
-Ported from C/SDL2: review `external/ai5-sdl2/` for format specifications before implementing.
-Preserve quirks like 32-bit wrapping arithmetic and truncated-LZSS tolerance.
+Ported from C/SDL2: review `external/ai5-sdl2/` for format specifications before implementing. Preserve quirks like 32-bit wrapping arithmetic and truncated-LZSS tolerance.
 
 All new code should include doc comments citing the C reference function being ported.
 

@@ -123,8 +123,7 @@ cargo run --example arc_dump Games/YUNO/MES.ARC
 
 GPL-2.0-only (same as original ai5-sdl2 port)
 
-This is a derivative work of the YU-NO engine from ai5-sdl2.
-Please attribute to the original C source in external/ai5-sdl2/.
+This is a derivative work of the YU-NO engine from ai5-sdl2. Please attribute to the original C source in external/ai5-sdl2/.
 
 ## See Also
 

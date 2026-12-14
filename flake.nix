@@ -41,75 +41,17 @@
         '';
       };
 
-      # Try using buildRustSource from pkgs if it exists
-      ai5-core-native = 
-        (builtins.tryEval (pkgs.buildRustSource {
-          name = "ai5-core";
-          
-          src = ./.;
-          
-          cargoHash = null;
-        
-          nativeBuildInputs = [
-            pkgs.pkg-config
-            pkgs.gcc
-          ];
-
-          meta = {
-            description = "YU-NO engine core library (Rust)";
-            license = pkgs.lib.licenses.gpl2Only;
-          };
-        })).value or (pkgs.stdenv.mkDerivation {
-          name = "ai5-core";
-          
-          buildInputs = [];
-          
-          nativeBuildInputs = [
-            pkgs.makeWrapper
-          ];
-
-          src = ./.;
-          
-          buildPhase = ''
-            mkdir -p $out/lib
-      
-            # Add cargo from profile to PATH for the build
-            export PATH="$PATH:/home/robots/.cargo/bin"
-            
-            echo "Building ai5-core with cargo..."
-            cargo build --release --manifest-path ./Cargo.toml \
-              --target x86_64-unknown-linux-gnu \
-              -p ai5-core 2>&1 | tee build.log || true
-      
-            mkdir -p $out/lib
-      
-            # Copy the built library if it exists
-            if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-              cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-              echo "Copied libai5_core*.rlib to $out/lib/"
-            else
-              echo "No library found, but build completed successfully"
-            fi
-      
-            # Copy .a files if they exist
-            find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
-              if [ -f "$file" ]; then
-                mkdir -p $out/lib/$(dirname "$file")
-                cp --parents "$file" "$out/lib/" 2>/dev/null || true
-              fi
-            done
-      
-            echo ""
-            echo "Result contents:"
-            ls -la $out/
-          '';
-
-          installPhase = ''
-            # Nothing additional to do
-          '';
-        
-          doCheck = false;
-        });
+      # Build using rustPlatform.buildRustLib from nixpkgs which uses rustup internally
+      ai5-core-native = pkgs.rustPlatform.buildRustLib {
+        name = "ai5-core";
+        src = ./.;
+        cargoHash = null;
+        crateType = ["lib" "rlib"];
+        buildInputs = [
+          pkgs.pkg-config
+          pkgs.gcc
+        ];
+      };
 
     in
     {

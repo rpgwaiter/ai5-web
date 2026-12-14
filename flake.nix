@@ -48,7 +48,6 @@
         
         buildInputs = [
           pkgs.cargo  # Use cargo directly for building
-          pkgs.sshconnect  # For registry authentication if needed
         ];
         
         nativeBuildInputs = [

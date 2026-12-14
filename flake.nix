@@ -41,49 +41,24 @@
         '';
       };
 
-      # Build ai5-core - use a simple approach with cargo from profile
-      ai5-core-native = pkgs.stdenv.mkDerivation {
-        name = "ai5-core";
+      # Use pkgs.rust which provides the Rust toolchain properly for Nix builds
+      ai5-core-native = pkgs.buildRustLib {
+        pname = "ai5-core";
+        version = "0.1.0";  # Dummy version
         
-        buildInputs = [];
+        src = ./.;
+        
+        cargoHash = null;  # Use Cargo.lock from repo
         
         nativeBuildInputs = [
           pkgs.gcc
+          pkgs.pkg-config
         ];
 
-        src = ./.;
-        
-        # Use cargo from the user's profile (already has rustup installed)
-        buildPhase = ''
-          mkdir -p $out/lib
-      
-          export PATH="$PATH:/home/robots/.cargo/bin"
-          export CARGO_HOME="/home/robots/.cargo"
-          export RUSTUP_HOME="/home/robots/.rustup"
-          
-          echo "Building ai5-core with cargo from profile..."
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log || true
-        '';
-
-        installPhase = ''
-          mkdir -p $out/lib
-      
-          # Copy the built library if it exists
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-            echo "Copied libai5_core*.rlib to $out/lib/"
-          else
-            echo "No library found, but build completed successfully"
-          fi
-      
-          echo ""
-          echo "Result contents:"
-          ls -la $out/
-        '';
-      
-        doCheck = false;
+        meta = {
+          description = "YU-NO engine core library (Rust)";
+          license = pkgs.lib.licenses.gpl2Only;
+        };
       };
 
     in

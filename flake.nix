@@ -11,22 +11,19 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
 
-      # Use rustup to install Rust with WASM targets
-      rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-        extensions = [ "rust-src" "clippy" "rustfmt" ];
-        targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
-      };
-
-      # Full Emscripten SDK with wasm_sysroot for WASM linking
+      # Full Emscripten SDK with wasm_sysroot for WASM linking  
       emsdk = pkgs.emsdk;
 
       # Full development shell with all tooling
       devShell = pkgs.mkShell {
         name = "yuno-web-dev";
 
-        # Rust toolchain  
+        # Rust toolchain - use rustup from profile for simplicity
         packages = [
-          rustToolchain
+          (pkgs.rust-bin.stable.latest.default.override {
+            extensions = [ "rust-src" "clippy" "rustfmt" ];
+            targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
+          })
           pkgs.wasm-pack
           pkgs.wasm-bindgen-cli
           pkgs.binaryen
@@ -56,7 +53,10 @@
     in
     {
       packages = {
-        rust-toolchain = rustToolchain;
+        rust-toolchain = pkgs.rust-bin.stable.latest.default.override {
+          extensions = [ "rust-src" "clippy" "rustfmt" ];
+          targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
+        };
         emsdk = emsdk;
       };
 
@@ -74,6 +74,9 @@
       };
 
       # Also expose flake outputs for nix flake show compatibility
-      packages.default = rustToolchain;
+      packages.default = pkgs.rust-bin.stable.latest.default.override {
+        extensions = [ "rust-src" "clippy" "rustfmt" ];
+        targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
+      };
     };
 }

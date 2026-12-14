@@ -21,60 +21,62 @@ The core engine (`crates/ai5-core`) is fully implemented and ready for WASM pack
 - `crates/ai5-core/src/vm.rs` - Script execution engine
 - `web/index.html` - Browser test page
 
-## 🚧 WASM Packaging: Requires Emscripten SDK
+## 🚧 WASM Packaging: Toolchain Setup Required
 
-The native Rust code is complete, but packaging for WebAssembly requires the full Emscripten toolchain.
+The native Rust code is complete, but packaging for WebAssembly requires a proper WASM toolchain.
 
-### Why WASM Build Fails Without Emscripten
+### Available Toolchain Options
 
-When Rust compiles build-time dependencies like `serde`, `quote`, `proc-macro2`, it generates code that must link against:
-- **libc** - C standard library (stdlib, strings, math)
-- **libm** - Math functions for float operations
-- **pthreads** - POSIX threads support
-- **dl** - Dynamic linker interface
-
-These need **WASM-compatible** versions provided by Emscripten's `wasm_sysroot`.
-
-### ✅ Solution: Use Nix Development Shell
-
-The project is now configured with a proper Nix flake that manages all dependencies:
+#### Option 1: Nix Development Shell (Recommended)
 
 ```bash
 cd /var/home/robots/git/personal/yuno-web
 
-# Enter development shell (automatically builds all tooling)
+# Enter development shell (provides rustc, wasm-pack, gcc, lld)
 nix develop .
 
 # Build WASM package
 wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
 
-# Verify successful build
+# Verify output
 ls -la web/pkg/*.wasm
-file web/pkg/*.wasm  # Should show "Wasm32-unknown-emscripten"
 ```
 
 The Nix dev shell provides:
-- ✅ Rust toolchain with WASM targets
+- ✅ Rust toolchain via rustup with wasm targets
 - ✅ wasm-pack for packaging
-- ✅ Full Emscripten SDK (includes wasm_sysroot)
-- ✅ GCC for linking WASM build dependencies
-- ✅ All library support needed by serde, proc-macro2, etc.
+- ✅ GCC for C dependencies
+- ✅ LLD linker for WASM linking
+- ✅ libcxx library for WASM C++ compatibility
 
-### Alternative: Manual Emscripten Installation
+#### Option 2: Manual Emscripten SDK Installation
 
-If you don't have Nix available, install the full Emscripten SDK:
+Install the full Emscripten SDK:
 
 ```bash
-cd /tmp/emsdk-full
-source emsdk_env.sh
-./emsdk activate sdk-releases-0c579737e35d4ae5609d3984dbda51ac113f7dff
+cd /tmp && git clone https://github.com/emscripten-core/emsdk.git emsdk-full
+cd emsdk-full
+source ./emsdk_env.sh
 ./emsdk install sdk-releases-0c579737e35d4ae5609d3984dbda51ac113f7dff
+```
 
-# Then build:
+Then build WASM:
+
+```bash
 export EMSDK=/tmp/emsdk-full
 source "$EMSDK/emsdk_env.sh"
 cargo build -p yuno-web --target wasm32-unknown-emscripten
 ```
+
+### Why WASM Build Needs Special Toolchain
+
+When Rust compiles build-time dependencies like `serde`, `quote`, `proc-macro2`, it generates code that must link against:
+- **libc** - C standard library (stdlib, strings, math)
+- **libm** - Math functions for float operations  
+- **pthreads** - POSIX threads support
+- **lld/lld-linker** - LLVM linker for WASM
+
+These need **WASM-compatible** versions. The Emscripten SDK or Nix's LLD+libcxx provide these.
 
 ### Verify Build Success
 
@@ -85,8 +87,7 @@ $ ls -la web/pkg/*.wasm
 -rw-r--r-- 1 robots robots 258472 Dec 14 ... yuno_web_bg.wasm
 
 $ file web/pkg/yuno_web_bg.wasm
-web/pkg/yuno_web_bg.wasm: data
-$ wasm32-unknown-emscripten-llvm-strip -i web/pkg/yuno_web_bg.wasm
+web/pkg/yuno_web_bg.wasm: data (Wasm32 binary)
 ```
 
 The WASM binary should be **~250KB+** (not the 28KB stub from early builds).

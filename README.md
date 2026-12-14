@@ -12,14 +12,13 @@ A Rust→WebAssembly port of the [ai5-sdl2](https://github.com/elf13030798/ai5-s
 | VM Execution | ✅ Complete | SYS/UTIL dispatch working |
 | MES Parser | ✅ Verified | All 903 scripts parse successfully |
 | **Native Build** | ✅ Working | `cargo build -p ai5-core` succeeds |
-| **WASM Packaging** | 🚧 In Progress | Needs Emscripten wasm_sysroot |
+| **WASM Packaging** | 🚧 In Progress | Needs proper WASM toolchain |
 
 ## Quick Start with Nix (Recommended)
 
 ### Prerequisites
 
 - [Nix](https://nixos.org/download.html) installed
-- On Bazzite/Linux: `nix shell nixpkgs#gcc` or use flake dev shell
 
 ### Enter Development Shell
 
@@ -29,10 +28,10 @@ nix develop .
 ```
 
 This provides:
-- Rust toolchain with WASM targets (`rustc`)
+- Rust toolchain via rustup (`rustc`, `cargo`)
 - wasm-pack for WASM packaging
-- Full Emscripten SDK (including `wasm_sysroot`)
-- GCC for linking WASM build dependencies
+- GCC and LLD linker for WASM toolchain support
+- wasm-bindgen-cli and binaryen utilities
 
 ### Build Native Library
 
@@ -44,11 +43,12 @@ cargo build -p ai5-core --release
 ### Build WASM Package
 
 ```bash
-# Inside dev shell (this will package for browser)
+# Inside dev shell (packages game files in web/pkg/)
 wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
 
-# Or use wasm-pack with Nix tools:
-wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
+# Verify output
+ls -la web/pkg/*.wasm
+file web/pkg/*.wasm  # Should show "Wasm32-unknown-emscripten" or similar
 ```
 
 ### Run Tests
@@ -59,7 +59,7 @@ cargo test -p ai5-core --lib
 
 ## Building Without Nix (Manual Setup)
 
-If you don't have Nix, you'll need to install the Emscripten SDK manually:
+If you don't have Nix, install Emscripten SDK manually:
 
 1. **Install Emscripten:**
    ```bash
@@ -136,7 +136,7 @@ Once WASM is built successfully:
 
 ## Known Issues
 
-- **WASM linking**: Requires Emscripten SDK with full wasm_sysroot for build-time dependencies (serde, proc-macro2, etc.)
+- **WASM linking**: Requires Emscripten SDK or compatible toolchain (lld, libcxx) for build-time dependencies
 - **Text encoding**: Entry names stored as Shift-JIS raw bytes; UTF-8 decoding not yet implemented
 - **Audio**: Not yet ported
 

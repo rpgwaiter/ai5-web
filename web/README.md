@@ -6,7 +6,7 @@
 ✅ **Graphics Module** - 320×240 RGBA framebuffer with text rendering  
 ✅ **Font Rasterization** - Bitmap font support with line wrapping  
 ✅ **GP8 Decoder** - Background image loading ready  
-⚠️ **WASM Packaging** - Requires Emscripten SDK (provided by Nix dev shell)  
+⚠️ **WASM Packaging** - Requires proper WASM toolchain (lld, libcxx)  
 
 ## Quick Build Commands
 
@@ -14,6 +14,8 @@
 
 ```bash
 cd /var/home/robots/git/personal/yuno-web
+
+# Enter dev shell (provides rustc, wasm-pack, gcc, lld)
 nix develop .
 
 # Build WASM package
@@ -41,6 +43,7 @@ export EMSDK=/tmp/emsdk-full
 source "$EMSDK/emsdk_env.sh"
 cargo build -p yuno-web --target wasm32-unknown-emscripten
 # Copy to web/pkg if needed
+cp target/wasm32-unknown-emscripten/release/*.wasm ../../web/pkg/
 ```
 
 ## Testing the Build

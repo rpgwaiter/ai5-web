@@ -11,7 +11,7 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
 
-      # Rust toolchain with WASM target support  
+      # Use rustup to install Rust with WASM targets
       rustToolchain = pkgs.rust-bin.stable.latest.default.override {
         extensions = [ "rust-src" "clippy" "rustfmt" ];
         targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
@@ -72,5 +72,8 @@
           description = "Enter the YU-NO engine development shell";
         };
       };
+
+      # Also expose flake outputs for nix flake show compatibility
+      packages.default = rustToolchain;
     };
 }

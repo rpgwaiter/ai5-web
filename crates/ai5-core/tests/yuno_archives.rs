@@ -61,3 +61,28 @@ fn mes_archive_scripts_parse() {
     }
     assert!(failures.is_empty(), "{} of {} scripts failed:\n{}", failures.len(), names.len(), failures.join("\n"));
 }
+
+#[test]
+fn bg_archive_gp8_entry_decodes() {
+    let Some(dir) = game_dir() else {
+        eprintln!("YUNO_GAME_DIR not set; skipping");
+        return;
+    };
+    let mut arc = open(&dir, "BG.ARC");
+    let index = arc
+        .entries()
+        .iter()
+        .position(|e| e.name_lossy().to_ascii_uppercase().ends_with(".GP8"))
+        .expect("BG.ARC has a .GP8 entry");
+    let name = arc.entries()[index].name_lossy();
+    // GP8 entries are stored raw: gp8::decode LZSS-decodes only the pixel tail.
+    let bytes = arc.read(index, Compression::Raw).expect("read GP8 entry");
+    let img = ai5_core::gp8::decode(&bytes).unwrap_or_else(|e| panic!("decode {name:?}: {e}"));
+    assert!(img.width > 0 && img.height > 0, "{name:?} has zero dimension");
+    assert_eq!(
+        img.pixels.len(),
+        img.width as usize * img.height as usize,
+        "{name:?} pixel buffer length"
+    );
+    assert!(img.pixels.iter().any(|&p| p != 0), "{name:?} pixel buffer is all zeros");
+}

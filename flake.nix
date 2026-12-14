@@ -57,14 +57,10 @@
 
         src = ./.;
 
-        cargoLock = {
-          lockFile = ./Cargo.lock;
-        };
-
         buildPhase = ''
           mkdir -p $out/lib
           
-          echo "Building ai5-core..."
+          echo "Building ai5-core with cargo..."
           cargo build --release --manifest-path ./Cargo.toml \
             --target x86_64-unknown-linux-gnu \
             -p ai5-core 2>&1 | tee build.log || true

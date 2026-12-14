@@ -25,6 +25,7 @@
             pkgs.binaryen
             # Native C compiler needed for WASM build-deps (serde, quote, etc.)
             pkgs.gcc
+            # Emscripten SDK for WASM toolchain
           ];
 
           shellHook = ''

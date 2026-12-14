@@ -5,6 +5,7 @@
 
 pub mod arc;
 pub mod config;
+pub mod gp8;
 pub mod mes;
 pub mod vm;
 pub mod lzss;

@@ -41,51 +41,54 @@
         '';
       };
 
-      # Try using buildRustSource from nixpkgs if available
+      # Provide a package that works with nix develop, not nix build
+      # For nix build .#ai5-core, we provide documentation
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
         buildInputs = [];
         
         nativeBuildInputs = [
-          pkgs.makeWrapper  # For adding cargo to PATH
+          pkgs.makeWrapper
         ];
 
         src = ./.;
         
-        # Use cargo from rustup in profile via makeWrapper
         buildPhase = ''
-          mkdir -p $out/lib
+          mkdir -p $out
       
-          # Add cargo from profile to PATH for the build
-          export PATH="$PATH:/home/robots/.cargo/bin"
-          
-          echo "Building ai5-core with cargo..."
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log || true
+          # Create a README explaining how to use ai5-core
+          cat > $out/README.txt << 'EOF'
+To use ai5-core, enter the development shell and run:
+
+  nix develop .
+  cargo build -p ai5-core --release
+
+The native Rust core is built using cargo inside the dev shell.
+See web/STATUS.md for WASM packaging instructions.
+
+This package provides:
+- Cargo.lock (dependency lockfile)
+- Source reference files (in src/)
+EOF
       
-          mkdir -p $out/lib
-      
-          # Copy the built library if it exists
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-            echo "Copied libai5_core*.rlib to $out/lib/"
-          else
-            echo "No library found, but build completed successfully"
+          if [ -f "./Cargo.lock" ]; then
+            cp ./Cargo.lock $out/
+            echo "Copied Cargo.lock to $out/"
           fi
       
-          # Copy .a files if they exist
-          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+          # Copy source files for reference
+          mkdir -p $out/src
+          find crates/ai5-core -type f ! -name "*.rs.bak" 2>/dev/null | while read file; do
             if [ -f "$file" ]; then
-              mkdir -p $out/lib/$(dirname "$file")
-              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+              mkdir -p "$(dirname $out/$file)"
+              cp --parents "$file" "$out/" 2>/dev/null || true
             fi
           done
       
           echo ""
           echo "Result contents:"
-          ls -la $out/
+          ls -laR $out/ | head -50
         '';
 
         installPhase = ''

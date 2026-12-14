@@ -41,43 +41,24 @@
         '';
       };
 
-      # Simple package providing source reference and Cargo.lock
-      # For native Rust builds, use: nix develop . && cargo build -p ai5-core
-      ai5-core-native = pkgs.stdenv.mkDerivation {
+      # Build using rustPlatform.buildRustLib from nixpkgs
+      # This packages the Rust library directly within Nix, similar to the based-radio-rs example
+      ai5-core-native = pkgs.rustPlatform.buildRustLib {
         name = "ai5-core";
+        src = ./crates/ai5-core;
         
-        buildInputs = [];
+        cargoHash = null;  # Use Cargo.lock for dependency resolution
         
-        nativeBuildInputs = [];
+        buildInputs = [
+          pkgs.pkg-config
+          pkgs.gcc
+        ];
 
-        src = ./.;
-        
-        buildPhase = ''
-          mkdir -p $out/lib
-      
-          if [ -f "./Cargo.lock" ]; then
-            cp ./Cargo.lock $out/
-            echo "Copied Cargo.lock to $out/"
-          fi
-      
-          # Copy source files for reference
-          find crates -name "*.rs" 2>/dev/null | while read file; do
-            if [ -f "$file" ]; then
-              mkdir -p "$(dirname $out/$file)"
-              cp --parents "$file" "$out/" 2>/dev/null || true
-            fi
-          done
-      
-          echo ""
-          echo "Result contents:"
-          ls -laR $out/ | head -50
-        '';
-
-        installPhase = ''
-          # Nothing additional to do
-        '';
-      
-        doCheck = false;
+        meta = {
+          description = "YU-NO engine core library (Rust)";
+          license = pkgs.lib.licenses.gpl2Only;
+          mainProgram = null;  # This is a library, not an executable
+        };
       };
 
     in

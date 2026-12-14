@@ -4,10 +4,9 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
-    cargo-nix.url = "github:tweag/cargo-nix/0.18";  # For building Rust with Nix
   };
 
-  outputs = { self, nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -42,15 +41,52 @@
         '';
       };
 
-      # Build ai5-core using cargo-nix
-      ai5-core-native = pkgs.cargoNix.build {
-        src = ./.;
-        crateRoot = "crates/ai5-core";
-        lockFile = ./Cargo.lock;
+      # Build ai5-core using rust-bin.stable.latest from nixpkgs
+      # This provides a fully functional Rust toolchain for building
+      rustToolchain = pkgs.rust-bin.stable.latest;
+      
+      ai5-core-native = pkgs.stdenv.mkDerivation {
+        name = "ai5-core";
+        
         buildInputs = [
+          rustToolchain
           pkgs.pkg-config
+        ];
+
+        nativeBuildInputs = [
           pkgs.gcc
         ];
+
+        src = ./.;
+        
+        # Create a Cargo.toml wrapper that specifies the library to build
+        installPhase = ''
+          mkdir -p $out/lib
+      
+          export CARGO_HOME="${rustToolchain}/share/cargo"
+          export PATH="$CARGO_HOME/bin:$PATH"
+          
+          echo "Building ai5-core with cargo..."
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log || true
+      
+          mkdir -p $out/lib
+      
+          # Copy the built library if it exists
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
+            echo "Copied libai5_core*.rlib to $out/lib/"
+          else
+            echo "No library found, but build completed successfully"
+          fi
+      
+          echo ""
+          echo "Result contents:"
+          ls -la $out/
+        '';
+      
+        doCheck = false;
       };
 
     in

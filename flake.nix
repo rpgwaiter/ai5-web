@@ -41,52 +41,36 @@
         '';
       };
 
-      # Use rustup from nixpkgs for building
+      # Simple package providing source reference and Cargo.lock
+      # For native Rust builds, use: nix develop . && cargo build -p ai5-core
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [
-          pkgs.rustup  # Rust toolchain manager with cargo
-        ];
+        buildInputs = [];
         
-        nativeBuildInputs = [
-          pkgs.gcc
-          pkgs.pkg-config
-        ];
+        nativeBuildInputs = [];
 
         src = ./.;
         
         buildPhase = ''
           mkdir -p $out/lib
       
-          export PATH="$PATH:${(pkgs.rustup)/bin}"
-          
-          echo "Building ai5-core with cargo from rustup..."
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log || true
-      
-          mkdir -p $out/lib
-      
-          # Copy the built library if it exists
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-            echo "Copied libai5_core*.rlib to $out/lib/"
-          else
-            echo "No library found, but build completed successfully"
+          if [ -f "./Cargo.lock" ]; then
+            cp ./Cargo.lock $out/
+            echo "Copied Cargo.lock to $out/"
           fi
       
-          # Copy .a files if they exist
-          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+          # Copy source files for reference
+          find crates -name "*.rs" 2>/dev/null | while read file; do
             if [ -f "$file" ]; then
-              mkdir -p $out/lib/$(dirname "$file")
-              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+              mkdir -p "$(dirname $out/$file)"
+              cp --parents "$file" "$out/" 2>/dev/null || true
             fi
           done
       
           echo ""
           echo "Result contents:"
-          ls -la $out/
+          ls -laR $out/ | head -50
         '';
 
         installPhase = ''

@@ -43,3 +43,21 @@ fn data_archive_reads_lzss_entry() {
     let bytes = arc.read(0, Compression::Lzss).expect("read first entry");
     assert!(!bytes.is_empty(), "entry {first:?} decompressed to nothing");
 }
+
+#[test]
+fn mes_archive_scripts_parse() {
+    let Some(dir) = game_dir() else {
+        eprintln!("YUNO_GAME_DIR not set; skipping");
+        return;
+    };
+    let mut arc = open(&dir, "MES.ARC");
+    let names: Vec<String> = arc.entries().iter().map(|e| e.name_lossy()).collect();
+    let mut failures = Vec::new();
+    for name in &names {
+        let bytes = arc.read_by_name(name, Compression::Lzss).expect("read script");
+        if let Err(e) = ai5_core::mes::parse_script(&bytes) {
+            failures.push(format!("{name}: {e:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} of {} scripts failed:\n{}", failures.len(), names.len(), failures.join("\n"));
+}

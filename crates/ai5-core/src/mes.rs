@@ -635,10 +635,13 @@ fn parse_expression(buffer: &mut MesBuffer) -> Result<Expr, MesError> {
                     return Err(MesError { address: buffer.index - 1, message: "Stack underflow in Mod".to_string() });
                 }
             }
-            0xE5 => Expr::Rand(match stack.pop() {
-                Some(e) => Box::new(Expr::Rand(Box::new(e))),
-                None => Box::new(Expr::Rand(Box::new(Expr::Imm(first_op)))),
-            }),
+            0xE5 => {
+                if let Some(top) = stack.pop() {
+                    Expr::Rand(Box::new(top))
+                } else {
+                    return Err(MesError { address: buffer.index - 1, message: "Stack underflow in Rand".to_string() });
+                }
+            }
             0xE6 => {
                 if let Some(rhs) = stack.pop() {
                     if let Some(lhs) = stack.pop() {
@@ -795,7 +798,17 @@ fn parse_expression(buffer: &mut MesBuffer) -> Result<Expr, MesError> {
                 }
             }
             0xF8 => Expr::Var32(buffer.read_u8()?),
-            0xFF => return Ok(stack.pop().unwrap()), // END marker
+            0xFF => {
+                // C: an END with an empty stack yields IMM 0 (NAMESELECT.MES), otherwise exactly one value.
+                return match stack.len() {
+                    1 => Ok(stack.pop().unwrap()),
+                    0 => Ok(Expr::Imm(0)),
+                    _ => Err(MesError {
+                        address: buffer.index - 1,
+                        message: "Invalid stack size at END expression".to_string(),
+                    }),
+                };
+            }
             op => {
                 // Immediate value (lower half of byte range)
                 Expr::Imm(op)
@@ -806,117 +819,113 @@ fn parse_expression(buffer: &mut MesBuffer) -> Result<Expr, MesError> {
     }
 }
 
-/// Parse a list of expressions (used for parameter lists and value assignments).
+/// Parse a list of expressions used for value assignments. Each expression is
+/// followed by a continuation byte: nonzero means another expression follows
+/// (`mes_parse_expression_list` in `libai5/src/mes/parse.c`).
 pub fn parse_expression_list(buffer: &mut MesBuffer) -> Result<Vec<Expr>, MesError> {
     let mut exprs = Vec::new();
 
-    while buffer.remaining() > 0 {
-        let first_op = buffer.peek().ok_or_else(|| MesError {
-            address: buffer.index,
-            message: "Unexpected end of script in expression list".to_string(),
-        })?;
-
-        if first_op == 0xFF {
-            break; // END marker
-        }
-
+    loop {
         exprs.push(parse_expression(buffer)?);
+        if buffer.read_u8()? == 0 {
+            break;
+        }
     }
 
     Ok(exprs)
 }
 
-/// Parse a zenkaku (full-width) text statement.
-fn parse_zenkaku_text(buffer: &mut MesBuffer) -> Result<String, MesError> {
+/// Decode one Shift-JIS character to a `String` piece, the way `mes_parse_txt`
+/// and `mes_parse_str` do: valid pairs become a character, others an `\X` escape.
+fn push_sjis_pair(result: &mut String, b1: u8, b2: u8) {
+    if SJIS_VALID(b1, b2) {
+        match char::from_u32((((b1 & 0x1F) as u32) << 12) | ((b2 & 0x3F) as u32)) {
+            Some(c) => result.push(c),
+            None => result.push_str(&format!("\\X{:02x}{:02x}", b1, b2)),
+        }
+    } else {
+        result.push_str(&format!("\\X{:02x}{:02x}", b1, b2));
+    }
+}
+
+/// Parse a zenkaku (two-byte) text statement (`mes_parse_txt` in `libai5/src/mes/parse.c`).
+/// Reads byte pairs until a zero byte, which is consumed. Returns whether it was terminated.
+fn parse_zenkaku_text(buffer: &mut MesBuffer) -> Result<(String, bool), MesError> {
     let mut result = String::new();
-    
-    while let Some(b) = buffer.peek() {
-        if mes_char_is_zenkaku(b) {
-            let b1 = b;
-            let b2 = buffer.read_u8()?;
-            
-            // Try to decode as UTF-8
-            if SJIS_VALID(b1, b2) {
-                match char::from_u32((((b1 & 0x1F) as u32) << 12) | ((b2 & 0x3F) as u32)) {
-                    Some(c) => result.push(c),
-                    None => result.push_str(&format!("\\X{:02x}{}", b1, b2)),
-                }
-            } else if b1 < 0x80 {
-                // Single-byte ASCII
-                result.push(b1 as char);
-            } else {
-                // Invalid two-byte sequence
-                result.push_str(&format!("\\X{:02x}{}", b1, b2));
-            }
-        } else if !mes_char_is_hankaku(b) {
-            return Err(MesError {
-                address: buffer.index,
-                message: format!("Invalid byte in ZENKAKU text: 0x{:02x}", b),
-            });
-        } else {
-            // Half-width character in zenkaku context - push terminator and stop
+
+    while let Some(b1) = buffer.peek() {
+        if b1 == 0 {
             buffer.read_u8()?;
-            break;
+            return Ok((result, true));
+        }
+        if !mes_char_is_zenkaku(b1) {
+            return Ok((result, false));
+        }
+        let b1 = buffer.read_u8()?;
+        let b2 = buffer.read_u8()?;
+        push_sjis_pair(&mut result, b1, b2);
+    }
+
+    Ok((result, false))
+}
+
+/// Parse a hankaku (single-byte) text statement (`mes_parse_str` in `libai5/src/mes/parse.c`).
+/// Reads bytes until a zero byte, which is consumed. Returns whether it was terminated.
+fn parse_hankaku_text(buffer: &mut MesBuffer) -> Result<(String, bool), MesError> {
+    let mut result = String::new();
+
+    while let Some(c) = buffer.peek() {
+        if c == 0 {
+            buffer.read_u8()?;
+            return Ok((result, true));
+        }
+        if !mes_char_is_hankaku(c) {
+            return Ok((result, false));
+        }
+        buffer.read_u8()?;
+        match c {
+            b'\n' => result.push_str("\\n"),
+            b'\t' => result.push_str("\\t"),
+            b'$' => result.push_str("\\$"),
+            b'\\' => result.push_str("\\\\"),
+            0x20..=0x7e => result.push(c as char),
+            _ => result.push_str(&format!("\\x{:02x}", c)),
         }
     }
 
-    Ok(result)
+    Ok((result, false))
 }
 
-/// Parse a hankaku (half-width) text statement.
-fn parse_hankaku_text(buffer: &mut MesBuffer) -> Result<String, MesError> {
-    let mut result = String::new();
-    
-    while let Some(b) = buffer.peek() {
-        if mes_char_is_hankaku(b) {
-            let b1 = b;
-            let b2 = buffer.read_u8()?;
-            
-            // Check if this is a valid Shift-JIS sequence
-            let is_valid = SJIS_VALID(b1, b2);
-            
-            if is_valid {
-                match char::from_u32((((b1 & 0x1F) as u32) << 12) | ((b2 & 0x3F) as u32)) {
-                    Some(c) => result.push(c),
-                    None => result.push_str(&format!("\\X{:02x}{}", b1, b2)),
-                }
-            } else if b1 < 0x80 {
-                // Single-byte ASCII
-                result.push(b1 as char);
-            } else {
-                // Invalid two-byte sequence
-                result.push_str(&format!("\\X{:02x}{}", b1, b2));
-            }
-        } else if !mes_char_is_zenkaku(b) {
-            return Err(MesError {
-                address: buffer.index,
-                message: format!("Invalid byte in HANKAKU text: 0x{:02x}", b),
-            });
-        } else {
-            // Full-width character in hankaku context - push terminator and stop
-            buffer.read_u8()?;
-            break;
-        }
-    }
-
-    Ok(result)
-}
-
-/// Parse a parameter list for SYS/CALL/DEF_MENU statements.
+/// Parse a parameter list for SYS/CALL/DEF_MENU statements. Each parameter has
+/// a type byte (`MES_PARAM_STRING` = 1 or `MES_PARAM_EXPRESSION` = 2) and the
+/// list ends at a zero type byte (`mes_parse_parameter_list` in
+/// `libai5/src/mes/parse.c`).
 fn parse_parameter_list(buffer: &mut MesBuffer) -> Result<Vec<Param>, MesError> {
     let mut params = Vec::new();
 
     loop {
-        let first_op = buffer.peek().ok_or_else(|| MesError {
-            address: buffer.index,
-            message: "Unexpected end of script in parameter list".to_string(),
-        })?;
-
-        if first_op == 0xFF {
-            break; // END marker
-        } else {
-            let expr = parse_expression(buffer)?;
-            params.push(Param::Expr(expr));
+        let start = buffer.index;
+        let kind = buffer.read_u8()?;
+        match kind {
+            0 => break,
+            1 => {
+                let mut bytes = Vec::new();
+                loop {
+                    let c = buffer.read_u8()?;
+                    if c == 0 {
+                        break;
+                    }
+                    bytes.push(c);
+                }
+                params.push(Param::Str(bytes));
+            }
+            2 => params.push(Param::Expr(parse_expression(buffer)?)),
+            other => {
+                return Err(MesError {
+                    address: start,
+                    message: format!("Unhandled parameter type: 0x{:02x}", other),
+                })
+            }
         }
     }
 
@@ -935,14 +944,14 @@ fn parse_statement(buffer: &mut MesBuffer, _: u8) -> Result<Statement, MesError>
 
     let stmt = match stmt_op {
         StmtOp::End => return Ok(Statement::End),
-        StmtOp::Zenkaku => Statement::Zenkaku {
-            text: parse_zenkaku_text(buffer)?,
-            terminated: true,
-        },
-        StmtOp::Hankaku => Statement::Hankaku {
-            text: parse_hankaku_text(buffer)?,
-            terminated: true,
-        },
+        StmtOp::Zenkaku => {
+            let (text, terminated) = parse_zenkaku_text(buffer)?;
+            Statement::Zenkaku { text, terminated }
+        }
+        StmtOp::Hankaku => {
+            let (text, terminated) = parse_hankaku_text(buffer)?;
+            Statement::Hankaku { text, terminated }
+        }
         StmtOp::SetFlagConst => {
             let var_no = buffer.read_u16_le()?;
             let values = parse_expression_list(buffer)?;

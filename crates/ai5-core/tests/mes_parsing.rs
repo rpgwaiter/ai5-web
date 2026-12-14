@@ -36,7 +36,7 @@ fn test_parse_jmp_statement() {
 /// Test expression parsing: immediate value.
 #[test]
 fn test_parse_expr_imm() {
-    let data = vec![0x42, 0xFF]; // Immediate 0x42, END
+    let data = vec![0x42, 0xFF, 0x00]; // Immediate 0x42, END, no further expression
     let expr = parse_expression_list(&mut ai5_core::mes::MesBuffer::new(&data)).unwrap();
     assert_eq!(expr.len(), 1);
     match &expr[0] {
@@ -48,7 +48,7 @@ fn test_parse_expr_imm() {
 /// Test expression parsing: IMM16.
 #[test]
 fn test_parse_expr_imm16() {
-    let data = vec![0xF1, 0x34, 0x12, 0xFF]; // IMM16(0x1234) in little-endian, END
+    let data = vec![0xF1, 0x34, 0x12, 0xFF, 0x00]; // IMM16(0x1234) in little-endian, END, no further expression
     let expr = parse_expression_list(&mut ai5_core::mes::MesBuffer::new(&data)).unwrap();
     assert_eq!(expr.len(), 1);
     match &expr[0] {
@@ -64,6 +64,7 @@ fn test_parse_expr_ptr() {
         0x80, 0x03,      // GET_VAR16(3): pushed as the index
         0xA0, 0x05,      // Ptr16Get16: pops index, base variable is byte 0x05
         0xFF,            // END
+        0x00,            // no further expression
     ];
 
     let expr = parse_expression_list(&mut ai5_core::mes::MesBuffer::new(&data)).unwrap();

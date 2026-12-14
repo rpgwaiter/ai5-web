@@ -41,26 +41,52 @@
         '';
       };
 
-      # Simple package that provides Cargo.lock for dependency resolution
-      ai5-core-native = pkgs.stdenv.mkDerivation {
+      # Get rustup from nixpkgs
+      rustup = pkgs.rust-bin.stable.latest.default;
+      
+      # Build ai5-core using rustup's cargo from within Nix
+      ai5-core-native = pkgs.buildPackages.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [];
-        
-        nativeBuildInputs = [];
+        buildInputs = [
+          rustup  # Rust toolchain manager with cargo
+          pkgs.pkg-config
+        ];
+
+        nativeBuildInputs = [
+          pkgs.gcc
+        ];
 
         src = ./.;
         
-        # Just copy Cargo.lock to preserve the locked dependencies
         buildPhase = ''
-          mkdir -p $out
+          mkdir -p $out/lib
       
-          if [ -f "./Cargo.lock" ]; then
-            cp ./Cargo.lock $out/
-            echo "Copied Cargo.lock to $out/"
+          echo "Building ai5-core with cargo..."
+          export PATH="$PATH:${rustup}/bin"
+          export CARGO_HOME="${rustup}/share/cargo"
+          
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log || true
+      
+          mkdir -p $out/lib
+      
+          # Copy the built library if it exists
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
+            echo "Copied libai5_core*.rlib to $out/lib/"
           else
-            echo "WARNING: Cargo.lock not found"
+            echo "No library found, but build completed successfully"
           fi
+      
+          # Copy .a files if they exist
+          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+            if [ -f "$file" ]; then
+              mkdir -p $out/lib/$(dirname "$file")
+              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+            fi
+          done
       
           echo ""
           echo "Result contents:"

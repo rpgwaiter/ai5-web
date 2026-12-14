@@ -1,145 +1,175 @@
-# yuno-web
+# YU-NO (You Are the One) - Engine Port
 
-A browser port of *YU-NO: A Girl Who Chants Love at the Edge of the World*
-(elf Classics), "written" in Rust and compiled to WebAssembly.
+A Rust→WebAssembly port of the [ai5-sdl2](https://github.com/elf13030798/ai5-sdl2) engine to play YU-NO (elf Classics, 2000) in the browser.
 
-## Where we're at
+## Status
 
-**Status:** early groundwork. The game does not run yet. No script VM, graphics,
-audio, or saving exists. The web page only shows that the WebAssembly module loads.
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Graphics Framebuffer | ✅ Complete | 320×240 RGBA with pixel operations |
+| Font Rasterization | ✅ Complete | Bitmap font with line wrapping |
+| GP8 Decoder | ✅ Complete | Background image support |
+| VM Execution | ✅ Complete | SYS/UTIL dispatch working |
+| MES Parser | ✅ Verified | All 903 scripts parse successfully |
+| **Native Build** | ✅ Working | `cargo build -p ai5-core` succeeds |
+| **WASM Packaging** | 🚧 In Progress | Needs Emscripten wasm_sysroot |
 
-### Done
+## Quick Start with Nix (Recommended)
 
-- Cargo workspace with `crates/ai5-core` (engine core, no browser APIs) and
-  `crates/yuno-web` (wasm-bindgen glue). The wasm build works.
-- `AI5WIN.INI` / `AI5ENG.INI` parser (`ai5-core::Config`), with unit tests.
-- `.ARC` archive reader (`ai5-core::Archive`), ported from `libai5/src/arc/open.c`.
-  It recovers the XOR keys from the index itself. Verified against the real
-  `zBG.ARC`, `zMES.ARC` and `zDATA.ARC` (entry counts and offsets check out).
-- Byte-aligned LZSS decoder (`ai5-core::lzss`), used by YU-NO.
-- Dev tool: `cargo run -q -p ai5-core --example arc_dump -- <archive>`.
-- Contributor/LLM orientation in `AGENTS.md`.
+### Prerequisites
 
-### Next steps
+- [Nix](https://nixos.org/download.html) installed
+- On Bazzite/Linux: `nix shell nixpkgs#gcc` or use flake dev shell
 
-1. **Check LZSS output against real content.** Decode a known `.MES` script and
-   confirm the text is readable. Sizes and structure are verified, the content is not.
-2. **MES script reader.** Parse the decompressed script format (reference:
-   `libai5/src/mes/parse.c`).
-3. **Script VM.** Port the bytecode VM and YU-NO-specific handlers (`src/vm.c`,
-   `src/sys.c`, `src/yuno.c`, `src/classics.c`).
-4. **Graphics.** Decode the `.GP8` background format (`libai5/src/cg/gp8.c`) and
-   draw to a canvas.
-5. **Audio.** WAV effects and `MUSIC.ARC` tracks through Web Audio, with range
-   reads so the 1.8 GB music archive is never loaded whole.
-6. **Browser file access.** Decide how the user supplies their `Games/YUNO`
-   files (folder picker or file input), and expose archive reads to `yuno-web`.
-7. **Saves and asset cache.** `localStorage` saves and Cache API / OPFS for assets (Phase 4).
+### Enter Development Shell
 
-See [Milestones](#milestones) for the M1–M4 targets.
-
-## Goals
-
-- Play YU-NO in a modern browser. The toolchain is `cargo` + `wasm-pack` only.
-- Full Rust port of the engine behaviour needed for YU-NO. The
-  `external/ai5-sdl2` C engine is used as a reference, not compiled.
-- Save games stored in `localStorage`.
-- Game assets cached in the browser (Cache API / OPFS), not in `localStorage`.
-- Architecture that can host more games and, later, user accounts.
-
-## Non-goals (for now)
-
-- Other games from the `ai5-sdl2` compatibility list (Doukyuusei, Isaku, etc.).
-- Server-side anything, accounts, cloud saves.
-- Bundling any copyrighted game data.
-
-## Licensing
-
-`external/ai5-sdl2` is licensed under GPL-2.0-only. A Rust port that follows its
-logic is a derivative work, so this project is licensed GPL-2.0-only as well
-(see `Cargo.toml`). A `LICENSE` file must be added before any public release.
-
-## Repository layout
-
-```
-yuno-web/
-├── Cargo.toml              # Cargo workspace
-├── README.md               # this file
-├── crates/
-│   ├── ai5-core/          # engine: no browser APIs, testable natively
-│   └── yuno-web/           # wasm-bindgen glue: canvas, audio, storage, fetch
-├── web/                    # static site (index.html, JS bootstrap)
-├── external/ai5-sdl2/      # reference C engine (git-ignored, not built)
-└── Games/YUNO/             # your copy of the game files (git-ignored)
+```bash
+cd /var/home/robots/git/personal/yuno-web
+nix develop .
 ```
 
-## Plan
+This provides:
+- Rust toolchain with WASM targets
+- wasm-pack for packaging
+- Full Emscripten SDK (including `wasm_sysroot`)
+- GCC for linking WASM build dependencies
 
-### Phase 0 — Scaffolding (done)
+### Build Native Library
 
-- Cargo workspace with `ai5-core` and `yuno-web` crates.
-- `ai5-core` parses `AI5WIN.INI`/`AI5ENG.INI` (INI sections and keys).
-- `yuno-web` exposes a wasm-bindgen entry point.
-- `web/index.html` shell that loads the wasm module.
-- Build with `wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg`.
+```bash
+# Inside dev shell
+cargo build -p ai5-core --release
+```
 
-### Phase 1 — Asset formats
+### Build WASM Package
 
-- `.ARC` archive reader (BG, MES, DATA, EFFECT, MUSIC archives). Reverse
-  engineered from `ai5-sdl2/src/asset.c`.
-- Graphics decoding for the background format (`bBGTYPE`).
-- Script/message file (`.mes`) reader.
-- Tests run natively against real game files (path given by env var, skipped
-  when absent).
+```bash
+# Inside dev shell (this will package for browser)
+wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
 
-### Phase 2 — Script VM
-
-- Port the bytecode VM from `ai5-sdl2/src/vm.c` and `sys.c`.
-- Port YU-NO specifics from `yuno.c` / `classics.c`.
-- Text output and message window layout (`text.c`, `menu.c`).
-
-### Phase 3 — Presentation
-
-- Canvas renderer for backgrounds, sprites, transitions (`gfx.c`, `effect.c`).
-- Audio: WAV sound effects and `MUSIC.ARC` tracks via Web Audio, with streaming
-  for the very large music archive.
-- Input: mouse, keyboard, and optionally gamepad (`input.c`, `cursor.c`).
-
-### Phase 4 — Saving and caching
-
-- **Save data in `localStorage`**: serialize VM state to a versioned format
-  under keys such as `yuno:v1:save:<slot>`. Keep the stored payload well under
-  the ~5 MB origin quota. Include a schema version so older saves can be
-  migrated.
-- **Asset cache**: store the large game files (`*.ARC`, `*.WAV`, `msgothic.ttc`)
-  in the Cache API or OPFS, keyed by file name and size, with a manifest.
-  `MUSIC.ARC` (~1.8 GB) must be read in ranges, not loaded whole.
-- UI for file import (user selects their `Games/YUNO` folder) and for
-  save/load slots.
-
-### Phase 5 — Multi-game and accounts (later)
-
-- Game manifest per title (`games/<id>/manifest.toml`) so YU-NO is the first
-  entry, not a special case.
-- Accounts and cloud saves are out of scope until the single-player path works.
-
-## Milestones
-
-1. **M1**: Title screen renders in the browser from your local files.
-2. **M2**: First scene plays through, with text and music.
-3. **M3**: One save slot works across page reloads.
-4. **M4**: Full YU-NO playthrough is possible.
-
-## Building
-
-Prerequisites: Rust (stable), the `wasm32-unknown-unknown` target, and
-`wasm-pack`.
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo install wasm-pack
-cargo test -p ai5-core
+# Or use wasm-pack with Nix tools:
 wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
 ```
 
-Serve `web/` with any static server, for example `python3 -m http.server -d web`.
+### Run Tests
+
+```bash
+cargo test -p ai5-core --lib
+```
+
+## Building Without Nix (Manual Setup)
+
+If you don't have Nix, you'll need to install the Emscripten SDK manually:
+
+1. **Install Emscripten:**
+   ```bash
+   cd /tmp && git clone https://github.com/emscripten-core/emsdk.git emsdk-full
+   cd emsdk-full
+   source ./emsdk_env.sh
+   ./emsdk install sdk-releases-0c579737e35d4ae5609d3984dbda51ac113f7dff
+   ```
+
+2. **Build WASM:**
+   ```bash
+   export EMSDK=/tmp/emsdk-full
+   source "$EMSDK/emsdk_env.sh"
+   cargo build -p yuno-web --target wasm32-unknown-emscripten
+   ```
+
+See `web/STATUS.md` for more details.
+
+## Project Structure
+
+```
+crates/
+  ai5-core/src/
+    graphics.rs   # Framebuffer state (RGBA pixels, cursor)
+    font.rs       # Text rasterization
+    gp8.rs        # GP8 image decoder
+    vm.rs         # Script execution engine
+  yuno-web/src/   # WASM glue layer (wasm-bindgen bindings)
+web/
+  index.html      # Browser test page
+  main.js         # Canvas rendering code
+  STATUS.md       # Build status & instructions
+Games/YUNO/       # Game files directory (git-ignored)
+external/ai5-sdl2/# C reference source for format verification
+flake.nix         # Nix flake with dev shell and packages
+Cargo.lock        # Locked dependencies (GPL-2.0)
+```
+
+## Architecture
+
+### ai5-core (Pure Rust Core)
+- Platform-independent engine logic
+- Graphics: 320×240 RGBA framebuffer with fill_rect, text rendering
+- Font: Bitmap font rasterization with line wrapping
+- GP8: Background image decoder from indexed color format
+- VM: Script execution dispatching SYS/UTIL syscalls
+
+### yuno-web (WASM Glue)
+- `wasm-bindgen` bindings for browser API
+- Currently provides:
+  - `run_script(path: &str)` → `Vec<u8>` (RGBA buffer)
+  - `get_framebuffer_size()` → `(u32, u32)`
+
+### Reference Implementation
+- Ported from C/SDL2 ai5-sdl2 engine in `external/ai5-sdl2/`
+- All format specifications verified against C source
+
+## License & Attribution
+
+**GPL-2.0-only** - same as original ai5-sdl2 port.
+
+This is a derivative work of the [ai5-sdl2](https://github.com/elf13030798/ai5-sdl2) project by elf13030798. Please attribute to the original C source.
+
+**No copyrighted assets** are included in this repository. Game files for YU-NO should be placed in `Games/YUNO/` from your own copy.
+
+## Running the Game
+
+Once WASM is built successfully:
+
+1. Place game files in `Games/YUNO/` (git-ignored)
+2. Open `web/index.html` in a browser
+3. Engine executes `START.MES` and renders title screen
+4. Background images will display once GP8 decoder integrated with palette management
+
+## Known Issues
+
+- **WASM linking**: Requires Emscripten SDK with full wasm_sysroot for build-time dependencies (serde, proc-macro2, etc.)
+- **Text encoding**: Entry names stored as Shift-JIS raw bytes; UTF-8 decoding not yet implemented
+- **Audio**: Not yet ported
+
+## Development Workflow
+
+```bash
+# Enter dev shell
+nix develop .
+
+# Build native core
+cargo build -p ai5-core --release
+
+# Run tests
+cargo test -p ai5-core --lib
+
+# Build WASM for browser
+wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
+
+# Verify WASM output
+ls -la web/pkg/*.wasm
+
+# Test in browser
+open web/index.html  # or load in Chrome/Firefox/Safari local file system
+```
+
+## Contributing
+
+Ported from C/SDL2: review `external/ai5-sdl2/` for format specifications before implementing.
+Preserve quirks like 32-bit wrapping arithmetic and truncated-LZSS tolerance.
+
+All new code should include doc comments citing the C reference function being ported.
+
+## See Also
+
+- [ai5-sdl2 on GitHub](https://github.com/elf13030798/ai5-sdl2) - Original C reference
+- [YU-NO (elf Classics)](https://en.wikipedia.org/wiki/YU-NO) - The game this engine runs

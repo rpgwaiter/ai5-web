@@ -4,15 +4,14 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay.url = "github:oxalica/rust-overlay/4740c1e9f7ac4f135d7944780e1e891f5605a9cd";
   };
 
-  outputs = { self, nixpkgs, flake-utils, rust-overlay }:
+  outputs = { self, nixpkgs, flake-utils }:
     let
       system = "x86_64-linux";
-      pkgs = import nixpkgs { inherit system; overlays = [rust-overlay]; };
+      pkgs = import nixpkgs { inherit system; };
 
-      # Rust toolchain with WASM target support
+      # Rust toolchain with WASM target support  
       rustToolchain = pkgs.rust-bin.stable.latest.default.override {
         extensions = [ "rust-src" "clippy" "rustfmt" ];
         targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
@@ -21,23 +20,22 @@
       # Full Emscripten SDK with wasm_sysroot for WASM linking
       emsdk = pkgs.emsdk;
 
-      # Native Rust library (pure Rust core, no wasm-bindgen)
-      ai5-core-native = pkgs.buildRustPackage {
-        pname = "ai5-core";
-        version = "0.1.0";
+      # Native Rust library using rustPlatform (no overlay needed)
+      ai5-core-native = pkgs.rustPlatform.buildRustApplication {
+        name = "ai5-core";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
-        cargoBuildFlags = [ "-p" "ai5-core" ];
-        doCheck = false;
+        cargoFlags = [ "-p" "ai5-core" ];
 
-        # Exclude WASM target since this is native-only
+        # Exclude WASM target since this is native-only  
         RUSTFLAGS = ["--target=x86_64-unknown-linux-gnu"];
+        
+        build-type = "release";
       };
 
-      # WASM-enabled Rust library (for browser deployment)
-      yuno-web-wasm = pkgs.buildRustPackage {
-        pname = "yuno-web";
-        version = "0.1.0";
+      # WASM-enabled Rust library using rustPlatform (no overlay needed)
+      yuno-web-wasm = pkgs.rustPlatform.buildRustApplication {
+        name = "yuno-web";
         src = ./crates/yuno-web;
         cargoLock.lockFile = ./Cargo.lock;
         
@@ -49,10 +47,9 @@
           pkgs.pkg-config
         ];
         
-        doCheck = false;
-
-        # Build for wasm32-unknown-emscripten target
         RUSTFLAGS = ["--target=wasm32-unknown-emscripten"];
+        
+        build-type = "release";
       };
 
       # Full development shell with all tooling
@@ -91,7 +88,7 @@
 
     in
     {
-      # Main packages output - simple names without system prefix
+      # Main packages output
       packages = {
         ai5-core = ai5-core-native;
         yuno-web-wasm = yuno-web-wasm;

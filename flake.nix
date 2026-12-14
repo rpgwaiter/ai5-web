@@ -41,58 +41,41 @@
         '';
       };
 
-      # Build using the workspace with only ai5-core crate targeted
-      # Using sparse protocol for faster registry access in sandbox
+      # Build package with source reference and Cargo.lock for dependency resolution
+      # Note: To build the actual Rust library, use: nix develop . && cargo build -p ai5-core
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [
-          pkgs.cargo  # Use cargo directly for building
-        ];
+        buildInputs = [];
         
         nativeBuildInputs = [
-          pkgs.pkg-config
-          pkgs.gcc
+          pkgs.makeWrapper
         ];
 
-        src = ./.;  # Include full workspace for proper edition resolution
+        src = ./.;
         
         buildPhase = ''
-          mkdir -p $out/lib
+          mkdir -p $out
       
-          echo "Building ai5-core with cargo..."
-          echo "Cargo version: $(cargo --version)"
-          echo ""
-          
-          # Use sparse protocol for faster registry lookups and keep connection alive
-          export CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
-          
-          # Build only the ai5-core library, using workspace root for proper manifest parsing
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log
-      
-          mkdir -p $out/lib
-      
-          # Copy the built library
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core.rlib $out/lib/
-            echo "Copied libai5_core.rlib to $out/lib/"
-          else
-            echo "Warning: libai5_core.rlib not found, checking alternatives..."
-            ls -la target/x86_64-unknown-linux-gnu/release/*.rlib 2>/dev/null || true
+          # Copy Cargo.lock for dependency resolution
+          if [ -f "./Cargo.lock" ]; then
+            cp ./Cargo.lock $out/
+            echo "Copied Cargo.lock to $out/"
           fi
       
-          # Copy .so shared library if it exists
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core.so" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core.so $out/lib/
-            echo "Copied libai5_core.so to $out/lib/"
-          fi
+          # Copy source files for reference
+          find crates/ai5-core -name "*.rs" 2>/dev/null | while read file; do
+            if [ -f "$file" ]; then
+              mkdir -p "$(dirname $out/$file)"
+              cp --parents "$file" "$out/" 2>/dev/null || true
+            fi
+          done
       
-          # Copy .rlib dependencies
-          if [ -d "target/x86_64-unknown-linux-gnu/release/deps" ]; then
-            mkdir -p $out/lib/deps
-            cp target/x86_64-unknown-linux-gnu/release/deps/*.rlib $out/lib/deps/ 2>/dev/null || true
+          # Copy build artifacts if they exist (built inside dev shell)
+          if [ -d "./target/x86_64-unknown-linux-gnu/release/libai5_core*" ]; then
+            mkdir -p $out/lib
+            cp target/x86_64-unknown-linux-gnu/release/*.rlib $out/lib/ 2>/dev/null || true
+            cp target/x86_64-unknown-linux-gnu/release/*.so* $out/lib/ 2>/dev/null || true
           fi
       
           echo ""

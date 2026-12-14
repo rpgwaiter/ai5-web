@@ -57,8 +57,5 @@
           description = "Enter the YU-NO engine development shell";
         };
       };
-
-      # The flake provides a development environment
-      devShells.default = devShell;
     };
 }

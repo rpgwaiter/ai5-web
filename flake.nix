@@ -41,19 +41,17 @@
         '';
       };
 
-      # Use pkgs.cargo directly with RUSTUP environment to avoid initialization issues
-      # This approach follows the based-radio-rs pattern for building Rust in Nix
+      # Use pkgs.cargo with system rustup toolchain configured for this specific crate
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
         buildInputs = [
-          pkgs.cargo  # Use cargo directly, not rustup
+          pkgs.cargo  # Use cargo directly
         ];
         
         nativeBuildInputs = [
-          pkgs.rustup  # For toolchain management
-          pkgs.gcc
           pkgs.pkg-config
+          pkgs.gcc
         ];
 
         src = ./.;
@@ -61,13 +59,8 @@
         buildPhase = ''
           mkdir -p $out/lib
       
-          # Use pre-installed cargo without rustup initialization
-          export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
-          export RUSTUP_HOME="$NIX_BUILD_TOP/rustup-home"
-          export PATH="$PATH:$CARGO_HOME/bin:$RUSTUP_HOME/bin"
-      
           echo "Building ai5-core with cargo..."
-          echo "Cargo version: $(cargo --version 2>&1)" || true
+          echo "Cargo version: $(cargo --version)"
           echo ""
           
           cargo build --release --manifest-path ./Cargo.toml \

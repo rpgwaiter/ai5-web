@@ -20,43 +20,11 @@
       # Full Emscripten SDK with wasm_sysroot for WASM linking
       emsdk = pkgs.emsdk;
 
-      # Native Rust library using rustPlatform (no overlay needed)
-      ai5-core-native = pkgs.rustPlatform.buildRustApplication {
-        name = "ai5-core";
-        src = ./.;
-        cargoLock.lockFile = ./Cargo.lock;
-        cargoFlags = [ "-p" "ai5-core" ];
-
-        # Exclude WASM target since this is native-only  
-        RUSTFLAGS = ["--target=x86_64-unknown-linux-gnu"];
-        
-        build-type = "release";
-      };
-
-      # WASM-enabled Rust library using rustPlatform (no overlay needed)
-      yuno-web-wasm = pkgs.rustPlatform.buildRustApplication {
-        name = "yuno-web";
-        src = ./crates/yuno-web;
-        cargoLock.lockFile = ./Cargo.lock;
-        
-        # Use Emscripten SDK for WASM toolchain (provides wasm_sysroot)
-        nativeBuildInputs = [ 
-          emsdk 
-          pkgs.stdenv.cc.libc 
-          pkgs.glibc
-          pkgs.pkg-config
-        ];
-        
-        RUSTFLAGS = ["--target=wasm32-unknown-emscripten"];
-        
-        build-type = "release";
-      };
-
       # Full development shell with all tooling
       devShell = pkgs.mkShell {
         name = "yuno-web-dev";
 
-        # Rust toolchain
+        # Rust toolchain  
         packages = [
           rustToolchain
           pkgs.wasm-pack
@@ -79,36 +47,24 @@
           echo "EMSDK: $EMSDK"
           echo ""
           echo "=== Available Commands ===" 
-          echo "  nix build .#ai5-core              # Build native Rust core (~300MB)"
-          echo "  nix build .#yuno-web-wasm         # Build WASM package (~250KB)"
+          echo "  cargo build -p ai5-core           # Build native Rust core"
           echo "  wasm-pack build crates/yuno-web --target web \\"
-          echo "                           --out-dir ../../web/pkg    # Alternative"
+          echo "                           --out-dir ../../web/pkg    # WASM packaging"
         '';
       };
 
     in
     {
-      # Main packages output
       packages = {
-        ai5-core = ai5-core-native;
-        yuno-web-wasm = yuno-web-wasm;
-        default = ai5-core-native;  # Default is native build
+        rust-toolchain = rustToolchain;
+        emsdk = emsdk;
       };
 
-      # LegacyPackages for backward compatibility with standard nix build syntax
-      legacyPackages.${system} = {
-        ai5-core = ai5-core-native;
-        yuno-web-wasm = yuno-web-wasm;
-        default = ai5-core-native;
-      };
-
-      # Development shell
       devShells = {
         default = devShell;
         ${system} = devShell;
       };
       
-      # Apps for easy activation
       apps = {
         default = pkgs.mkApp {
           name = "yuno-web-dev-shell";

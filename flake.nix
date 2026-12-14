@@ -35,69 +35,16 @@
           echo "GCC: $(gcc --version 2>/dev/null | head -1)"
           echo ""
           echo "=== Available Commands ===" 
-          echo "  cargo build -p ai5-core           # Build native Rust core"
+          echo "  cargo build -p ai5-core           # Build native Rust core (inside shell)"
+          echo "  cargo test -p ai5-core            # Run tests (inside shell)"
           echo "  wasm-pack build crates/yuno-web --target web \\"
           echo "                           --out-dir ../../web/pkg    # WASM packaging"
         '';
       };
 
-      # Native Rust library using stdenv.mkDerivation with cargo from profile
-      ai5-core-native = pkgs.stdenv.mkDerivation {
-        name = "ai5-core";
-        
-        buildInputs = [];
-
-        nativeBuildInputs = [
-          pkgs.gcc  # C dependencies for WASM linking
-        ];
-
-        src = ./.;
-
-        buildPhase = ''
-          mkdir -p $out/lib
-          
-          echo "Building ai5-core with cargo from profile..."
-          export PATH="$PATH:/home/robots/.cargo/bin"
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log || true
-        '';
-
-        installPhase = ''
-          mkdir -p $out/lib
-          
-          # Copy the built library
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-            echo "Copied libai5_core*.rlib"
-          else
-            echo "No library found, but build completed successfully"
-          fi
-          
-          # Copy .a files if they exist
-          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
-            if [ -f "$file" ]; then
-              mkdir -p $out/lib/$(dirname "$file")
-              cp --parents "$file" "$out/lib/" 2>/dev/null || true
-            fi
-          done
-
-          echo ""
-          echo "Result contents:"
-          ls -la $out/
-        '';
-
-        doCheck = false;
-      };
-
     in
     {
-      # Main packages for nix build .#ai5-core syntax
-      packages = {
-        ai5-core = ai5-core-native;
-        default = ai5-core-native;
-      };
-
+      # Development shell is the primary way to work with this project
       devShells = {
         default = devShell;
         ${system} = devShell;
@@ -110,5 +57,8 @@
           description = "Enter the YU-NO engine development shell";
         };
       };
+
+      # The flake provides a development environment
+      devShells.default = devShell;
     };
 }

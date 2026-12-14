@@ -4,9 +4,10 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
+    cargo-nix.url = "github:tweag/cargo-nix/0.18";  # For building Rust with Nix
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -41,13 +42,11 @@
         '';
       };
 
-      # Build ai5-core Rust library using rustPlatform.buildRustLibrary from nixpkgs
-      # This uses rust-bin which is available in this nixpkgs version and handles cargo properly
-      ai5-core-native = pkgs.rustPlatform.buildRustLibrary {
-        name = "ai5-core";
+      # Build ai5-core using cargo-nix
+      ai5-core-native = pkgs.cargoNix.build {
         src = ./.;
-        cargoLock.lockFile = ./Cargo.lock;
-        crateType = ["lib" "rlib"];
+        crateRoot = "crates/ai5-core";
+        lockFile = ./Cargo.lock;
         buildInputs = [
           pkgs.pkg-config
           pkgs.gcc

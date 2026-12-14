@@ -5,6 +5,7 @@
 
 pub mod arc;
 pub mod config;
+pub mod font;
 pub mod gp8;
 pub mod graphics;
 pub mod mes;

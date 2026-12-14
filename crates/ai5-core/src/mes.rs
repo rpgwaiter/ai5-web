@@ -507,7 +507,7 @@ impl<'a> MesBuffer<'a> {
                 message: "Unexpected end of script (u16)".to_string(),
             });
         }
-        let v = ((self.data[self.index] as u16) | ((self.data[self.index + 1] as u16) << 8));
+        let v = (self.data[self.index] as u16) | ((self.data[self.index + 1] as u16) << 8);
         self.index += 2;
         Ok(v)
     }

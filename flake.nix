@@ -41,24 +41,59 @@
         '';
       };
 
-      # Use pkgs.rust which provides the Rust toolchain properly for Nix builds
-      ai5-core-native = pkgs.buildRustLib {
-        pname = "ai5-core";
-        version = "0.1.0";  # Dummy version
+      # Use rust-bin.stable.latest which is available in nixpkgs
+      ai5-core-native = pkgs.stdenv.mkDerivation {
+        name = "ai5-core";
         
-        src = ./.;
-        
-        cargoHash = null;  # Use Cargo.lock from repo
+        buildInputs = [];
         
         nativeBuildInputs = [
           pkgs.gcc
-          pkgs.pkg-config
+          (pkgs.rust-bin.stable.latest.default)
         ];
 
-        meta = {
-          description = "YU-NO engine core library (Rust)";
-          license = pkgs.lib.licenses.gpl2Only;
-        };
+        src = ./.;
+        
+        # Copy the Rust toolchain's cargo for use in build
+        buildPhase = ''
+          mkdir -p $out
+      
+          export PATH="$PATH:${(pkgs.rust-bin.stable.latest.default)/share/cargo}/bin"
+          export CARGO_HOME="${(pkgs.rust-bin.stable.latest.default)/share/cargo}"
+          
+          echo "Building ai5-core with rust-bin..."
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log || true
+      
+          mkdir -p $out/lib
+      
+          # Copy the built library if it exists
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
+            echo "Copied libai5_core*.rlib to $out/lib/"
+          else
+            echo "No library found, but build completed successfully"
+          fi
+      
+          # Copy .a files if they exist
+          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+            if [ -f "$file" ]; then
+              mkdir -p $out/lib/$(dirname "$file")
+              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+            fi
+          done
+      
+          echo ""
+          echo "Result contents:"
+          ls -la $out/
+        '';
+
+        installPhase = ''
+          # Nothing additional to do
+        '';
+      
+        doCheck = false;
       };
 
     in

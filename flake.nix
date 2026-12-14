@@ -41,17 +41,18 @@
         '';
       };
 
-      # Build using rustPlatform.buildRustLib from nixpkgs
-      # This packages the Rust library directly within Nix, similar to the based-radio-rs example
-      ai5-core-native = pkgs.rustPlatform.buildRustLib {
-        name = "ai5-core";
-        src = ./crates/ai5-core;
+      # Build using pkgs.rustup which provides cargo in its bin directory
+      ai5-core-native = pkgs.buildRust {
+        pname = "ai5-core";
+        version = "0.1.0";
+        
+        src = ./.;
         
         cargoHash = null;  # Use Cargo.lock for dependency resolution
         
-        buildInputs = [
-          pkgs.pkg-config
+        nativeBuildInputs = [
           pkgs.gcc
+          pkgs.pkg-config
         ];
 
         meta = {

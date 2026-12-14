@@ -41,15 +41,17 @@
         '';
       };
 
-      # Use pkgs.cargo with proper rustup toolchain to package Rust library in Nix sandbox
+      # Use pkgs.cargo directly with RUSTUP environment to avoid initialization issues
+      # This approach follows the based-radio-rs pattern for building Rust in Nix
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
         buildInputs = [
-          pkgs.rustup  # Provides rustup with cargo bundled
+          pkgs.cargo  # Use cargo directly, not rustup
         ];
         
         nativeBuildInputs = [
+          pkgs.rustup  # For toolchain management
           pkgs.gcc
           pkgs.pkg-config
         ];
@@ -59,11 +61,13 @@
         buildPhase = ''
           mkdir -p $out/lib
       
-          # Add rustup to PATH so cargo is available
-          export PATH="$PATH:${pkgs.rustup}/bin"
+          # Use pre-installed cargo without rustup initialization
+          export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
+          export RUSTUP_HOME="$NIX_BUILD_TOP/rustup-home"
+          export PATH="$PATH:$CARGO_HOME/bin:$RUSTUP_HOME/bin"
       
           echo "Building ai5-core with cargo..."
-          echo "Cargo version: $(cargo --version)"
+          echo "Cargo version: $(cargo --version 2>&1)" || true
           echo ""
           
           cargo build --release --manifest-path ./Cargo.toml \
@@ -77,8 +81,8 @@
             cp target/x86_64-unknown-linux-gnu/release/libai5_core.rlib $out/lib/
             echo "Copied libai5_core.rlib to $out/lib/"
           else
-            echo "Warning: libai5_core.rlib not found, checking for alternatives..."
-            find target/x86_64-unknown-linux-gnu/release -name "*.rlib" 2>/dev/null | head -5 || true
+            echo "Warning: libai5_core.rlib not found, checking alternatives..."
+            find target/x86_64-unknown-linux-gnu/release -name "*.rlib" 2>/dev/null | head -10 || true
           fi
       
           # Copy .so shared library if it exists

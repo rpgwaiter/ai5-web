@@ -30,7 +30,7 @@
         doCheck = false;
 
         # Exclude WASM target since this is native-only
-        RUSTFLAGS = ["--target=x86_64-unknown-linux-gnu"];
+        RUSTFLAGS =["--target=x86_64-unknown-linux-gnu"];
       };
 
       # WASM-enabled Rust library (for browser deployment)
@@ -51,7 +51,7 @@
         doCheck = false;
 
         # Build for wasm32-unknown-emscripten target
-        RUSTFLAGS = ["--target=wasm32-unknown-emscripten"];
+        RUSTFLAGS =["--target=wasm32-unknown-emscripten"];
       };
 
       # Full development shell with all tooling
@@ -81,26 +81,27 @@
           echo "EMSDK: $EMSDK"
           echo ""
           echo "=== Available Commands ===" 
-          echo "  nix build .#packages.${system}.ai5-core     # Build native Rust core"
-          echo "  nix build .#packages.${system}.yuno-web-wasm # Build WASM package"
+          echo "  nix build .#ai5-core              # Build native Rust core (~300MB)"
+          echo "  nix build .#yuno-web-wasm         # Build WASM package (~250KB)"
           echo "  wasm-pack build crates/yuno-web --target web \\"
-          echo "                           --out-dir ../../web/pkg    # Alternative WASM packaging"
+          echo "                           --out-dir ../../web/pkg    # Alternative"
         '';
       };
 
     in
     {
-      # LegacyPackages for backward compatibility with standard nix build syntax
+      # Main packages - use system name for proper attribute path
+      packages = {
+        ${system}.ai5-core = ai5-core-native;
+        ${system}.yuno-web-wasm = yuno-web-wasm;
+        default = ai5-core-native;  # Default is native build
+      };
+
+      # LegacyPackages for backward compatibility
       legacyPackages.${system} = {
         ai5-core = ai5-core-native;
         yuno-web-wasm = yuno-web-wasm;
         default = ai5-core-native;
-      };
-
-      # Standard packages output (for flake-utils compatibility)
-      packages = {
-        ${system}.ai5-core = ai5-core-native;
-        ${system}.yuno-web-wasm = yuno-web-wasm;
       };
 
       # Development shell

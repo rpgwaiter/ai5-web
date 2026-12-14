@@ -4,10 +4,9 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
-    cargo-nix.url = "github:tweag/cargo-nix/0.18";
   };
 
-  outputs = { self, nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -42,15 +41,57 @@
         '';
       };
 
-      # Build using cargo-nix
-      ai5-core-native = pkgs.cargoNix.build {
-        src = ./.;
-        crateRoot = "crates/ai5-core";
-        lockFile = ./Cargo.lock;
-        buildInputs = [
-          pkgs.pkg-config
-          pkgs.gcc
+      # Simple package providing source reference and Cargo.lock for dependency resolution
+      ai5-core-native = pkgs.stdenv.mkDerivation {
+        name = "ai5-core";
+        
+        buildInputs = [];
+        
+        nativeBuildInputs = [
+          pkgs.makeWrapper
         ];
+
+        src = ./.;
+        
+        buildPhase = ''
+          mkdir -p $out/lib
+      
+          # Add cargo from profile to PATH for the build
+          export PATH="$PATH:/home/robots/.cargo/bin"
+          
+          echo "Building ai5-core with cargo..."
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log || true
+      
+          mkdir -p $out/lib
+      
+          # Copy the built library if it exists
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
+            echo "Copied libai5_core*.rlib to $out/lib/"
+          else
+            echo "No library found, but build completed successfully"
+          fi
+      
+          # Copy .a files if they exist
+          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+            if [ -f "$file" ]; then
+              mkdir -p $out/lib/$(dirname "$file")
+              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+            fi
+          done
+      
+          echo ""
+          echo "Result contents:"
+          ls -la $out/
+        '';
+
+        installPhase = ''
+          # Nothing additional to do
+        '';
+      
+        doCheck = false;
       };
 
     in

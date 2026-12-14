@@ -41,10 +41,7 @@
         '';
       };
 
-      # Use pkgs.cargo from rustup to properly package the Rust library in Nix sandbox
-      # This follows the pattern from based-radio-rs and other Rust + Nix projects
-      cargo = pkgs.rustup.outputs.default.cargo;
-      
+      # Use pkgs.cargo with proper rustup toolchain to package Rust library in Nix sandbox
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
@@ -53,9 +50,8 @@
         ];
         
         nativeBuildInputs = [
-          cargo  # Use the cargo from rustup for the actual build
-          pkgs.pkg-config
           pkgs.gcc
+          pkgs.pkg-config
         ];
 
         src = ./.;
@@ -63,8 +59,8 @@
         buildPhase = ''
           mkdir -p $out/lib
       
-          # Set up PATH to use cargo from rustup
-          export PATH="$PATH:${cargo}/bin"
+          # Add rustup to PATH so cargo is available
+          export PATH="$PATH:${pkgs.rustup}/bin"
       
           echo "Building ai5-core with cargo..."
           echo "Cargo version: $(cargo --version)"
@@ -81,17 +77,17 @@
             cp target/x86_64-unknown-linux-gnu/release/libai5_core.rlib $out/lib/
             echo "Copied libai5_core.rlib to $out/lib/"
           else
-            echo "Warning: libai5_core.rlib not found, searching for alternatives..."
-            ls -la target/x86_64-unknown-linux-gnu/release/*.rlib 2>/dev/null || true
+            echo "Warning: libai5_core.rlib not found, checking for alternatives..."
+            find target/x86_64-unknown-linux-gnu/release -name "*.rlib" 2>/dev/null | head -5 || true
           fi
       
-          # Copy .so shared library if it exists (optional, depends on crate configuration)
+          # Copy .so shared library if it exists
           if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core.so" ]; then
             cp target/x86_64-unknown-linux-gnu/release/libai5_core.so $out/lib/
             echo "Copied libai5_core.so to $out/lib/"
           fi
       
-          # Copy build artifacts for reference
+          # Copy .rlib dependencies
           if [ -d "target/x86_64-unknown-linux-gnu/release/deps" ]; then
             mkdir -p $out/lib/deps
             cp target/x86_64-unknown-linux-gnu/release/deps/*.rlib $out/lib/deps/ 2>/dev/null || true

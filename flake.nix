@@ -30,7 +30,7 @@
         doCheck = false;
 
         # Exclude WASM target since this is native-only
-        RUSTFLAGS =["--target=x86_64-unknown-linux-gnu"];
+        RUSTFLAGS = ["--target=x86_64-unknown-linux-gnu"];
       };
 
       # WASM-enabled Rust library (for browser deployment)
@@ -51,7 +51,7 @@
         doCheck = false;
 
         # Build for wasm32-unknown-emscripten target
-        RUSTFLAGS =["--target=wasm32-unknown-emscripten"];
+        RUSTFLAGS = ["--target=wasm32-unknown-emscripten"];
       };
 
       # Full development shell with all tooling
@@ -90,14 +90,14 @@
 
     in
     {
-      # Main packages - use system name for proper attribute path
+      # Main packages output - simple names without system prefix
       packages = {
-        ${system}.ai5-core = ai5-core-native;
-        ${system}.yuno-web-wasm = yuno-web-wasm;
+        ai5-core = ai5-core-native;
+        yuno-web-wasm = yuno-web-wasm;
         default = ai5-core-native;  # Default is native build
       };
 
-      # LegacyPackages for backward compatibility
+      # LegacyPackages for backward compatibility with standard nix build syntax
       legacyPackages.${system} = {
         ai5-core = ai5-core-native;
         yuno-web-wasm = yuno-web-wasm;

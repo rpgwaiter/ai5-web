@@ -20,7 +20,7 @@
       # Full Emscripten SDK with wasm_sysroot for WASM linking
       emsdk = pkgs.emsdk;
 
-      # Native Rust library (no wasm-bindgen, pure Rust core)
+      # Native Rust library (pure Rust core, no wasm-bindgen)
       ai5-core-native = pkgs.buildRustPackage {
         pname = "ai5-core";
         version = "0.1.0";
@@ -28,21 +28,30 @@
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "ai5-core" ];
         doCheck = false;
+
+        # Exclude WASM target since this is native-only
+        RUSTFLAGS = ["--target=x86_64-unknown-linux-gnu"];
       };
 
       # WASM-enabled Rust library (for browser deployment)
-      ai5-core-wasm = pkgs.buildRustPackage {
+      yuno-web-wasm = pkgs.buildRustPackage {
         pname = "yuno-web";
         version = "0.1.0";
         src = ./crates/yuno-web;
         cargoLock.lockFile = ./Cargo.lock;
-        # Use emsdk's Emscripten toolchain for WASM linking
+        
+        # Use Emscripten SDK for WASM toolchain (provides wasm_sysroot)
         nativeBuildInputs = [ 
           emsdk 
           pkgs.stdenv.cc.libc 
-          pkgs.glibc 
+          pkgs.glibc
+          pkgs.pkg-config
         ];
+        
         doCheck = false;
+
+        # Build for wasm32-unknown-emscripten target
+        RUSTFLAGS = ["--target=wasm32-unknown-emscripten"];
       };
 
       # Full development shell with all tooling
@@ -57,7 +66,7 @@
           pkgs.binaryen
         ];
 
-        # Native C toolchain needed for WASM build-deps (serde, quote, proc-macro2)
+        # Native C toolchain needed for WASM build-deps
         nativeBuildInputs = [
           pkgs.gcc
           emsdk  # Full Emscripten SDK with wasm_sysroot
@@ -69,27 +78,44 @@
           echo "Rustc: $(rustc --version)"
           echo "Wasm-pack: $(wasm-pack --version | head -1)"
           echo "GCC: $(gcc --version 2>/dev/null | head -1)"
-          echo "Emscripten SDK: $EMSDK"
+          echo "EMSDK: $EMSDK"
           echo ""
           echo "=== Available Commands ===" 
-          echo "  cargo build -p ai5-core       # Build native Rust core"
+          echo "  nix build .#packages.${system}.ai5-core     # Build native Rust core"
+          echo "  nix build .#packages.${system}.yuno-web-wasm # Build WASM package"
           echo "  wasm-pack build crates/yuno-web --target web \\"
-          echo "                           --out-dir ../../web/pkg    # Build WASM package"
-          echo "  ls web/pkg/*.wasm             # Verify WASM output"
-          echo "  open web/index.html            # Test in browser (if supported)"
+          echo "                           --out-dir ../../web/pkg    # Alternative WASM packaging"
         '';
       };
 
     in
     {
-      packages.default = ai5-core-native;
-      devShells.default = devShell;
+      # LegacyPackages for backward compatibility with standard nix build syntax
+      legacyPackages.${system} = {
+        ai5-core = ai5-core-native;
+        yuno-web-wasm = yuno-web-wasm;
+        default = ai5-core-native;
+      };
+
+      # Standard packages output (for flake-utils compatibility)
+      packages = {
+        ${system}.ai5-core = ai5-core-native;
+        ${system}.yuno-web-wasm = yuno-web-wasm;
+      };
+
+      # Development shell
+      devShells = {
+        default = devShell;
+        ${system} = devShell;
+      };
       
-      apps.yuno-web = pkgs.mkApp {
-        type = "program";
-        name = "yuno-web-dev-shell";
-        program = "${devShell}/bin/activate";
-        description = "Enter the YU-NO engine development shell with all tooling";
+      # Apps for easy activation
+      apps = {
+        default = pkgs.mkApp {
+          name = "yuno-web-dev-shell";
+          program = "${devShell}/bin/activate";
+          description = "Enter the YU-NO engine development shell";
+        };
       };
     };
 }

@@ -44,11 +44,41 @@
         '';
       };
 
+      # Native Rust library using rustPlatform.buildRustPackage (available in nixpkgs)
+      ai5-core-native = pkgs.rustPlatform.buildRustPackage {
+        name = "ai5-core";
+        src = ./.;
+        cargoHash = null;  # Let Cargo.lock drive dependency resolution
+        buildInputs = [
+          pkgs.pkg-config
+        ];
+        nativeBuildInputs = [
+          pkgs.gcc
+        ];
+      };
+
+      # WASM-enabled Rust library using rustPlatform.buildRustPackage
+      yuno-web-wasm = pkgs.rustPlatform.buildRustApplication {
+        name = "yuno-web";
+        src = ./crates/yuno-web;
+        
+        buildInputs = [
+          pkgs.wasm-pack
+          pkgs.lld
+          pkgs.libcxx
+          pkgs.emsdk  # Emscripten for wasm32-unknown-emscripten target
+        ];
+
+        cargoHash = null;
+      };
+
     in
     {
+      # Main packages for nix build .#ai5-core syntax
       packages = {
-        rustup = pkgs.rustup;
-        wasm-pack = pkgs.wasm-pack;
+        ai5-core = ai5-core-native;
+        yuno-web-wasm = yuno-web-wasm;
+        default = ai5-core-native;  # Default is native build
       };
 
       devShells = {
@@ -63,8 +93,5 @@
           description = "Enter the YU-NO engine development shell";
         };
       };
-
-      # Also expose flake outputs for nix flake show compatibility
-      packages.default = pkgs.rustup;
     };
 }

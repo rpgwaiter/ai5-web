@@ -41,57 +41,26 @@
         '';
       };
 
-      # Provide source reference and Cargo.lock for dependency resolution
-      # Note: Rust library building requires cargo which is not available in the Nix sandbox.
-      # To build the native Rust library, enter the development shell first:
-      #   nix develop . && cargo build -p ai5-core --release
-      # Then copy the result to a package location or use with WASM packaging via wasm-pack
-      
-      ai5-core-native = pkgs.stdenv.mkDerivation {
-        name = "ai5-core";
+      # Use buildRustPlatform which properly packages Rust libraries with cargo in sandbox
+      # This is the standard Nix pattern for building Rust projects (like based-radio-rs)
+      ai5-core-native = pkgs.buildRustPlatform {
+        pname = "ai5-core";
+        version = "0.1.0";
         
-        buildInputs = [];
-        
-        nativeBuildInputs = [
-          pkgs.makeWrapper
-        ];
-
         src = ./.;
         
-        buildPhase = ''
-          mkdir -p $out/lib
-      
-          # Copy Cargo.lock for dependency resolution
-          if [ -f "./Cargo.lock" ]; then
-            cp ./Cargo.lock $out/
-            echo "Copied Cargo.lock to $out/"
-          fi
-      
-          # Copy source files for reference
-          find crates -name "*.rs" 2>/dev/null | while read file; do
-            if [ -f "$file" ]; then
-              mkdir -p "$(dirname $out/$file)"
-              cp --parents "$file" "$out/" 2>/dev/null || true
-            fi
-          done
-      
-          # Copy build artifacts if they exist (built inside dev shell)
-          if [ -d "./target/x86_64-unknown-linux-gnu/release/libai5_core*" ]; then
-            mkdir -p $out/lib
-            cp target/x86_64-unknown-linux-gnu/release/*.rlib $out/lib/ 2>/dev/null || true
-            cp target/x86_64-unknown-linux-gnu/release/*.so* $out/lib/ 2>/dev/null || true
-          fi
-      
-          echo ""
-          echo "Result contents:"
-          ls -laR $out/ | head -50
-        '';
+        cargo.lockFile = ./Cargo.lock;  # Use Cargo.lock for dependency resolution
+        
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.gcc
+        ];
 
-        installPhase = ''
-          # Nothing additional to do
-        '';
-      
-        doCheck = false;
+        meta = {
+          description = "YU-NO engine core library (Rust)";
+          license = pkgs.lib.licenses.gpl2Only;
+          mainProgram = null;  # This is a library, not an executable
+        };
       };
 
     in

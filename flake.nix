@@ -44,19 +44,16 @@
             pkgs.pkg-config
             pkgs.python3
             emsdk
+            # Native C linker needed for cargo wasm builds (build deps like serde)
+            pkgs.gcc
+            pkgs.meson
           ];
 
           shellHook = ''
             echo "yuno-web dev shell: $(rustc --version)"
-            # Set Emscripten environment variables
-            export EM_CACHE="$HOME/.emsdk/cache"
-            export EMSDK=$(dirname $EMSDK)
-            # Initialize and activate latest emsdk
-            if [ -d "$EMSDK" ]; then
+            # Source emsdk environment if available
+            if [ -f "$EMSDK/emsdk_env.sh" ]; then
               source "$EMSDK/emsdk_env.sh" || true
-              emsdk update latest || true
-              emsdk install latest || true
-              emsdk activate latest || true
               export PATH="$EMSDK/upstream/emscripten/bin:$PATH"
             fi
           '';

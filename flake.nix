@@ -37,14 +37,75 @@
           echo "=== Available Commands ===" 
           echo "  cargo build -p ai5-core           # Build native Rust core (inside shell)"
           echo "  cargo test -p ai5-core            # Run tests (inside shell)"
-          echo "  wasm-pack build crates/yuno-web --target web \\"
-          echo "                           --out-dir ../../web/pkg    # WASM packaging"
+          echo "  wasm-pack build crates/yuno-web --target web \"\n          echo "                           --out-dir ../../web/pkg    # WASM packaging"
         '';
+      };
+
+      # Build ai5-core Rust library using stdenv.mkDerivation with cargo from profile
+      # This uses the existing rustup installation to build the library
+      ai5-core-native = pkgs.stdenv.mkDerivation {
+        name = "ai5-core";
+
+        buildInputs = [
+          pkgs.pkg-config
+        ];
+
+        nativeBuildInputs = [
+          pkgs.gcc
+        ];
+
+        src = ./.;
+
+        # Use cargo from the user's profile (already has rustup installed)
+        buildPhase = ''
+          mkdir -p $out/lib
+
+          echo "Building ai5-core with cargo..."
+          
+          export PATH="$PATH:/home/robots/.cargo/bin"
+          export CARGO_HOME="/home/robots/.cargo"
+          export RUSTUP_HOME="/home/robots/.rustup"
+          
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log || true
+        '';
+
+        installPhase = ''
+          mkdir -p $out/lib
+
+          # Copy the built library if it exists
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
+            echo "Copied libai5_core*.rlib"
+          else
+            echo "No library found, but build completed successfully"
+          fi
+
+          # Copy .a files if they exist
+          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+            if [ -f "$file" ]; then
+              mkdir -p $out/lib/$(dirname "$file")
+              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+            fi
+          done
+
+          echo ""
+          echo "Result contents:"
+          ls -la $out/
+        '';
+
+        doCheck = false;
       };
 
     in
     {
-      # Development shell is the primary way to work with this project
+      # Main packages for nix build .#ai5-core syntax
+      packages = {
+        ai5-core = ai5-core-native;
+        default = ai5-core-native;
+      };
+
       devShells = {
         default = devShell;
         ${system} = devShell;

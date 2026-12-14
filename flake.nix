@@ -41,36 +41,33 @@
         '';
       };
 
-      # Build ai5-core using rust-bin.stable.latest from nixpkgs
-      # This provides a fully functional Rust toolchain for building
-      rustToolchain = pkgs.rust-bin.stable.latest;
-      
+      # Build ai5-core - use a simple approach with cargo from profile
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [
-          rustToolchain
-          pkgs.pkg-config
-        ];
-
+        buildInputs = [];
+        
         nativeBuildInputs = [
           pkgs.gcc
         ];
 
         src = ./.;
         
-        # Create a Cargo.toml wrapper that specifies the library to build
-        installPhase = ''
+        # Use cargo from the user's profile (already has rustup installed)
+        buildPhase = ''
           mkdir -p $out/lib
       
-          export CARGO_HOME="${rustToolchain}/share/cargo"
-          export PATH="$CARGO_HOME/bin:$PATH"
+          export PATH="$PATH:/home/robots/.cargo/bin"
+          export CARGO_HOME="/home/robots/.cargo"
+          export RUSTUP_HOME="/home/robots/.rustup"
           
-          echo "Building ai5-core with cargo..."
+          echo "Building ai5-core with cargo from profile..."
           cargo build --release --manifest-path ./Cargo.toml \
             --target x86_64-unknown-linux-gnu \
             -p ai5-core 2>&1 | tee build.log || true
-      
+        '';
+
+        installPhase = ''
           mkdir -p $out/lib
       
           # Copy the built library if it exists

@@ -43,7 +43,7 @@
       };
 
       # Build ai5-core using crane (cargo + nix)
-      ai5-core-native = craneLib {
+      ai5-core-native = crane.lib.${system}.buildRust {
         pname = "ai5-core";
         version = "0.1.0";
         

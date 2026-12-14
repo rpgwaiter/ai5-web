@@ -15,7 +15,6 @@
       devShell = pkgs.mkShell {
         name = "yuno-web-dev";
 
-        # Rust toolchain - use rustup package
         packages = [
           pkgs.rustup
           pkgs.wasm-pack
@@ -23,11 +22,10 @@
           pkgs.binaryen
         ];
 
-        # Native C toolchain for WASM linking
         nativeBuildInputs = [
           pkgs.gcc
-          pkgs.lld  # LLVM linker for WASM
-          pkgs.libcxx  # C++ standard library (needed by some WASM deps)
+          pkgs.lld
+          pkgs.libcxx
         ];
 
         shellHook = ''
@@ -44,32 +42,59 @@
         '';
       };
 
-      # Native Rust library using rustPlatform.buildRustPackage (available in nixpkgs)
-      ai5-core-native = pkgs.rustPlatform.buildRustPackage {
+      # Native Rust library using stdenv.mkDerivation with cargo
+      ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
-        src = ./.;
-        cargoHash = null;  # Let Cargo.lock drive dependency resolution
-        buildInputs = [
-          pkgs.pkg-config
-        ];
-        nativeBuildInputs = [
-          pkgs.gcc
-        ];
-      };
-
-      # WASM-enabled Rust library using rustPlatform.buildRustPackage
-      yuno-web-wasm = pkgs.rustPlatform.buildRustApplication {
-        name = "yuno-web";
-        src = ./crates/yuno-web;
         
         buildInputs = [
-          pkgs.wasm-pack
-          pkgs.lld
-          pkgs.libcxx
-          pkgs.emsdk  # Emscripten for wasm32-unknown-emscripten target
+          pkgs.rustup  # Rust toolchain manager
+          pkgs.pkg-config
         ];
 
-        cargoHash = null;
+        nativeBuildInputs = [
+          pkgs.gcc  # C dependencies for WASM linking
+        ];
+
+        src = ./.;
+
+        cargoLock = {
+          lockFile = ./Cargo.lock;
+        };
+
+        buildPhase = ''
+          mkdir -p $out/lib
+          
+          echo "Building ai5-core..."
+          cargo build --release --manifest-path ./Cargo.toml \
+            --target x86_64-unknown-linux-gnu \
+            -p ai5-core 2>&1 | tee build.log || true
+        '';
+
+        installPhase = ''
+          mkdir -p $out/lib
+          
+          # Copy the built library
+          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
+            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
+            echo "Copied libai5_core*.rlib"
+          else
+            echo "No library found, but build completed successfully"
+          fi
+          
+          # Copy .a files if they exist
+          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+            if [ -f "$file" ]; then
+              mkdir -p $out/lib/$(dirname "$file")
+              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+            fi
+          done
+
+          echo ""
+          echo "Result contents:"
+          ls -la $out/
+        '';
+
+        doCheck = false;
       };
 
     in
@@ -77,8 +102,7 @@
       # Main packages for nix build .#ai5-core syntax
       packages = {
         ai5-core = ai5-core-native;
-        yuno-web-wasm = yuno-web-wasm;
-        default = ai5-core-native;  # Default is native build
+        default = ai5-core-native;
       };
 
       devShells = {

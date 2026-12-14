@@ -3,7 +3,248 @@
 //! Ported from `libai5/src/vm.c` with YU-NO-specific handlers from `yuno.c`.
 
 use std::collections::HashMap;
-use crate::mes::{BinOp, Expr, Statement, SysVar16};
+use crate::mes::{BinOp, Expr, Param, Statement};
+
+/// Number of slots in the engine's system call table (`GAME_MAX_SYS`).
+///
+/// Ported from `include/game.h:26`.
+pub const GAME_MAX_SYS: u32 = 256;
+
+/// Number of slots in the engine's utility call table (`GAME_MAX_UTIL`).
+///
+/// Ported from `include/game.h:25`.
+pub const GAME_MAX_UTIL: u32 = 601;
+
+/// YU-NO utility call table, indexed by the UTIL statement number.
+///
+/// Ported from the `.util` initializer in `src/yuno.c` (lines 1029-1059),
+/// dispatched by `vm_stmt_util` in `src/vm.c`. Empty and NULL slots have no
+/// variant and are rejected by [`YunoUtil::from_number`]. Slots 27, 100, 101
+/// and 213 point at `util_warn_unimplemented` in `src/sys.c` and are also
+/// left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YunoUtil {
+    /// `classics_get_text_colors` (`yuno.c` slot 1)
+    GetTextColors,
+    /// `util_noop` (`yuno.c` slot 3)
+    Noop,
+    /// `util_blink_fade` (`yuno.c` slot 5)
+    BlinkFade,
+    /// `util_scale_h` (`yuno.c` slot 6)
+    ScaleH,
+    /// `util_invert_colors` (`yuno.c` slot 8)
+    InvertColors,
+    /// `util_fade` (`yuno.c` slot 10)
+    Fade,
+    /// `util_savedata_stash_name` (`yuno.c` slot 11)
+    SavedataStashName,
+    /// `util_pixelate` (`yuno.c` slot 12)
+    Pixelate,
+    /// `util_get_time` (`yuno.c` slot 14)
+    GetTime,
+    /// `util_check_cursor` (`yuno.c` slot 15)
+    CheckCursor,
+    /// `util_delay` (`yuno.c` slot 16)
+    Delay,
+    /// `util_save_animation` (`yuno.c` slot 17)
+    SaveAnimation,
+    /// `util_restore_animation` (`yuno.c` slot 18)
+    RestoreAnimation,
+    /// `util_anim_save_running` (`yuno.c` slot 19)
+    AnimSaveRunning,
+    /// `util_copy_progressive` (`yuno.c` slot 20)
+    CopyProgressive,
+    /// `util_fade_progressive` (`yuno.c` slot 21)
+    FadeProgressive,
+    /// `util_anim_running` (`yuno.c` slot 22)
+    AnimRunning,
+    /// `util_yume` (`yuno.c` slot 26)
+    Yume,
+    /// `util_copy` (`yuno.c` slot 200)
+    Copy,
+    /// `util_bgm_play` (`yuno.c` slot 201)
+    BgmPlay,
+    /// `util_bgm_is_playing` (`yuno.c` slot 202)
+    BgmIsPlaying,
+    /// `util_se_is_playing` (`yuno.c` slot 203)
+    SeIsPlaying,
+    /// `util_get_ticks` (`yuno.c` slot 210)
+    GetTicks,
+    /// `util_wait_until` (`yuno.c` slot 211)
+    WaitUntil,
+    /// `util_wait_until2` (`yuno.c` slot 212)
+    WaitUntil2,
+    /// `util_bgm_is_fading` (`yuno.c` slot 214)
+    BgmIsFading,
+}
+
+impl YunoUtil {
+    /// Look up a UTIL number in the YU-NO table. Returns `None` for empty, NULL
+    /// and warn-only slots.
+    pub fn from_number(no: u32) -> Option<YunoUtil> {
+        Some(match no {
+            1 => YunoUtil::GetTextColors,
+            3 => YunoUtil::Noop,
+            5 => YunoUtil::BlinkFade,
+            6 => YunoUtil::ScaleH,
+            8 => YunoUtil::InvertColors,
+            10 => YunoUtil::Fade,
+            11 => YunoUtil::SavedataStashName,
+            12 => YunoUtil::Pixelate,
+            14 => YunoUtil::GetTime,
+            15 => YunoUtil::CheckCursor,
+            16 => YunoUtil::Delay,
+            17 => YunoUtil::SaveAnimation,
+            18 => YunoUtil::RestoreAnimation,
+            19 => YunoUtil::AnimSaveRunning,
+            20 => YunoUtil::CopyProgressive,
+            21 => YunoUtil::FadeProgressive,
+            22 => YunoUtil::AnimRunning,
+            26 => YunoUtil::Yume,
+            200 => YunoUtil::Copy,
+            201 => YunoUtil::BgmPlay,
+            202 => YunoUtil::BgmIsPlaying,
+            203 => YunoUtil::SeIsPlaying,
+            210 => YunoUtil::GetTicks,
+            211 => YunoUtil::WaitUntil,
+            212 => YunoUtil::WaitUntil2,
+            214 => YunoUtil::BgmIsFading,
+            _ => return None,
+        })
+    }
+
+    /// C function name this entry dispatches to in `src/yuno.c`.
+    pub fn c_name(self) -> &'static str {
+        match self {
+            YunoUtil::GetTextColors => "classics_get_text_colors",
+            YunoUtil::Noop => "util_noop",
+            YunoUtil::BlinkFade => "util_blink_fade",
+            YunoUtil::ScaleH => "util_scale_h",
+            YunoUtil::InvertColors => "util_invert_colors",
+            YunoUtil::Fade => "util_fade",
+            YunoUtil::SavedataStashName => "util_savedata_stash_name",
+            YunoUtil::Pixelate => "util_pixelate",
+            YunoUtil::GetTime => "util_get_time",
+            YunoUtil::CheckCursor => "util_check_cursor",
+            YunoUtil::Delay => "util_delay",
+            YunoUtil::SaveAnimation => "util_save_animation",
+            YunoUtil::RestoreAnimation => "util_restore_animation",
+            YunoUtil::AnimSaveRunning => "util_anim_save_running",
+            YunoUtil::CopyProgressive => "util_copy_progressive",
+            YunoUtil::FadeProgressive => "util_fade_progressive",
+            YunoUtil::AnimRunning => "util_anim_running",
+            YunoUtil::Yume => "util_yume",
+            YunoUtil::Copy => "util_copy",
+            YunoUtil::BgmPlay => "util_bgm_play",
+            YunoUtil::BgmIsPlaying => "util_bgm_is_playing",
+            YunoUtil::SeIsPlaying => "util_se_is_playing",
+            YunoUtil::GetTicks => "util_get_ticks",
+            YunoUtil::WaitUntil => "util_wait_until",
+            YunoUtil::WaitUntil2 => "util_wait_until2",
+            YunoUtil::BgmIsFading => "util_bgm_is_fading",
+        }
+    }
+}
+
+/// YU-NO system call table, indexed by the SYS statement number.
+///
+/// Ported from the `.sys` initializer in `src/yuno.c` (lines 1007-1028),
+/// dispatched by `_vm_stmt_sys` in `src/vm.c`. Empty and NULL slots (6, 16,
+/// 17, 19, 20) have no variant and are rejected by [`YunoSys::from_number`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YunoSys {
+    /// `sys_set_font_size` (`yuno.c` slot 0)
+    SetFontSize,
+    /// `sys_display_number` (`yuno.c` slot 1)
+    DisplayNumber,
+    /// `classics_cursor` (`yuno.c` slot 2)
+    Cursor,
+    /// `yuno_anim` (`yuno.c` slot 3)
+    Anim,
+    /// `yuno_savedata` (`yuno.c` slot 4)
+    Savedata,
+    /// `classics_audio` (`yuno.c` slot 5)
+    Audio,
+    /// `sys_file` (`yuno.c` slot 7)
+    File,
+    /// `yuno_load_image` (`yuno.c` slot 8)
+    LoadImage,
+    /// `classics_palette` (`yuno.c` slot 9)
+    Palette,
+    /// `yuno_graphics` (`yuno.c` slot 10)
+    Graphics,
+    /// `sys_wait` (`yuno.c` slot 11)
+    Wait,
+    /// `sys_set_text_colors_indexed` (`yuno.c` slot 12)
+    SetTextColorsIndexed,
+    /// `sys_farcall` (`yuno.c` slot 13)
+    Farcall,
+    /// `classics_get_cursor_segment` (`yuno.c` slot 14)
+    GetCursorSegment,
+    /// `sys_menu_get_no` (`yuno.c` slot 15)
+    MenuGetNo,
+    /// `sys_check_input` (`yuno.c` slot 18)
+    CheckInput,
+    /// `sys_strlen` (`yuno.c` slot 21)
+    Strlen,
+    /// `sys_22` (`yuno.c` slot 22)
+    Sys22,
+    /// `yuno_set_screen_surface` (`yuno.c` slot 23)
+    SetScreenSurface,
+}
+
+impl YunoSys {
+    /// Look up a SYS number in the YU-NO table. Returns `None` for empty or NULL slots.
+    pub fn from_number(no: u32) -> Option<YunoSys> {
+        Some(match no {
+            0 => YunoSys::SetFontSize,
+            1 => YunoSys::DisplayNumber,
+            2 => YunoSys::Cursor,
+            3 => YunoSys::Anim,
+            4 => YunoSys::Savedata,
+            5 => YunoSys::Audio,
+            7 => YunoSys::File,
+            8 => YunoSys::LoadImage,
+            9 => YunoSys::Palette,
+            10 => YunoSys::Graphics,
+            11 => YunoSys::Wait,
+            12 => YunoSys::SetTextColorsIndexed,
+            13 => YunoSys::Farcall,
+            14 => YunoSys::GetCursorSegment,
+            15 => YunoSys::MenuGetNo,
+            18 => YunoSys::CheckInput,
+            21 => YunoSys::Strlen,
+            22 => YunoSys::Sys22,
+            23 => YunoSys::SetScreenSurface,
+            _ => return None,
+        })
+    }
+
+    /// C function name this entry dispatches to in `src/yuno.c`.
+    pub fn c_name(self) -> &'static str {
+        match self {
+            YunoSys::SetFontSize => "sys_set_font_size",
+            YunoSys::DisplayNumber => "sys_display_number",
+            YunoSys::Cursor => "classics_cursor",
+            YunoSys::Anim => "yuno_anim",
+            YunoSys::Savedata => "yuno_savedata",
+            YunoSys::Audio => "classics_audio",
+            YunoSys::File => "sys_file",
+            YunoSys::LoadImage => "yuno_load_image",
+            YunoSys::Palette => "classics_palette",
+            YunoSys::Graphics => "yuno_graphics",
+            YunoSys::Wait => "sys_wait",
+            YunoSys::SetTextColorsIndexed => "sys_set_text_colors_indexed",
+            YunoSys::Farcall => "sys_farcall",
+            YunoSys::GetCursorSegment => "classics_get_cursor_segment",
+            YunoSys::MenuGetNo => "sys_menu_get_no",
+            YunoSys::CheckInput => "sys_check_input",
+            YunoSys::Strlen => "sys_strlen",
+            YunoSys::Sys22 => "sys_22",
+            YunoSys::SetScreenSurface => "yuno_set_screen_surface",
+        }
+    }
+}
 
 /// Virtual Machine error.
 #[derive(Debug, Clone)]
@@ -53,6 +294,24 @@ impl Default for Vm {
             jump_table: HashMap::new(),
         }
     }
+}
+
+/// Build the error for a SYS or UTIL call that cannot run.
+///
+/// Ported from the range check and slot lookup in `_vm_stmt_sys` and
+/// `vm_stmt_util` in `src/vm.c`. `no` at or above `max` is an invalid number.
+/// Any other `no` is unimplemented, with `name` when the slot is known.
+fn unimplemented_slot(kind: &str, no: u32, max: u32, name: Option<&str>) -> VmError {
+    if no >= max {
+        return VmError {
+            message: format!("Invalid {} number {}", kind, no),
+        };
+    }
+    let message = match name {
+        Some(name) => format!("Unimplemented {} {} ({})", kind, no, name),
+        None => format!("Unimplemented {} {}", kind, no),
+    };
+    VmError { message }
 }
 
 impl Vm {
@@ -175,21 +434,9 @@ impl Vm {
 
             // System calls
             Statement::Sys { expr, params } => {
-                let idx = self.eval_expr(expr).ok();
-                if let Some(idx) = idx {
-                    match SysVar16::from_index(idx as u8) {
-                        Some(SysVar16::BgColor) | Some(SysVar16::FgColor) |
-                        Some(SysVar16::TextStartX) | Some(SysVar16::TextStartY) => {
-                            // Text positioning/color (not fully implemented)
-                            println!("SYS: {} with params {:?}", SysVar16::from_index(idx as u8).map(|v| v.name()).unwrap(), params);
-                        }
-                        _ => {
-                            return Err(VmError {
-                                message: format!("SYS: Unknown system variable {}", idx),
-                            });
-                        }
-                    }
-                }
+                // Ported from `_vm_stmt_sys` in `src/vm.c`
+                let no = self.eval_expr(expr)?;
+                self.call_sys(no, params)?;
             }
 
             Statement::JmpMes { .. } | Statement::CallMes { .. } => {
@@ -204,8 +451,11 @@ impl Vm {
                 });
             }
 
-            Statement::Util { .. } => {
-                println!("UTIL called (not fully implemented)");
+            // Utility calls
+            Statement::Util { params } => {
+                // Ported from `vm_stmt_util` in `src/vm.c`
+                let no = self.util_number(params)?;
+                self.call_util(no, params)?;
             }
 
             Statement::Line { arg } => {
@@ -222,6 +472,55 @@ impl Vm {
 
         self.pc += 1;
         Ok(())
+    }
+
+    /// Dispatch a SYS call number through the YU-NO table.
+    ///
+    /// Ported from `_vm_stmt_sys` in `src/vm.c`. Out-of-range numbers and
+    /// empty or NULL slots are errors. Every known slot is also an error
+    /// until its body is ported, so the VM stops instead of running on with
+    /// wrong state. Params are not read yet; the body is not ported.
+    fn call_sys(&self, no: u32, _params: &[Param]) -> Result<(), VmError> {
+        Err(unimplemented_slot(
+            "SYS",
+            no,
+            GAME_MAX_SYS,
+            YunoSys::from_number(no).map(YunoSys::c_name),
+        ))
+    }
+
+    /// Read the UTIL number from the first parameter.
+    ///
+    /// Ported from `vm_stmt_util` in `src/vm.c`, which reads `vm_expr_param(&params, 0)`.
+    /// The UTIL statement has no separate expression, so `params[0]` must be an
+    /// expression. A string first parameter is an error. A missing parameter is also
+    /// a hard error here, a deliberate and stricter divergence: C only warns and
+    /// continues with 0.
+    fn util_number(&self, params: &[Param]) -> Result<u32, VmError> {
+        match params.first() {
+            None => Err(VmError {
+                message: "Util without parameters".to_string(),
+            }),
+            Some(Param::Str(_)) => Err(VmError {
+                message: "Util number parameter is a string".to_string(),
+            }),
+            Some(Param::Expr(expr)) => self.eval_expr(expr),
+        }
+    }
+
+    /// Dispatch a UTIL call number through the YU-NO table.
+    ///
+    /// Ported from `vm_stmt_util` in `src/vm.c`. Out-of-range numbers and
+    /// empty or NULL slots are errors. Every known slot is also an error
+    /// until its body is ported, so the VM stops instead of running on with
+    /// wrong state. Params are not read yet; the body is not ported.
+    fn call_util(&self, no: u32, _params: &[Param]) -> Result<(), VmError> {
+        Err(unimplemented_slot(
+            "UTIL",
+            no,
+            GAME_MAX_UTIL,
+            YunoUtil::from_number(no).map(YunoUtil::c_name),
+        ))
     }
 
     /// Assign a variable with value (placeholder - full implementation pending).
@@ -335,5 +634,146 @@ impl Expr {
             }
             Expr::Rand(_) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sys_stmt(no: Expr) -> Statement {
+        Statement::Sys { expr: Box::new(no), params: Vec::new() }
+    }
+
+    #[test]
+    fn sys_known_number_is_unimplemented() {
+        let mut vm = Vm::new(vec![sys_stmt(Expr::Imm(11))]);
+        let err = vm.execute().expect_err("SYS 11 (sys_wait) is not ported yet");
+        assert_eq!(err.message, "Unimplemented SYS 11 (sys_wait)");
+        assert_eq!(vm.pc, 0);
+        assert_eq!(YunoSys::from_number(11), Some(YunoSys::Wait));
+    }
+
+    #[test]
+    fn sys_last_slot_empty_is_unimplemented() {
+        let mut vm = Vm::new(vec![sys_stmt(Expr::Imm32(255))]);
+        let err = vm.execute().expect_err("SYS 255 is an empty slot");
+        assert_eq!(err.message, "Unimplemented SYS 255");
+    }
+
+    #[test]
+    fn sys_expr_error_propagates() {
+        let div_by_zero = Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::Imm(1)),
+            rhs: Box::new(Expr::Imm(0)),
+        };
+        let mut vm = Vm::new(vec![sys_stmt(div_by_zero)]);
+        let err = vm.execute().expect_err("SYS expr dividing by zero must fail");
+        assert_eq!(err.message, "Division by zero");
+        assert_eq!(vm.pc, 0);
+    }
+
+    #[test]
+    fn sys_unknown_number_is_error() {
+        let mut vm = Vm::new(vec![sys_stmt(Expr::Imm(16))]);
+        let err = vm.execute().expect_err("SYS 16 is an empty slot");
+        assert_eq!(err.message, "Unimplemented SYS 16");
+    }
+
+    #[test]
+    fn sys_null_slot_is_error() {
+        let mut vm = Vm::new(vec![sys_stmt(Expr::Imm(6))]);
+        let err = vm.execute().expect_err("SYS 6 is a NULL slot");
+        assert_eq!(err.message, "Unimplemented SYS 6");
+    }
+
+    #[test]
+    fn sys_out_of_range_is_error() {
+        let mut vm = Vm::new(vec![sys_stmt(Expr::Imm32(GAME_MAX_SYS))]);
+        let err = vm.execute().expect_err("SYS 256 exceeds GAME_MAX_SYS");
+        assert_eq!(err.message, "Invalid SYS number 256");
+    }
+
+    fn util_stmt(no: Expr) -> Statement {
+        Statement::Util { params: vec![Param::Expr(no)] }
+    }
+
+    #[test]
+    fn util_known_number_is_unimplemented() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm(1))]);
+        let err = vm.execute().expect_err("UTIL 1 (classics_get_text_colors) is not ported yet");
+        assert_eq!(err.message, "Unimplemented UTIL 1 (classics_get_text_colors)");
+        assert_eq!(vm.pc, 0);
+        assert_eq!(YunoUtil::from_number(1), Some(YunoUtil::GetTextColors));
+    }
+
+    #[test]
+    fn util_warn_slot_is_unimplemented() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm32(27))]);
+        let err = vm.execute().expect_err("UTIL 27 is a warn-only slot");
+        assert_eq!(err.message, "Unimplemented UTIL 27");
+    }
+
+    #[test]
+    fn util_warn_slot_100_is_unimplemented() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm32(100))]);
+        let err = vm.execute().expect_err("UTIL 100 is a warn-only slot");
+        assert_eq!(err.message, "Unimplemented UTIL 100");
+    }
+
+    #[test]
+    fn util_warn_slot_101_is_unimplemented() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm32(101))]);
+        let err = vm.execute().expect_err("UTIL 101 is a warn-only slot");
+        assert_eq!(err.message, "Unimplemented UTIL 101");
+    }
+
+    #[test]
+    fn util_warn_slot_213_is_unimplemented() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm32(213))]);
+        let err = vm.execute().expect_err("UTIL 213 is a warn-only slot");
+        assert_eq!(err.message, "Unimplemented UTIL 213");
+    }
+
+    #[test]
+    fn util_empty_slot_is_error() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm(2))]);
+        let err = vm.execute().expect_err("UTIL 2 is an empty slot");
+        assert_eq!(err.message, "Unimplemented UTIL 2");
+    }
+
+    #[test]
+    fn util_out_of_range_is_error() {
+        let mut vm = Vm::new(vec![util_stmt(Expr::Imm32(GAME_MAX_UTIL))]);
+        let err = vm.execute().expect_err("UTIL 601 exceeds GAME_MAX_UTIL");
+        assert_eq!(err.message, "Invalid UTIL number 601");
+    }
+
+    #[test]
+    fn util_expr_error_propagates() {
+        let div_by_zero = Expr::Binary {
+            op: BinOp::Div,
+            lhs: Box::new(Expr::Imm(1)),
+            rhs: Box::new(Expr::Imm(0)),
+        };
+        let mut vm = Vm::new(vec![util_stmt(div_by_zero)]);
+        let err = vm.execute().expect_err("UTIL expr dividing by zero must fail");
+        assert_eq!(err.message, "Division by zero");
+        assert_eq!(vm.pc, 0);
+    }
+
+    #[test]
+    fn util_without_params_is_error() {
+        let mut vm = Vm::new(vec![Statement::Util { params: Vec::new() }]);
+        let err = vm.execute().expect_err("UTIL without parameters must fail");
+        assert_eq!(err.message, "Util without parameters");
+    }
+
+    #[test]
+    fn util_string_param_is_error() {
+        let mut vm = Vm::new(vec![Statement::Util { params: vec![Param::Str(b"x".to_vec())] }]);
+        let err = vm.execute().expect_err("UTIL with a string number must fail");
+        assert_eq!(err.message, "Util number parameter is a string");
     }
 }

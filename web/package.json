@@ -1,0 +1,13 @@
+{
+  "name": "yuno-web",
+  "version": "0.1.0",
+  "description": "YU-NO (You Are the One) - ai5-sdl2 engine port for browser",
+  "type": "module",
+  "main": "yuno_web.js",
+  "license": "GPL-2.0-only",
+  "keywords": ["ayu-no", "webassembly", "rust"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/username/yuno-web"
+  }
+}

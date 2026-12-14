@@ -8,7 +8,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    emsdk = nixpkgs.emsdk;
   };
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay }:
@@ -43,19 +42,13 @@
             pkgs.binaryen
             pkgs.pkg-config
             pkgs.python3
-            emsdk
-            # Native C linker needed for cargo wasm builds (build deps like serde)
+            # Native C linker needed for cargo wasm builds (build deps like serde, quote)
             pkgs.gcc
-            pkgs.meson
           ];
 
           shellHook = ''
             echo "yuno-web dev shell: $(rustc --version)"
-            # Source emsdk environment if available
-            if [ -f "$EMSDK/emsdk_env.sh" ]; then
-              source "$EMSDK/emsdk_env.sh" || true
-              export PATH="$EMSDK/upstream/emscripten/bin:$PATH"
-            fi
+            echo "Available: gcc $(gcc --version | head -1)"
           '';
         };
       });

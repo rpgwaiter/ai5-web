@@ -4,9 +4,10 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
+    cargo-nix.url = "github:tweag/cargo-nix/0.18";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -41,27 +42,15 @@
         '';
       };
 
-      # Get rustup from nixpkgs directly - this provides cargo in the build environment
-      rustup = pkgs.rustup;
-      
-      ai5-core-native = pkgs.buildRust {
-        pname = "ai5-core";
-        version = "0.1.0";
-        
+      # Build using cargo-nix
+      ai5-core-native = pkgs.cargoNix.build {
         src = ./.;
-        
-        cargoHash = null;
-      
-        nativeBuildInputs = [
-          rustup
+        crateRoot = "crates/ai5-core";
+        lockFile = ./Cargo.lock;
+        buildInputs = [
           pkgs.pkg-config
           pkgs.gcc
         ];
-
-        meta = {
-          description = "YU-NO engine core library (Rust)";
-          license = pkgs.lib.licenses.gpl2Only;
-        };
       };
 
     in

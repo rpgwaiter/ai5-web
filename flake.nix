@@ -18,12 +18,9 @@
       devShell = pkgs.mkShell {
         name = "yuno-web-dev";
 
-        # Rust toolchain - use rustup from profile for simplicity
+        # Rust toolchain - use rustup package
         packages = [
-          (pkgs.rust-bin.stable.latest.default.override {
-            extensions = [ "rust-src" "clippy" "rustfmt" ];
-            targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
-          })
+          pkgs.rustup
           pkgs.wasm-pack
           pkgs.wasm-bindgen-cli
           pkgs.binaryen
@@ -53,10 +50,7 @@
     in
     {
       packages = {
-        rust-toolchain = pkgs.rust-bin.stable.latest.default.override {
-          extensions = [ "rust-src" "clippy" "rustfmt" ];
-          targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
-        };
+        rustup = pkgs.rustup;
         emsdk = emsdk;
       };
 
@@ -74,9 +68,6 @@
       };
 
       # Also expose flake outputs for nix flake show compatibility
-      packages.default = pkgs.rust-bin.stable.latest.default.override {
-        extensions = [ "rust-src" "clippy" "rustfmt" ];
-        targets = [ "wasm32-unknown-emscripten" "wasm32-unknown-unknown" ];
-      };
+      packages.default = pkgs.rustup;
     };
 }

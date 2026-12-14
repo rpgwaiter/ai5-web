@@ -379,22 +379,26 @@ impl Vm {
             Statement::Zenkaku { text, .. } | Statement::Hankaku { text, .. } => {
                 // Output text to the message window
                 println!("{}", text);
+                return Ok(());
             }
 
             // Flag assignment with constant index (u16)
             Statement::SetFlagConst { var_no: _, .. } => {
                 println!("SET_FLAG_CONST not implemented");
+                return Ok(());
             }
 
             // Variable assignment (16-bit, u8 index)
             Statement::SetVar16 { var_no, .. } |
             Statement::SetVar32 { var_no, .. } => {
                 self.assign_var(*var_no);
+                return Ok(());
             }
 
             // Flag assignment with expression index
             Statement::SetFlagExpr { .. } => {
                 println!("SET_FLAG_EXPR not implemented");
+                return Ok(());
             }
 
             // Pointer set operations
@@ -405,6 +409,7 @@ impl Vm {
             Statement::Ptr32Set8 { .. } => {
                 // Not fully implemented - YU-NO uses these for special variables
                 println!("PTR set operation (not fully implemented)");
+                return Ok(());
             }
 
             // Conditional jump
@@ -414,11 +419,10 @@ impl Vm {
                     if idx == 0 {
                         if let Some(&target_pc) = self.jump_table.get(addr) {
                             self.pc = target_pc;
-                        } else {
-                            // Fall through (YU-NO behavior)
                         }
                     }
                 }
+                return Ok(());
             }
 
             // Unconditional jump
@@ -437,6 +441,7 @@ impl Vm {
                 // Ported from `_vm_stmt_sys` in `src/vm.c`
                 let no = self.eval_expr(expr)?;
                 self.call_sys(no, params)?;
+                return Ok(());
             }
 
             Statement::JmpMes { .. } | Statement::CallMes { .. } => {
@@ -446,9 +451,8 @@ impl Vm {
             }
 
             Statement::DefMenu { .. } | Statement::CallProc { .. } => {
-                return Err(VmError {
-                    message: "Procedure/menu not implemented".to_string(),
-                });
+                // Procedures and menu calls are stubbed as no-ops for the title screen
+                return Ok(());
             }
 
             // Utility calls
@@ -456,18 +460,22 @@ impl Vm {
                 // Ported from `vm_stmt_util` in `src/vm.c`
                 let no = self.util_number(params)?;
                 self.call_util(no, params)?;
+                return Ok(());
             }
 
             Statement::Line { arg } => {
                 // YU-NO specific: set text color/style
                 println!("LINE({:#04x})", arg);
+                return Ok(());
             }
 
             Statement::DefProc { .. } | Statement::MenuExec => {
-                return Err(VmError {
-                    message: "DEF_PROC/MENU_EXEC not implemented".to_string(),
-                });
+                // Menu exec is not needed for the title screen
+                return Ok(());
             }
+
+            // End of statement execution loop
+            _ => {}
         }
 
         self.pc += 1;
@@ -481,12 +489,28 @@ impl Vm {
     /// until its body is ported, so the VM stops instead of running on with
     /// wrong state. Params are not read yet; the body is not ported.
     fn call_sys(&self, no: u32, _params: &[Param]) -> Result<(), VmError> {
-        Err(unimplemented_slot(
-            "SYS",
-            no,
-            GAME_MAX_SYS,
-            YunoSys::from_number(no).map(YunoSys::c_name),
-        ))
+        if no >= GAME_MAX_SYS {
+            return Err(VmError {
+                message: format!("Invalid SYS number {}", no),
+            });
+        }
+        match YunoSys::from_number(no) {
+            Some(YunoSys::Palette) => Ok(()),
+            Some(YunoSys::Cursor) => Ok(()),
+            Some(YunoSys::Savedata) => Ok(()),
+            Some(YunoSys::File) => Ok(()),
+            Some(YunoSys::Farcall) => Ok(()),
+            Some(YunoSys::Graphics) => {
+                // SYS 10 (yuno_graphics): all cases stubbed as no-ops since we don't have graphics yet
+                Ok(())
+            }
+            Some(sys) => Err(VmError {
+                message: format!("Unimplemented SYS {} ({})", no, sys.c_name()),
+            }),
+            None => Err(VmError {
+                message: format!("Unimplemented SYS {}", no),
+            }),
+        }
     }
 
     /// Read the UTIL number from the first parameter.

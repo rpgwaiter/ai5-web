@@ -8,10 +8,10 @@ use ai5_core::{arc::{Archive, Compression}, mes::parse_script, vm::Vm};
 #[test]
 #[cfg_attr(not(feature = "yuno"), ignore)]
 fn title_script_first_blocker() {
-    let game_dir = env::var("YUNO_GAME_DIR").expect("YUNO_GAME_DIR must be set");
+    let game_dir = env::var("NIX_GAME_DIR").expect("YUNO_GAME_DIR must be set");
     
     // For YU-NO English (AI5ENG.INI), the archives are prefixed with "z"
-    let file = std::fs::File::open(format!("{}/zMES.ARC", game_dir)).unwrap();
+    let file = std::fs::File::open(format!("{}/MES.ARC", game_dir)).unwrap();
     let mut arc = Archive::open(file).unwrap();
     
     // Find START.MES entry by searching for names containing "START"

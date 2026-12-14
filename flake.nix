@@ -41,12 +41,12 @@
         '';
       };
 
-      # Use pkgs.cargo with system rustup toolchain configured for this specific crate
+      # Build only the ai5-core crate using cargo from pkgs with proper locking
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
         buildInputs = [
-          pkgs.cargo  # Use cargo directly
+          pkgs.cargo  # Use cargo directly for building
         ];
         
         nativeBuildInputs = [
@@ -54,7 +54,8 @@
           pkgs.gcc
         ];
 
-        src = ./.;
+        # Only include the ai5-core crate, not the full workspace
+        src = ./crates/ai5-core;
         
         buildPhase = ''
           mkdir -p $out/lib
@@ -63,9 +64,9 @@
           echo "Cargo version: $(cargo --version)"
           echo ""
           
+          # Build only the ai5-core library crate, locked to Cargo.lock
           cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log
+            --target x86_64-unknown-linux-gnu 2>&1 | tee build.log
       
           mkdir -p $out/lib
       
@@ -75,7 +76,7 @@
             echo "Copied libai5_core.rlib to $out/lib/"
           else
             echo "Warning: libai5_core.rlib not found, checking alternatives..."
-            find target/x86_64-unknown-linux-gnu/release -name "*.rlib" 2>/dev/null | head -10 || true
+            ls -la target/x86_64-unknown-linux-gnu/release/*.rlib 2>/dev/null || true
           fi
       
           # Copy .so shared library if it exists

@@ -41,32 +41,26 @@
         '';
       };
 
-      # Check if there's a rust package in nixpkgs we can use
+      # Try using buildRustSource from nixpkgs if available
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [
-          pkgs.pkg-config
+        buildInputs = [];
+        
+        nativeBuildInputs = [
+          pkgs.makeWrapper  # For adding cargo to PATH
         ];
-
-        nativeBuildInputs = [];
 
         src = ./.;
         
-        # Use cargo from nixpkgs if available, otherwise from profile
+        # Use cargo from rustup in profile via makeWrapper
         buildPhase = ''
           mkdir -p $out/lib
       
+          # Add cargo from profile to PATH for the build
           export PATH="$PATH:/home/robots/.cargo/bin"
-          export CARGO_HOME="/home/robots/.cargo"
           
           echo "Building ai5-core with cargo..."
-          
-          # First try to see if cargo is in the nix profile
-          if ! command -v cargo &> /dev/null; then
-            echo "Cargo not found, trying rustup from profile..."
-          fi
-      
           cargo build --release --manifest-path ./Cargo.toml \
             --target x86_64-unknown-linux-gnu \
             -p ai5-core 2>&1 | tee build.log || true

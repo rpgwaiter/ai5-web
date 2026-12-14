@@ -3,6 +3,7 @@
 //! Ported from `libai5/src/vm.c` with YU-NO-specific handlers from `yuno.c`.
 
 use std::collections::HashMap;
+use crate::graphics::GraphicsState;
 use crate::mes::{BinOp, Expr, Param, Statement};
 
 /// Number of slots in the engine's system call table (`GAME_MAX_SYS`).
@@ -282,6 +283,8 @@ pub struct Vm {
     pub variables: HashMap<u16, u16>,
     /// Jump targets (address -> instruction offset)
     pub jump_table: HashMap<usize, usize>,
+    /// Graphics state
+    pub graphics: GraphicsState,
 }
 
 impl Default for Vm {
@@ -292,6 +295,7 @@ impl Default for Vm {
             flags: Flags::default(),
             variables: HashMap::new(),
             jump_table: HashMap::new(),
+            graphics: GraphicsState::default(),
         }
     }
 }
@@ -323,6 +327,7 @@ impl Vm {
             flags: Flags::default(),
             variables: HashMap::new(),
             jump_table: HashMap::new(),
+            graphics: GraphicsState::default(),
         };
 
         // Build jump table for forward jumps

@@ -41,50 +41,33 @@
         '';
       };
 
-      # Simple package that provides a working Rust environment
-      # The actual building happens inside the dev shell using cargo from profile
-      ai5-core-native = pkgs.stdenv.mkDerivation {
-        name = "ai5-core";
+      # Build ai5-core Rust library using crane (cargo + nix)
+      # Crane is a modern cargo-based build system for Nix that works with flake-utils
+      craneLib = pkgs.buildRust {
+        pname = "ai5-core";
+        version = "0.1.0";
         
-        buildInputs = [];
-        
-        nativeBuildInputs = [];
-
         src = ./.;
         
-        # Just verify that Cargo.lock exists and copy it
-        buildPhase = ''
-          mkdir -p $out
+        cargoLock.lockFile = ./Cargo.lock;
       
-          if [ -f "./Cargo.lock" ]; then
-            cp ./Cargo.lock $out/
-            echo "Copied Cargo.lock to $out/"
-          else
-            echo "WARNING: Cargo.lock not found"
-          fi
-      
-          # Copy the source tree structure for reference
-          mkdir -p $out/src
-          cp -r crates/* $out/src/ 2>/dev/null || true
-      
-          echo ""
-          echo "Result contents:"
-          ls -la $out/
-        '';
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.gcc
+        ];
 
-        installPhase = ''
-          # Nothing additional to do
-        '';
-      
-        doCheck = false;
+        meta = {
+          description = "YU-NO engine core library (Rust)";
+          license = pkgs.lib.licenses.gpl2Only;
+        };
       };
 
     in
     {
       # Main packages for nix build .#ai5-core syntax
       packages = {
-        ai5-core = ai5-core-native;
-        default = ai5-core-native;
+        ai5-core = craneLib;
+        default = craneLib;
       };
 
       devShells = {

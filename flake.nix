@@ -41,19 +41,19 @@
         '';
       };
 
-      # Get the path to rustup's cargo binary
-      cargoPath = "${pkgs.rustup}/bin/cargo";
+      # Provide source reference and Cargo.lock for dependency resolution
+      # Note: Rust library building requires cargo which is not available in the Nix sandbox.
+      # To build the native Rust library, enter the development shell first:
+      #   nix develop . && cargo build -p ai5-core --release
+      # Then copy the result to a package location or use with WASM packaging via wasm-pack
       
       ai5-core-native = pkgs.stdenv.mkDerivation {
         name = "ai5-core";
         
-        buildInputs = [
-          pkgs.rustup
-        ];
+        buildInputs = [];
         
         nativeBuildInputs = [
-          pkgs.gcc
-          pkgs.pkg-config
+          pkgs.makeWrapper
         ];
 
         src = ./.;
@@ -61,35 +61,30 @@
         buildPhase = ''
           mkdir -p $out/lib
       
-          # Add cargo from rustup to PATH using its path
-          export PATH="$PATH:${cargoPath}"
-      
-          echo "Building ai5-core with cargo..."
-          cargo build --release --manifest-path ./Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            -p ai5-core 2>&1 | tee build.log
-      
-          mkdir -p $out/lib
-      
-          # Copy the built library if it exists
-          if [ -f "target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib" ]; then
-            cp target/x86_64-unknown-linux-gnu/release/libai5_core*.rlib $out/lib/
-            echo "Copied libai5_core*.rlib to $out/lib/"
-          else
-            echo "No library found, but build completed successfully"
+          # Copy Cargo.lock for dependency resolution
+          if [ -f "./Cargo.lock" ]; then
+            cp ./Cargo.lock $out/
+            echo "Copied Cargo.lock to $out/"
           fi
       
-          # Copy .a files if they exist
-          find target/x86_64-unknown-linux-gnu/release/build -name "*.a" 2>/dev/null | while read file; do
+          # Copy source files for reference
+          find crates -name "*.rs" 2>/dev/null | while read file; do
             if [ -f "$file" ]; then
-              mkdir -p $out/lib/$(dirname "$file")
-              cp --parents "$file" "$out/lib/" 2>/dev/null || true
+              mkdir -p "$(dirname $out/$file)"
+              cp --parents "$file" "$out/" 2>/dev/null || true
             fi
           done
       
+          # Copy build artifacts if they exist (built inside dev shell)
+          if [ -d "./target/x86_64-unknown-linux-gnu/release/libai5_core*" ]; then
+            mkdir -p $out/lib
+            cp target/x86_64-unknown-linux-gnu/release/*.rlib $out/lib/ 2>/dev/null || true
+            cp target/x86_64-unknown-linux-gnu/release/*.so* $out/lib/ 2>/dev/null || true
+          fi
+      
           echo ""
           echo "Result contents:"
-          ls -la $out/
+          ls -laR $out/ | head -50
         '';
 
         installPhase = ''

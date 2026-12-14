@@ -1,28 +1,22 @@
 {
-  description = "yuno-web: YU-NO (elf Classics) engine port in Rust/WebAssembly";
+  description = "yuno-web: YU-NO (You Are the One) engine port in Rust/WebAssembly";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, rust-overlay }:
+  outputs = { self, nixpkgs, flake-utils }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs {
           inherit system;
-          overlays = [ (import rust-overlay) ];
         };
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "clippy" "rustfmt" ];
           targets = [ "wasm32-unknown-unknown" ];
         };
-
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
@@ -42,13 +36,20 @@
             pkgs.binaryen
             pkgs.pkg-config
             pkgs.python3
-            # Native C linker needed for cargo wasm builds (build deps like serde, quote)
+            # Native C toolchain needed for WASM build-deps (serde, quote, etc.)
             pkgs.gcc
+            # Full Emscripten SDK for linking WASM modules
+            pkgs.emsdk
           ];
 
           shellHook = ''
-            echo "yuno-web dev shell: $(rustc --version)"
-            echo "Available: gcc $(gcc --version | head -1)"
+            echo "=== yuno-web dev shell ===" 
+            echo "Rustc: $(rustc --version)"
+            echo "GCC: $(gcc --version 2>/dev/null | head -1)"
+            if [ -f "$EMSDK/emsdk_env.sh" ]; then
+              source "$EMSDK/emsdk_env.sh" || true
+              echo "EMSDK activated at: $EMSDK"
+            fi
           '';
         };
       });

@@ -1,2 +1,2 @@
-[target.wasm32-unknown-emscripten]
-rustflags = []
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-fuse-ld=/nix/store/rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0/bin/gcc"]

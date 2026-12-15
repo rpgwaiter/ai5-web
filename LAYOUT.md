@@ -28,12 +28,19 @@ browser. No C toolchain is used anywhere in the build.
 | `crates/ai5-core/src/arc.rs` | `.ARC` archive reader (typical XOR-index format) |
 | `crates/ai5-core/src/lzss.rs` | Byte-aligned LZSS decompressor |
 | `crates/ai5-core/src/config.rs` | `AI5WIN.INI` / `AI5ENG.INI` parser |
-| `crates/ai5-core/src/mes.rs` | MES script parser (YU-NO opcode table, expressions, statements) |
-| `crates/ai5-core/src/vm.rs` | Script VM: executes parsed MES statements, YU-NO handlers, flags |
+| `crates/ai5-core/src/mes.rs` | MES parser. Analysis tool only, not used at runtime |
+| `crates/ai5-core/src/memory.rs` | Flat 32-bit address space (`struct memory`), YU-NO layout and sysvar indices |
+| `crates/ai5-core/src/tables.rs` | YU-NO SYS and UTIL dispatch tables |
+| `crates/ai5-core/src/vm.rs` | Bytecode interpreter over `Memory`: statements, expressions, calls, syscalls |
+| `crates/ai5-core/src/graphics.rs` | 640×400 framebuffer, palette, indexed blit |
+| `docs/mes-format.md` | **MES format and VM reference** (memory layout, opcodes, quirks, syscall status) |
 | `crates/ai5-core/tests/mes_parsing.rs` | Synthetic MES parser tests (no game files needed) |
 | `crates/ai5-core/tests/yuno_archives.rs` | Integration tests against real game files (env-gated) |
+| `crates/ai5-core/tests/yuno_title.rs` | Runs the real START.MES (env-gated, skips without `YUNO_GAME_DIR`) |
 | `crates/ai5-core/examples/arc_dump.rs` | Dev tool: dump an archive's index |
 | `crates/ai5-core/examples/mes_dump.rs` | Dev tool: dump/parse a MES script |
+| `crates/ai5-core/examples/hexdump.rs` | Dev tool: decoded bytes of one archive entry |
+| `crates/ai5-core/examples/run_script.rs` | Dev tool: run a script from a game dir and print the syscall trace |
 | `crates/yuno-web/` | wasm-bindgen glue. Only crate allowed to use `wasm-bindgen`. |
 | `wasm/` | Compiled WebAssembly output (`wasm/pkg/` is build output, git-ignored) |
 | `frontend/` | Web UI (HTML, JS, CSS) for the hosted application |
@@ -57,7 +64,9 @@ YUNO_GAME_DIR="$PWD/Games/YUNO" cargo test -p ai5-core --test yuno_archives
 cargo run -q -p ai5-core --example arc_dump -- Games/YUNO/zDATA.ARC
 
 # build the wasm package for the web shell
-wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
+wasm-pack build crates/yuno-web --target web --out-dir ../../wasm
+# real-file script run with syscall trace
+YUNO_GAME_DIR="$PWD/Games/YUNO" cargo run -q -p ai5-core --example run_script -- START.MES
 
 # serve the site
 python3 -m http.server -d web
@@ -109,12 +118,11 @@ missing, the submodule isn't initialised.
 
 ## Known gaps / next steps
 
-- MES parser and VM exist in `mes.rs` / `vm.rs` with synthetic tests only. They
-  have not yet been checked against real scripts from `zMES.ARC`; do that with
-  `mes_dump` and the env-gated integration tests.
-- LZSS output is verified for structure only (sizes, no panics), not against a
-  known-good decoded script. Verify this against decoded MES output.
-- `yuno-web` only exposes INI parsing; no archive, script, or rendering bindings yet.
+- The VM runs the real START.MES up to MENUEXEC (title menu). Next blockers are
+  listed in `docs/mes-format.md` section 9: English text path, MENUEXEC, input,
+  glyph rendering, graphics operations.
+- `yuno-web` exposes archives, `run_script` (returns the BGRA framebuffer), and the
+  syscall trace. Rendering is not in the browser yet.
 - Shell output in this environment sometimes comes back garbled or missing.
   Redirect output to a file under `/tmp` and read it back.
 

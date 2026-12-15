@@ -1,15 +1,21 @@
 //! WebAssembly entry points for the YU-NO engine.
 //!
 //! wasm32-unknown-unknown has no filesystem, so game files are injected from
-//! the browser (IndexedDB -> `register_file`) into an in-memory registry that
-//! the engine reads through `std::io::Cursor`.
+//! the browser (IndexedDB -> `register_file`) into an in-memory registry. The
+//! engine reads them through [`GameFiles`], which opens the archives over
+//! `std::io::Cursor`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 
 use wasm_bindgen::prelude::*;
-use ai5_core::{Archive, Compression, Vm};
+use ai5_core::{Archive, Compression, GameFiles, Vm};
+
+/// Archive holding data files (`asset_data_load`).
+const DATA_ARCHIVE: &str = "DATA.ARC";
+/// Archive holding CG/background images (`_asset_cg_load`).
+const BG_ARCHIVE: &str = "BG.ARC";
 
 thread_local! {
     /// Registered game files: upper-case name -> raw bytes.
@@ -44,70 +50,68 @@ pub fn registered_files() -> Vec<String> {
     FILES.with(|files| files.borrow().keys().cloned().collect())
 }
 
-/// Execute a MES script and return the framebuffer as a flat byte vector.
+/// Read one entry from a registered archive, if both exist and parse.
+fn read_archive_entry(archive: &str, entry: &str, compression: Compression) -> Option<Vec<u8>> {
+    let bytes = FILES.with(|files| files.borrow().get(&archive.to_ascii_uppercase()).cloned())?;
+    let mut arc = Archive::open(Cursor::new(bytes)).ok()?;
+    arc.read_by_name(&entry.to_ascii_uppercase(), compression).ok()
+}
+
+/// [`GameFiles`] backed by the browser-side registry.
+struct WebFiles {
+    mes_archive: String,
+}
+
+impl GameFiles for WebFiles {
+    fn mes(&mut self, name: &str) -> Option<Vec<u8>> {
+        read_archive_entry(&self.mes_archive, name, Compression::Lzss)
+    }
+    fn data(&mut self, name: &str) -> Option<Vec<u8>> {
+        read_archive_entry(DATA_ARCHIVE, name, Compression::Lzss)
+    }
+    fn cg(&mut self, name: &str) -> Option<Vec<u8>> {
+        read_archive_entry(BG_ARCHIVE, name, Compression::Raw)
+    }
+    fn save(&mut self, name: &str) -> Option<Vec<u8>> {
+        FILES.with(|files| files.borrow().get(&name.to_ascii_uppercase()).cloned())
+    }
+}
+
+/// Run a MES script and return the framebuffer as little-endian BGRA bytes.
 ///
-/// `archive` is the name of a registered archive (e.g. `MES.ARC`); `entry` is
-/// the script entry inside it (e.g. `START.MES`). Execution stops at the first
-/// VM error; the trace up to that point is available via [`take_syscall_trace`].
+/// `archive` is the registered MES archive (e.g. `MES.ARC`); `entry` is the
+/// script inside it (e.g. `START.MES`). Execution stops at the first error.
+/// The error is logged to the console, the framebuffer drawn so far is still
+/// returned, and the trace is available from [`take_syscall_trace`].
 #[wasm_bindgen]
 pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
-    let bytes = FILES.with(|files| {
-        files
-            .borrow()
-            .get(&archive.to_ascii_uppercase())
-            .cloned()
-    })
-    .ok_or_else(|| {
-        format!(
+    if !FILES.with(|f| f.borrow().contains_key(&archive.to_ascii_uppercase())) {
+        return Err(format!(
             "Archive not registered: {} (registered: {:?})",
             archive,
             registered_files()
-        )
-    })?;
+        ));
+    }
+    let files = WebFiles { mes_archive: archive.to_ascii_uppercase() };
+    let mut vm = Vm::new(Box::new(files));
+    let result = vm.run_mes(entry);
 
-    let mut archive =
-        Archive::open(Cursor::new(bytes)).map_err(|e| format!("Archive open error: {}", e))?;
-
-    let script_bytes = archive
-        .read_by_name(entry, Compression::Lzss)
-        .map_err(|e| format!("Failed to read entry {} from archive: {}", entry, e))?;
-
-    let script = ai5_core::mes::parse_script(&script_bytes)
-        .map_err(|e| format!("MES parse error: {}", e))?;
-
-    let mut vm = Vm::new(script.statements);
-
-    // Run until the script ends or the first VM error. Errors do not advance
-    // the pc, so looping on them would spin forever.
-    let mut error: Option<String> = None;
-    while vm.pc < vm.statements.len() {
-        if let Err(e) = vm.execute() {
-            error = Some(format!("VM error at stmt[{}]: {}", vm.pc, e));
-            break;
-        }
+    if let Err(e) = &result {
+        web_sys::console::error_1(&format!("VM stopped in {}: {}", entry, e).into());
     }
 
-    // Keep the VM alive for trace inspection; extract the framebuffer now.
-    let fb = vm.graphics.pixel_data().to_vec();
-    LAST_VM.with(|vm_slot| *vm_slot.borrow_mut() = Some(vm));
-
-    if let Some(msg) = error {
-        // Surface the error but still return the framebuffer drawn so far.
-        // The frontend reads the trace via take_syscall_trace().
-        web_sys::console::error_1(&msg.into());
-    }
-
-    let mut result = Vec::with_capacity(fb.len() * 4);
+    let fb = vm.graphics.pixel_data();
+    let mut out = Vec::with_capacity(fb.len() * 4);
     for pixel in fb {
-        result.extend_from_slice(&pixel.to_le_bytes());
+        out.extend_from_slice(&pixel.to_le_bytes());
     }
-    Ok(result)
+    LAST_VM.with(|vm_slot| *vm_slot.borrow_mut() = Some(vm));
+    Ok(out)
 }
 
 /// Take (and clear) the syscall trace log of the most recent `run_script`.
 ///
-/// Returns one line per traced event: syscall dispatches with their parameters
-/// and outcome, plus statements the VM skipped as unimplemented.
+/// Returns one line per SYS/UTIL call with its parameters and outcome, plus warnings.
 #[wasm_bindgen]
 pub fn take_syscall_trace() -> Vec<String> {
     LAST_VM.with(|vm_slot| match vm_slot.borrow_mut().as_mut() {
@@ -116,7 +120,7 @@ pub fn take_syscall_trace() -> Vec<String> {
     })
 }
 
-/// Get the framebuffer size in bytes (320x240 RGBA).
+/// Get the framebuffer size in bytes (640x400 BGRA).
 #[wasm_bindgen]
 pub fn get_framebuffer_size() -> usize {
     ai5_core::graphics::SCREEN_WIDTH as usize * ai5_core::graphics::SCREEN_HEIGHT as usize * 4

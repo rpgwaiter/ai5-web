@@ -6,9 +6,9 @@ use std::fmt;
 use crate::font::rasterize_string;
 use crate::gp8::Gp8Image;
 
-/// Maximum screen resolution (320x240 for YU-NO)
-pub const SCREEN_WIDTH: u16 = 320;
-pub const SCREEN_HEIGHT: u16 = 240;
+/// Screen resolution of the YU-NO main surface (`game_yuno.surface_sizes[0]`, `yuno.c`).
+pub const SCREEN_WIDTH: u16 = 640;
+pub const SCREEN_HEIGHT: u16 = 400;
 
 /// Graphics state that VM syscalls interact with.
 #[derive(Debug, Clone)]
@@ -130,6 +130,29 @@ impl GraphicsState {
     pub fn set_palette(&mut self, index: u16, color: [u8; 4]) {
         if index < self.palette.len() as u16 {
             self.palette[index as usize] = color;
+        }
+    }
+
+    /// Draw an 8-bit indexed image at (x, y), clipped to the screen.
+    ///
+    /// `color` entries are raw `[B, G, R, 0]` bytes from the GP8 header. The
+    /// blit is opaque: index 0 is not treated as transparent yet.
+    pub fn blit_indexed(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8], palette: &[[u8; 4]]) {
+        for row in 0..h as usize {
+            let py = y as usize + row;
+            if py >= SCREEN_HEIGHT as usize {
+                break;
+            }
+            for col in 0..w as usize {
+                let px = x as usize + col;
+                let Some(&idx) = pixels.get(row * w as usize + col) else { return };
+                if px >= SCREEN_WIDTH as usize {
+                    break;
+                }
+                let [b, g, r, _] = palette.get(idx as usize).copied().unwrap_or([0, 0, 0, 0]);
+                self.foreground[py * SCREEN_WIDTH as usize + px] =
+                    0xFF000000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+            }
         }
     }
 

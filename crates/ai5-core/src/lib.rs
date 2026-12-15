@@ -9,10 +9,12 @@ pub mod font;
 pub mod gp8;
 pub mod graphics;
 pub mod mes;
+pub mod memory;
+pub mod tables;
 pub mod vm;
 pub mod lzss;
 
 pub use arc::{Archive, ArcError, Compression, Entry};
 pub use config::{Config, ConfigError};
 pub use mes::{MesError, Expr, BinOp, Statement};
-pub use vm::{Vm, VmError};
+pub use vm::{GameFiles, Vm, VmError};

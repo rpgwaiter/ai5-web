@@ -35,7 +35,9 @@ browser. No C toolchain is used anywhere in the build.
 | `crates/ai5-core/examples/arc_dump.rs` | Dev tool: dump an archive's index |
 | `crates/ai5-core/examples/mes_dump.rs` | Dev tool: dump/parse a MES script |
 | `crates/yuno-web/` | wasm-bindgen glue. Only crate allowed to use `wasm-bindgen`. |
-| `web/` | Static site (`index.html`, `main.js`). `web/pkg/` is build output. |
+| `wasm/` | Compiled WebAssembly output (`wasm/pkg/` is build output, git-ignored) |
+| `frontend/` | Web UI (HTML, JS, CSS) for the hosted application |
+| `serve.py` | Development HTTP server for testing the frontend |
 | `README.md` | Project plan, phases, milestones |
 
 **Naming rule:** the core crate is `ai5-core` (named after the engine), not

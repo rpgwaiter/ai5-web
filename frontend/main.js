@@ -2,7 +2,7 @@
 // Port of ai5-sdl2 engine for browser
 
 async function loadWasm() {
-  const bytes = await fetch('./pkg/yuno_web_bg.wasm').then(r => r.arrayBuffer());
+  const bytes = await fetch('../wasm/pkg/yuno_web_bg.wasm').then(r => r.arrayBuffer());
   const { instance } = await WebAssembly.instantiate(bytes);
   
   return instance;

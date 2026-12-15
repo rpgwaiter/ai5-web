@@ -3,7 +3,7 @@ Games/
 
 /target
 /crates/yuno-web/pkg/
-/web/pkg/
+/wasm/pkg/
 
 #nix build
 result

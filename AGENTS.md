@@ -1,34 +1,83 @@
-# Project rules
+# AGENTS.md
 
-> Rust → WebAssembly port of the ai5-sdl2 engine (C/SDL2, elf AI5WIN) to play
-> YU-NO (elf Classics, 2000) in the browser. Full context in `LAYOUT.md`.
+Rust → WebAssembly port of the ai5-sdl2 engine (C/SDL2, elf AI5WIN), to play
+YU-NO (elf Classics, 2000) in the browser.
 
-## Conventions
-- Rust 2021 workspace, two crates: `ai5-core` (pure engine core: `arc`, `lzss`, `config`, `mes`, `vm`) and `yuno-web` (wasm-bindgen glue, currently only INI parsing).
-- `ai5-core` stays platform-independent: no `wasm-bindgen`, `web-sys`, or `std::fs` in library code. `Archive<R: Read + Seek>` is generic on purpose. Only `yuno-web` may touch browser APIs.
-- No C toolchain anywhere: no meson, make, Emscripten, or C dependencies. `external/ai5-sdl2/` is a read-only C reference; its `subprojects/libai5` submodule is **not** populated by default — `git submodule update --init subprojects/libai5` before reading C sources.
-- Port, don't guess: every format detail cites the C function it mirrors (doc comments already do, e.g. `libai5/src/mes/parse.c`). Read the C source before inventing a format.
-- Preserve reference quirks that affect correctness: 32-bit wrapping arithmetic in index validation; truncated-LZSS tolerance.
-- YU-NO specifics: compressed entries use **byte-aligned** LZSS (`lzss::decompress`), not the bitwise variant; entry names are Shift-JIS raw bytes in `Entry::name` — no UTF-8 decoding yet.
-- Archives are large (`MUSIC.ARC` ≈ 1.8 GB): read entries on demand via `Seek`; never read a whole archive into memory.
-- No copyrighted data in the repo. Game files live in `Games/` (git-ignored, user's own copy — never commit or bundle).
-- Naming: core crate is named after the engine (`ai5-core`), not the game; game-specific data belongs in `Games/` and manifests.
-- License: GPL-2.0-only (the C reference is GPL-2.0-only; a port is a derivative work). Keep attribution to the C source; no copyrighted assets in the repo.
+Read this file, then `LAYOUT.md` (repo map). For MES bytecode or VM work, also
+read `docs/mes-format.md`.
+
+## Quick facts
+
+- `crates/ai5-core/`: platform-independent engine. `arc`, `lzss`, `config`,
+  `mes` (parser, analysis only), `memory` (flat address space), `vm`
+  (bytecode interpreter), `tables` (SYS/UTIL), `graphics`, `gp8`, `font`.
+- `crates/yuno-web/`: wasm-bindgen glue. The only crate that may use browser APIs.
+- `frontend/`: web UI and dev server. `wasm/`: wasm build output (git-ignored).
+- `external/ai5-sdl2/`: read-only C reference. Its `subprojects/libai5` submodule
+  is empty by default. Run `git submodule update --init subprojects/libai5` before
+  reading those sources.
+- `Games/YUNO/`: the user's own game files (git-ignored). Never commit or bundle them.
+
+## Commands
+
+Run cargo through the nix shell. A plain `cargo` link fails (`cannot open Scrt1.o`).
+If `nix` is not on PATH, use `export PATH=/nix/var/nix/profiles/per-user/root/profile/bin:$PATH`.
+
+```sh
+nix develop --command cargo test --workspace                       # all synthetic tests
+YUNO_GAME_DIR="$PWD/Games/YUNO" nix develop --command cargo test --workspace   # plus real-file tests
+nix develop --command wasm-pack build crates/yuno-web --target web --out-dir ../../wasm
+YUNO_GAME_DIR="$PWD/Games/YUNO" nix develop --command cargo run -q -p ai5-core --example run_script -- START.MES
+```
+
+Shell output is sometimes garbled or missing. Redirect long output to a file
+under `/tmp` and read the file back.
+
+## Definition of done
+
+- `cargo test --workspace` is green. Run it with `YUNO_GAME_DIR` set when you touch
+  the VM, memory, or archive code.
+- If `yuno-web` or `frontend/` changed, rebuild the wasm package and check the page
+  in the browser.
+- New engine behaviour has a unit test that encodes the expected bytes or values.
+
+## Porting rules
+
+- Port, don't guess. Read the C function before writing Rust. Cite it in the doc
+  comment, e.g. `/// Ported from \`vm_stmt_ptr16_set8\` in \`src/vm.c\`.`
+- Preserve reference quirks that affect behaviour: 32-bit wrapping pointer
+  arithmetic, `var - 1` on `var == 0`, the no-`-1` in PTR16_GET8, truncated-LZSS
+  tolerance. Record each quirk in `docs/mes-format.md` section 5 or 7.
+- Record every intentional divergence from C in `docs/mes-format.md` section 7.
+- YU-NO specifics: compressed entries use **byte-aligned** LZSS (`lzss::decompress`),
+  not the bitwise variant. Entry names are Shift-JIS raw bytes. Do not decode them
+  to UTF-8 unless the task requires it.
+- The VM runs MES bytecode straight from `Memory`. Do not reintroduce a
+  pre-parsed statement list at runtime.
+- Unimplemented syscalls must not fail silently. Use an explicit `STUB:` outcome
+  (logged and skipped) or an error (stops the run). Both show in the trace.
+
+## Code rules
+
+- `ai5-core` library code has no `wasm-bindgen`, `web-sys`, or `std::fs`. Only
+  `yuno-web` and tests/examples may touch the filesystem or browser.
+- `Archive<R: Read + Seek>` is generic on purpose. Never read a whole archive into
+  memory. `MUSIC.ARC` is about 1.8 GB.
+- Errors are hand-rolled types with context (`MesError`, `VmError`). No
+  `thiserror` or `anyhow`. Never swallow an error.
+- Match the surrounding style. Do not add new patterns unless the task asks.
+- Comments: keep them sparse. Add one only when the behaviour is not obvious from
+  the code, and when it cites C.
 
 ## Tests
-- Location: unit tests inline (`#[cfg(test)]` in `arc.rs`, `lzss.rs`, `config.rs`); integration tests in `crates/ai5-core/tests/` (`mes_parsing.rs` synthetic, `yuno_archives.rs` real files); dev tools as examples (`arc_dump.rs`, `mes_dump.rs`).
-- Run: `cargo test -p ai5-core` (synthetic, always). Real-file tests are env-gated: `YUNO_GAME_DIR="$PWD/Games/YUNO" cargo test -p ai5-core --test yuno_archives`.
-- Tests needing real game files must be env-gated and skip cleanly when the variable is unset.
-- A change is not done until its tests are green; when `yuno-web` changes, also run `wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg`.
 
-## Style
-- Match surrounding code; don't introduce new patterns unasked.
-- No `thiserror`/`anyhow` — hand-rolled error types with context (e.g. `MesError` carries the failing script address). Preserve that style; never swallow errors.
-- Doc comments on public items cite the C reference they port from.
-- Shell output in this environment sometimes comes back garbled or missing: redirect long output to a file under `/tmp` and read it back.
+- Unit tests are inline (`#[cfg(test)]`). Integration tests live in
+  `crates/ai5-core/tests/`.
+- Tests that need game files are env-gated: they read `YUNO_GAME_DIR` and return
+  early when it is unset.
+- Dev tools are examples in `crates/ai5-core/examples/`: `arc_dump`, `mes_dump`,
+  `hexdump`, `run_script`.
 
-## Delegation norms (for the orchestrator)
-- Decompose into independent, bounded tasks before dispatching (parser vs VM vs wasm bindings vs web shell are separate tasks).
-- Each task brief must be self-contained — assume zero shared context: name the target crate/module, the C reference file(s) to consult in `external/ai5-sdl2/`, and the exact verify command.
-- Two-stage review (spec, then quality) before integration.
-- Verify before claiming done: `cargo test --workspace` plus the wasm build when `yuno-web` changed; check decoded output against expected file sizes.
+## Licence and data
+
+- No copyrighted game assets in the repo, and no game files in commits.

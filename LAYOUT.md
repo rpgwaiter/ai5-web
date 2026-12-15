@@ -117,3 +117,32 @@ missing, the submodule isn't initialised.
 - `yuno-web` only exposes INI parsing; no archive, script, or rendering bindings yet.
 - Shell output in this environment sometimes comes back garbled or missing.
   Redirect output to a file under `/tmp` and read it back.
+
+## Frontend / dev-server architecture
+
+- `frontend/server.js`: Express static server on **8081** + `ws` WebSocket file
+  server on **8082**. Both bind all interfaces by default, so the dev server is
+  reachable from other devices on the LAN (e.g. `http://<lan-ip>:8081`) and via
+  Tailscale. The client builds its WS URL from `location.hostname`, so it follows
+  whichever address the page was loaded from.
+- WS protocol (JSON control frames + raw binary frames on one socket):
+  `{type:'list'}` → `{type:'list', files:[{name,size}], dirs:[{name,count,size}]}`;
+  `{type:'download', name}` → `download-start` + binary chunks + `progress`* +
+  `download-complete`; `{type:'download-dir', name}` streams a whole directory
+  file-by-file (names `DIR/FILE`) ending with `dir-complete`. Downloads are
+  serialized per connection so binary frames are unambiguous.
+- Backpressure: poll `ws.bufferedAmount` and resume the read stream when it drops
+  below the low-water mark. The `ws` library does **not** emit `drain` on the
+  WebSocket object for the send direction (only on its internal Receiver); an
+  event-based pause/resume deadlocks once a file exceeds the high-water mark.
+- `frontend/downloader.js`: client side. Caches completed files in IndexedDB
+  (`yuno-game-files` store); a startup cache scan skips re-downloads. Top-level
+  files get UI rows; the ~31k voice/SFX files are summarized as per-directory
+  aggregate rows (batched IDB writes, 1000/transaction).
+- Primary UI action is the single **Download all** button; per-file download
+  buttons are hidden behind a debug-mode checkbox.
+- `nix run .#dev-server` starts it; the flake app injects nodejs+git onto PATH
+  because flake apps run in an isolated environment.
+- Game files: `Games/YUNO/` (git-ignored) = 104 top-level files (~1.7 GB,
+  dominated by MUSIC.ARC) + `SFX/`, `VOICE_A/`, `VOICE_B/`, `VOICE_C/`
+  (~30.8k ogg files, ~674 MB total).

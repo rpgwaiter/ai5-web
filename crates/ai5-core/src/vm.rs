@@ -2,6 +2,7 @@
 //!
 //! Ported from `libai5/src/vm.c` with YU-NO-specific handlers from `yuno.c`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::graphics::GraphicsState;
 use crate::mes::{BinOp, Expr, Param, Statement};
@@ -285,6 +286,8 @@ pub struct Vm {
     pub jump_table: HashMap<usize, usize>,
     /// Graphics state
     pub graphics: GraphicsState,
+    /// Syscall trace log, newest last. Surfaced by the frontend debug window.
+    trace: RefCell<Vec<String>>,
 }
 
 impl Default for Vm {
@@ -296,6 +299,7 @@ impl Default for Vm {
             variables: HashMap::new(),
             jump_table: HashMap::new(),
             graphics: GraphicsState::default(),
+            trace: RefCell::new(Vec::new()),
         }
     }
 }
@@ -328,6 +332,7 @@ impl Vm {
             variables: HashMap::new(),
             jump_table: HashMap::new(),
             graphics: GraphicsState::default(),
+            trace: RefCell::new(Vec::new()),
         };
 
         // Build jump table for forward jumps
@@ -391,26 +396,22 @@ impl Vm {
             Statement::Zenkaku { text: _, .. } | Statement::Hankaku { text: _, .. } => {
                 // Text output is handled here in a full implementation.
                 // For now, we just continue execution.
-                return Ok(());
             }
 
             // Flag assignment with constant index (u16)
             Statement::SetFlagConst { var_no: _, .. } => {
-                println!("SET_FLAG_CONST not implemented");
-                return Ok(());
+                self.trace(format!("stmt[{}]: SET_FLAG_CONST not implemented", self.pc));
             }
 
             // Variable assignment (16-bit, u8 index)
             Statement::SetVar16 { var_no, .. } |
             Statement::SetVar32 { var_no, .. } => {
                 self.assign_var(*var_no);
-                return Ok(());
             }
 
             // Flag assignment with expression index
             Statement::SetFlagExpr { .. } => {
-                println!("SET_FLAG_EXPR not implemented");
-                return Ok(());
+                self.trace(format!("stmt[{}]: SET_FLAG_EXPR not implemented", self.pc));
             }
 
             // Pointer set operations
@@ -420,8 +421,7 @@ impl Vm {
             Statement::Ptr32Set16 { .. } |
             Statement::Ptr32Set8 { .. } => {
                 // Not fully implemented - YU-NO uses these for special variables
-                println!("PTR set operation (not fully implemented)");
-                return Ok(());
+                self.trace(format!("stmt[{}]: PTR set operation not fully implemented", self.pc));
             }
 
             // Conditional jump
@@ -431,10 +431,10 @@ impl Vm {
                     if idx == 0 {
                         if let Some(&target_pc) = self.jump_table.get(addr) {
                             self.pc = target_pc;
+                            return Ok(());
                         }
                     }
                 }
-                return Ok(());
             }
 
             // Unconditional jump
@@ -453,7 +453,6 @@ impl Vm {
                 // Ported from `_vm_stmt_sys` in `src/vm.c`
                 let no = self.eval_expr(expr)?;
                 self.call_sys(no, params)?;
-                return Ok(());
             }
 
             Statement::JmpMes { .. } | Statement::CallMes { .. } => {
@@ -464,7 +463,6 @@ impl Vm {
 
             Statement::DefMenu { .. } | Statement::CallProc { .. } => {
                 // Procedures and menu calls are stubbed as no-ops for the title screen
-                return Ok(());
             }
 
             // Utility calls
@@ -472,17 +470,14 @@ impl Vm {
                 // Ported from `vm_stmt_util` in `src/vm.c`
                 let no = self.util_number(params)?;
                 self.call_util(no, params)?;
-                return Ok(());
             }
 
             Statement::Line { arg: _ } => {
                 // YU-NO specific: set text color/style - ignored for title screen
-                return Ok(());
             }
 
             Statement::DefProc { .. } | Statement::MenuExec => {
                 // Menu exec is not needed for the title screen
-                return Ok(());
             }
 
             // End of statement execution loop - all statements handled above
@@ -492,27 +487,65 @@ impl Vm {
         Ok(())
     }
 
+    /// Append a line to the syscall trace log.
+    fn trace(&self, line: String) {
+        self.trace.borrow_mut().push(line);
+    }
+
+    /// Take (and clear) the syscall trace log. Called by the frontend debug
+    /// window after each script run.
+    pub fn take_trace(&self) -> Vec<String> {
+        std::mem::take(&mut *self.trace.borrow_mut())
+    }
+
+    /// Format a syscall parameter list for the trace log: strings as
+    /// `"str(...)"`, expressions evaluated to hex.
+    fn format_params(&self, params: &[Param]) -> String {
+        let mut out = Vec::with_capacity(params.len());
+        for p in params {
+            match p {
+                Param::Str(bytes) => {
+                    out.push(format!("\"{}\"", String::from_utf8_lossy(bytes)));
+                }
+                Param::Expr(expr) => match self.eval_expr(expr) {
+                    Ok(v) => out.push(format!("0x{:x}", v)),
+                    Err(e) => out.push(format!("<err: {}>", e.message)),
+                },
+            }
+        }
+        format!("[{}]", out.join(", "))
+    }
+
     /// Dispatch a SYS call number through the YU-NO table.
     ///
     /// Ported from `_vm_stmt_sys` in `src/vm.c`. Out-of-range numbers are errors.
     /// Known slots are stubbed as no-ops for now, but return an error indicating
     /// they are unimplemented.
-    fn call_sys(&self, no: u32, _params: &[Param]) -> Result<(), VmError> {
+    fn call_sys(&self, no: u32, params: &[Param]) -> Result<(), VmError> {
+        let name = YunoSys::from_number(no).map(|s| s.c_name());
+        let desc = match &name {
+            Some(n) => format!("SYS {} ({})", no, n),
+            None => format!("SYS {}", no),
+        };
+
         if no >= GAME_MAX_SYS {
+            self.trace(format!("{} {} -> INVALID", desc, self.format_params(params)));
             return Err(VmError {
                 message: format!("Invalid SYS number {}", no),
             });
         }
-        
+
         // Check if this is a known slot
         if let Some(sys_variant) = YunoSys::from_number(no) {
             // All known syscalls are stubbed for now
+            self.trace(format!("{} {} -> UNIMPLEMENTED", desc, self.format_params(params)));
             return Err(VmError {
                 message: format!("Unimplemented SYS {} ({})", no, sys_variant.c_name()),
             });
         }
-        
+
         // Unknown/empty slot
+        self.trace(format!("{} {} -> UNKNOWN SLOT", desc, self.format_params(params)));
         Err(VmError {
             message: format!("Unimplemented SYS {}", no),
         })
@@ -543,7 +576,18 @@ impl Vm {
     /// empty or NULL slots are errors. Every known slot is also an error
     /// until its body is ported, so the VM stops instead of running on with
     /// wrong state. Params are not read yet; the body is not ported.
-    fn call_util(&self, no: u32, _params: &[Param]) -> Result<(), VmError> {
+    fn call_util(&self, no: u32, params: &[Param]) -> Result<(), VmError> {
+        let name = YunoUtil::from_number(no).map(|u| u.c_name());
+        let desc = match &name {
+            Some(n) => format!("UTIL {} ({})", no, n),
+            None => format!("UTIL {}", no),
+        };
+
+        if no >= GAME_MAX_UTIL {
+            self.trace(format!("{} {} -> INVALID", desc, self.format_params(params)));
+        } else {
+            self.trace(format!("{} {} -> UNIMPLEMENTED", desc, self.format_params(params)));
+        }
         Err(unimplemented_slot(
             "UTIL",
             no,
@@ -555,7 +599,7 @@ impl Vm {
     /// Assign a variable with value (placeholder - full implementation pending).
     fn assign_var(&mut self, var_no: u8) {
         // Placeholder - actual implementation will depend on expression values
-        println!("assign_var({}), placeholder", var_no);
+        self.trace(format!("stmt: assign_var({}) placeholder", var_no));
     }
 
     /// Evaluate an expression and return its result.
@@ -672,6 +716,36 @@ mod tests {
 
     fn sys_stmt(no: Expr) -> Statement {
         Statement::Sys { expr: Box::new(no), params: Vec::new() }
+    }
+
+    #[test]
+    fn syscall_dispatch_is_traced() {
+        let mut vm = Vm::new(vec![sys_stmt(Expr::Imm(11))]);
+        let err = vm.execute().expect_err("SYS 11 is unimplemented");
+        assert_eq!(err.message, "Unimplemented SYS 11 (sys_wait)");
+        let trace = vm.take_trace();
+        assert_eq!(trace.len(), 1);
+        assert!(trace[0].starts_with("SYS 11 (sys_wait)"), "got: {}", trace[0]);
+        assert!(trace[0].ends_with("-> UNIMPLEMENTED"), "got: {}", trace[0]);
+        // take_trace clears the log
+        assert!(vm.take_trace().is_empty());
+    }
+
+    #[test]
+    fn traced_params_show_values() {
+        let stmt = Statement::Sys {
+            expr: Box::new(Expr::Imm(11)),
+            params: vec![
+                Param::Expr(Expr::Imm32(0x1234)),
+                Param::Str(b"hi".to_vec()),
+            ],
+        };
+        let mut vm = Vm::new(vec![stmt]);
+        let _ = vm.execute();
+        let trace = vm.take_trace();
+        assert_eq!(trace.len(), 1);
+        assert!(trace[0].contains("0x1234"), "got: {}", trace[0]);
+        assert!(trace[0].contains("\"hi\""), "got: {}", trace[0]);
     }
 
     #[test]

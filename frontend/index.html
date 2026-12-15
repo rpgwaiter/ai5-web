@@ -25,6 +25,11 @@
     }
 
     /* Game frame: kept separate from all debug UI */
+    #game-column {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
     #game-frame {
       border: 2px solid #444;
       padding: 8px;
@@ -149,14 +154,55 @@
       color: #aaa;
     }
     .log-entry { white-space: pre-wrap; word-break: break-all; }
+
+    /* Syscall debug window: sits under the game frame */
+    #syscall-panel {
+      border: 1px solid #333;
+      background: #1e1e28;
+      border-radius: 4px;
+      padding: 10px;
+    }
+    #syscall-panel h2 { margin-bottom: 6px; }
+    #syscall-trace {
+      max-height: 260px;
+      overflow-y: auto;
+      font-size: 11px;
+      line-height: 1.5;
+      background: #14141c;
+      border: 1px solid #2a2a3a;
+      border-radius: 3px;
+      padding: 6px;
+      white-space: pre;
+    }
+    .trace-line { color: #9cdcfe; }
+    .trace-line.trace-err { color: #f2777a; }
+    .trace-line.trace-ok { color: #99cc99; }
+    #syscall-toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    #syscall-count { font-size: 11px; color: #888; margin-left: auto; }
   </style>
 </head>
 <body>
   <h1>YU-NO Web Engine</h1>
   <div id="app">
-    <div id="game-frame">
-      <canvas id="game-canvas" width="320" height="240"></canvas>
-      <div id="game-status">Initializing…</div>
+    <div id="game-column">
+      <div id="game-frame">
+        <canvas id="game-canvas" width="320" height="240"></canvas>
+        <div id="game-status">Initializing…</div>
+      </div>
+      <div id="syscall-panel">
+        <h2>Syscall trace</h2>
+        <div id="syscall-toolbar">
+          <button id="run-title-btn">Run title script</button>
+          <button id="clear-trace-btn">Clear</button>
+          <span id="syscall-count">0 events</span>
+        </div>
+        <div id="syscall-trace"></div>
+      </div>
     </div>
     <div id="debug-panel">
       <div class="panel">

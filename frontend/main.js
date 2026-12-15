@@ -1,6 +1,7 @@
 // YU-NO Web Engine frontend entry point.
 // Loads the wasm-bindgen glue for the Rust engine, draws its framebuffer to
-// the canvas, and starts the game-file downloader (WebSocket -> IndexedDB).
+// the canvas, feeds cached game files into the engine, and renders the syscall
+// trace debug window.
 
 import { GameFileDownloader } from './downloader.js';
 
@@ -8,7 +9,14 @@ const canvas = document.getElementById('game-canvas');
 const gameStatus = document.getElementById('game-status');
 const downloadAllBtn = document.getElementById('download-all');
 const debugModeBtn = document.getElementById('debug-mode');
+const runTitleBtn = document.getElementById('run-title-btn');
+const clearTraceBtn = document.getElementById('clear-trace-btn');
+const traceEl = document.getElementById('syscall-trace');
+const traceCountEl = document.getElementById('syscall-count');
 const downloader = new GameFileDownloader();
+
+// Engine exports, filled in by loadEngine().
+let engine = null;
 
 // Draw a BGRA u32 pixel buffer (as returned by the Rust engine) to the canvas.
 function drawFramebuffer(pixels) {
@@ -27,28 +35,84 @@ function drawFramebuffer(pixels) {
   ctx.putImageData(image, 0, 0);
 }
 
-async function loadEngine() {
-  // wasm-bindgen emits an ES-module wrapper; importing it handles instantiation
-  // and imports correctly (direct WebAssembly.instantiate does not).
-  const { default: init, run_script, get_framebuffer_size } =
-    await import('/wasm/yuno_web.js');
-  await init('/wasm/yuno_web_bg.wasm');
-  downloader.log(`WASM engine loaded (framebuffer: ${get_framebuffer_size()} bytes)`);
+// ------------------------------------------------------------- syscall trace
 
-  // The title script needs game files inside the engine's virtual FS; that
-  // bridge (IndexedDB -> engine reads) is not wired up yet, so this is
-  // expected to fail until then. Keep it non-fatal.
+let traceTotal = 0;
+
+function renderTrace(lines) {
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.className = 'trace-line';
+    if (line.includes('-> UNIMPLEMENTED') || line.includes('-> INVALID') || line.includes('not implemented')) {
+      div.classList.add('trace-err');
+    } else if (line.includes('-> OK')) {
+      div.classList.add('trace-ok');
+    }
+    div.textContent = line;
+    traceEl.appendChild(div);
+    traceTotal++;
+  }
+  // Keep the DOM bounded during long runs.
+  while (traceEl.childElementCount > 2000) traceEl.removeChild(traceEl.firstChild);
+  traceEl.scrollTop = traceEl.scrollHeight;
+  traceCountEl.textContent = `${traceTotal} events`;
+}
+
+function clearTrace() {
+  traceEl.innerHTML = '';
+  traceTotal = 0;
+  traceCountEl.textContent = '0 events';
+}
+
+// ------------------------------------------------------------- script running
+
+// Pull a cached file from IndexedDB into the wasm file registry.
+async function registerCachedFile(name) {
+  const buffer = await downloader.getFile(name);
+  if (!buffer) {
+    throw new Error(`${name} is not cached yet — download files first`);
+  }
+  engine.register_file(name, new Uint8Array(buffer));
+  downloader.log(`Registered ${name} (${buffer.byteLength} bytes) with the engine`);
+}
+
+async function runTitleScript() {
+  if (!engine) {
+    gameStatus.textContent = 'Engine not loaded yet';
+    return;
+  }
+  runTitleBtn.disabled = true;
   try {
-    const pixels = run_script('mes://MES.ARC');
+    await registerCachedFile('MES.ARC');
+    const pixels = engine.run_script('MES.ARC', 'START.MES');
     if (pixels && pixels.length) {
       drawFramebuffer(pixels);
-      gameStatus.textContent = 'Script executed — framebuffer drawn.';
-      downloader.log('run_script returned a framebuffer');
+      gameStatus.textContent = 'START.MES executed — framebuffer drawn (see syscall trace below).';
     }
+    renderTrace(engine.take_syscall_trace());
   } catch (err) {
-    gameStatus.textContent = `Engine loaded; script failed (no virtual FS yet): ${err}`;
+    gameStatus.textContent = `run_script failed: ${err}`;
     downloader.log(`run_script error: ${err}`);
+    // Still show whatever trace the VM produced before failing.
+    try { renderTrace(engine.take_syscall_trace()); } catch { /* engine absent */ }
+  } finally {
+    runTitleBtn.disabled = false;
   }
+}
+
+// ------------------------------------------------------------- engine loading
+
+async function loadEngine() {
+  const mod = await import('/wasm/yuno_web.js');
+  await mod.default('/wasm/yuno_web_bg.wasm');
+  engine = {
+    register_file: mod.register_file,
+    unregister_file: mod.unregister_file,
+    registered_files: mod.registered_files,
+    run_script: mod.run_script,
+    take_syscall_trace: mod.take_syscall_trace,
+  };
+  downloader.log(`WASM engine loaded (framebuffer: ${mod.get_framebuffer_size()} bytes)`);
 }
 
 // Keep the primary "Download all" button in sync with aggregate download state.
@@ -68,6 +132,8 @@ function wireDebugToggle() {
 async function main() {
   downloadAllBtn.addEventListener('click', () => downloader.downloadAll());
   downloader.onUpdate = updateDownloadButton;
+  runTitleBtn.addEventListener('click', runTitleScript);
+  clearTraceBtn.addEventListener('click', clearTrace);
 
   try {
     await downloader.init();
@@ -77,6 +143,7 @@ async function main() {
 
   try {
     await loadEngine();
+    gameStatus.textContent = 'Engine loaded. Cache files, then press "Run title script".';
   } catch (err) {
     gameStatus.textContent = `WASM load failed: ${err}`;
     downloader.log(`WASM load error: ${err}`);

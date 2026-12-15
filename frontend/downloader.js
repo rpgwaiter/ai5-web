@@ -118,6 +118,21 @@ export class GameFileDownloader {
     });
   }
 
+  // Read a cached file back as an ArrayBuffer (used to feed the wasm engine).
+  getFile(name) {
+    if (!this.db) return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(STORE, 'readonly');
+      const req = tx.objectStore(STORE).get(name);
+      req.onsuccess = async () => {
+        const record = req.result;
+        if (!record) { resolve(null); return; }
+        resolve(await record.blob.arrayBuffer());
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   // Batched writes: directory members arrive thousands at a time; one
   // transaction per batch keeps IndexedDB from thrashing.
   async flushPendingPuts() {

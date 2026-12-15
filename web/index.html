@@ -1,102 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>YU-NO - YU-NO (You Are the One) Engine</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            background: #1a1a1a;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            min-height: 100vh;
-            font-family: 'Courier New', monospace;
-        }
-        #game-canvas {
-            border: 2px solid #333;
-            background: #000;
-            box-shadow: 0 0 20px rgba(0,0,0,0.8);
-        }
-        #status {
-            position: absolute;
-            top: 10px;
-            left: 50%;
-            transform: translateX(-50%);
-            color: #0f0;
-            font-size: 14px;
-            text-shadow: 0 0 5px #0f0;
-        }
-        #error {
-            position: absolute;
-            top: 10px;
-            left: 50%;
-            transform: translateX(-50%);
-            color: #f00;
-            font-size: 14px;
-            text-shadow: 0 0 5px #f00;
-            white-space: pre-wrap;
-            max-width: 80vw;
-        }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YU-NO (web)</title>
 </head>
 <body>
-    <div id="status">Loading YU-NO engine...</div>
-    <div id="error"></div>
-    <canvas id="game-canvas" width="320" height="240"></canvas>
-
-    <script type="module">
-        import init, { run_script, get_framebuffer_size } from './pkg/yuno_web.js';
-
-        async function main() {
-            try {
-                const instance = await init();
-                document.getElementById('status').textContent = 'Engine loaded. Executing START.MES...';
-                
-                // Execute the title screen script
-                const framebuffer = run_script(instance, "mes://START.MES");
-                
-                if (framebuffer && ArrayBuffer.isView(framebuffer)) {
-                    drawFrameBuffer(framebuffer);
-                    document.getElementById('status').textContent = '✓ Title screen rendered!';
-                } else {
-                    throw new Error('Unexpected return type from run_script');
-                }
-            } catch (err) {
-                console.error('Error:', err);
-                document.getElementById('error').textContent = 'Error: ' + err.message;
-                document.getElementById('status').textContent = '✗ ' + err.message;
-            }
-        }
-
-        function drawFrameBuffer(buffer) {
-            const canvas = document.getElementById('game-canvas');
-            if (!canvas) return;
-            
-            const ctx = canvas.getContext('2d');
-            const data = new Uint8ClampedArray(canvas.width * canvas.height * 4);
-            
-            // Convert BGRA to RGBA (swap R and B channels)
-            for (let i = 0; i < buffer.length && i < canvas.width * canvas.height; i++) {
-                const bgra = buffer[i] >>> 0;
-                data[i*4 + 0] = (bgra >> 16) & 0xFF;     // R <- old B  
-                data[i*4 + 1] = (bgra >> 8) & 0xFF;      // G unchanged
-                data[i*4 + 2] = bgra & 0xFF;             // B <- old R
-                data[i*4 + 3] = (bgra >> 24) & 0xFF;     // A (alpha)
-            }
-            
-            ctx.putImageData({
-                imageBitwiseOps: null,
-                data: data,
-                height: canvas.height,
-                width: canvas.width,
-                getImageData: function() { return this; },
-                createImageBitmap: function() { return this; }
-            }, 0, 0);
-        }
-
-        main();
-    </script>
+  <h1>YU-NO (web)</h1>
+  <p id="status">Loading engine…</p>
+  <script type="module" src="./main.js"></script>
 </body>
 </html>

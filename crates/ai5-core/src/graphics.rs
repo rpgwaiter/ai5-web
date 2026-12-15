@@ -117,12 +117,13 @@ impl GraphicsState {
 
     /// Convert BGRA to RGBA (swap R and B channels for canvas compatibility)
     pub fn convert_to_rgba(bgra: u32) -> u32 {
-        let b = ((bgra >> 16) & 0xFF) as u8;
-        let r = ((bgra >> 8) & 0xFF) as u8;
-        let g = ((bgra >> 0) & 0xFF) as u8;
-        let a = ((bgra >> 24) & 0xFF) as u8;
+        let b = (bgra >> 0) & 0xFF;
+        let g = (bgra >> 8) & 0xFF;
+        let r = (bgra >> 16) & 0xFF;
+        let a = (bgra >> 24) & 0xFF;
         
-        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32) | ((a as u32) << 24)
+        // Output as RGBA: R in high byte, then G, B, A
+        ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32)
     }
 
     /// Set the palette for indexed color mode (used with GP8 backgrounds)

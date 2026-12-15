@@ -492,9 +492,30 @@ impl Vm {
         Ok(())
     }
 
-    /// Dispatch a SYS call number through the YU-NO table (stubbed as no-ops).
-    fn call_sys(&self, _no: u32, _params: &[Param]) -> Result<(), VmError> {
-        Ok(()) // All syscalls are stubbed for now
+    /// Dispatch a SYS call number through the YU-NO table.
+    ///
+    /// Ported from `_vm_stmt_sys` in `src/vm.c`. Out-of-range numbers are errors.
+    /// Known slots are stubbed as no-ops for now, but return an error indicating
+    /// they are unimplemented.
+    fn call_sys(&self, no: u32, _params: &[Param]) -> Result<(), VmError> {
+        if no >= GAME_MAX_SYS {
+            return Err(VmError {
+                message: format!("Invalid SYS number {}", no),
+            });
+        }
+        
+        // Check if this is a known slot
+        if let Some(sys_variant) = YunoSys::from_number(no) {
+            // All known syscalls are stubbed for now
+            return Err(VmError {
+                message: format!("Unimplemented SYS {} ({})", no, sys_variant.c_name()),
+            });
+        }
+        
+        // Unknown/empty slot
+        Err(VmError {
+            message: format!("Unimplemented SYS {}", no),
+        })
     }
 
     /// Read the UTIL number from the first parameter.

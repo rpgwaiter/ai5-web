@@ -5,12 +5,14 @@
 //! - Framebuffer access for rendering to canvas
 
 use wasm_bindgen::prelude::*;
-use ai5_core::{Vm, ArcReader};
+use ai5_core::{Vm, Archive, Compression};
+use std::fs::File;
+use std::io::BufReader;
 
 /// Execute a MES script by path and return the framebuffer as Vec<u8> (BGRA u32 pixels).
 #[wasm_bindgen]
 pub fn run_script(path: &str) -> Result<Vec<u8>, String> {
-    // For the title screen, we use "START.MES" from YU-NO
+    // For the title screen, we use "MES.ARC" from YU-NO
     let arc_path = match path.strip_prefix("mes://") {
         Some(p) => p,
         None => return Err(format!(
@@ -18,31 +20,28 @@ pub fn run_script(path: &str) -> Result<Vec<u8>, String> {
         )),
     };
 
-    // Try to read from the arc file
-    match ArcReader::read_from_file(arc_path) {
-        Ok(entries) => {
+    // Try to open the archive file
+    let file = File::open(arc_path).map_err(|e| format!("Failed to open archive: {}", e))?;
+    let reader = BufReader::new(file);
+    
+    match Archive::open(reader) {
+        Ok(mut archive) => {
             // Find and read the MES file
-            if let Some(mes_data) = entries.iter().find(|e| {
-                e.name.as_str().map(|n| n.ends_with(".mes")).unwrap_or(false)
-            }) {
-                if let Ok(mut reader) = mes_data.data() {
-                    let mut buffer = vec![0u8; reader.size() as usize];
-                    if let Err(_) = reader.read(&mut buffer[..]) {
-                        return Err("Failed to read MES data".to_string());
-                    }
-
-                    // Parse the MES file
-                    match ai5_core::mes::parse_mes(&buffer) {
-                        Ok(statements) => {
+            let mes_name = format!("{}.MES", arc_path.trim_end_matches(".ARC"));
+            match archive.read_by_name(&mes_name, Compression::Lzss) {
+                Ok(buffer) => {
+                    // Parse the MES script
+                    match ai5_core::mes::parse_script(&buffer) {
+                        Ok(script) => {
                             // Create VM and execute all statements
-                            let mut vm = Vm::new(statements);
+                            let mut vm = Vm::new(script.statements);
 
                             loop {
                                 if vm.pc >= vm.statements.len() {
                                     break;
                                 }
 
-                                match vm.execute(&vm.statements[vm.pc]) {
+                                match vm.execute() {
                                     Ok(_) => {}
                                     Err(e) => {
                                         eprintln!("VM error: {:?}", e);
@@ -52,15 +51,16 @@ pub fn run_script(path: &str) -> Result<Vec<u8>, String> {
 
                             // Return the framebuffer as BGRA u32 pixels
                             let fb = vm.graphics.pixel_data();
-                            Ok(fb.iter().copied().collect())
+                            let mut result = Vec::with_capacity(fb.len() * 4);
+                            for &pixel in fb {
+                                result.extend_from_slice(&pixel.to_le_bytes());
+                            }
+                            Ok(result)
                         }
                         Err(e) => return Err(format!("MES parse error: {}", e)),
                     }
-                } else {
-                    return Err("Failed to read MES data".to_string());
                 }
-            } else {
-                return Err("No .mes file found in archive".to_string());
+                Err(e) => return Err(format!("Failed to read MES data: {}", e)),
             }
         }
         Err(e) => return Err(format!("Archive read error: {}", e)),

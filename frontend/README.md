@@ -27,10 +27,27 @@ nix develop --command wasm-pack build crates/yuno-web --target web --out-dir ../
 Start the development server:
 
 ```bash
-python3 serve.py
+./start-server.sh
 ```
 
-Then open http://localhost:8081/frontend/ in a browser.
+Or manually:
+
+```bash
+nix develop --command bash -c "cd frontend && npm start"
+```
+
+Then open http://localhost:8081/index.html in a browser.
+
+## Dependencies
+
+- **Express.js** - Web server (installed via npm)
+- **Node.js** - Provided by nix dev shell
+
+To install dependencies:
+
+```bash
+nix develop --command bash -c "cd frontend && npm install"
+```
 
 ## Future Features
 

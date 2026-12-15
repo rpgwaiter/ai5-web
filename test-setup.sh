@@ -44,6 +44,6 @@ echo
 echo "=== All checks passed! ==="
 echo
 echo "To start the development server:"
-echo "  python3 serve.py"
+echo "  ./start-server.sh"
 echo
-echo "Then open: http://localhost:8081/frontend/"
+echo "Then open: http://localhost:8081/index.html"

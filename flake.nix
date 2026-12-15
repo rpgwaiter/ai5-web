@@ -44,6 +44,7 @@
             pkgs.python3
             pkgs.clang
             pkgs.glibc
+            pkgs.nodejs
           ];
 
           shellHook = ''

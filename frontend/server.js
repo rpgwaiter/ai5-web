@@ -11,8 +11,8 @@ const PORT = 8081;
 // Serve frontend static files
 app.use(express.static(__dirname));
 
-// Serve WASM files from ../wasm/pkg
-app.use('/wasm', express.static(join(__dirname, '..', 'wasm', 'pkg')));
+// Serve WASM files from ../wasm
+app.use('/wasm', express.static(join(__dirname, '..', 'wasm')));
 
 // CORS headers for WASM
 app.use((req, res, next) => {

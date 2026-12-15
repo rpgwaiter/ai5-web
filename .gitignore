@@ -3,7 +3,10 @@ Games/
 
 /target
 /crates/yuno-web/pkg/
-/wasm/pkg/
+/wasm/*.wasm
+/wasm/*.js
+/wasm/*.d.ts
+/wasm/package.json
 
 #nix build
 result

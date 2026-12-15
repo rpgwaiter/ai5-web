@@ -14,17 +14,17 @@ echo
 
 # Check directory structure
 echo "✓ Checking directory structure..."
-[ -d "wasm/pkg" ] || { echo "✗ wasm/pkg missing"; exit 1; }
+[ -d "wasm" ] || { echo "✗ wasm missing"; exit 1; }
 [ -d "frontend" ] || { echo "✗ frontend missing"; exit 1; }
 [ -f "frontend/index.html" ] || { echo "✗ frontend/index.html missing"; exit 1; }
 [ -f "frontend/main.js" ] || { echo "✗ frontend/main.js missing"; exit 1; }
-[ -f "wasm/pkg/yuno_web_bg.wasm" ] || { echo "✗ WASM file missing"; exit 1; }
+[ -f "wasm/yuno_web_bg.wasm" ] || { echo "✗ WASM file missing"; exit 1; }
 
 echo "✓ Directory structure OK"
 echo
 
 # Check WASM file size
-WASM_SIZE=$(stat -c%s wasm/pkg/yuno_web_bg.wasm 2>/dev/null || stat -f%z wasm/pkg/yuno_web_bg.wasm)
+WASM_SIZE=$(stat -c%s wasm/yuno_web_bg.wasm 2>/dev/null || stat -f%z wasm/yuno_web_bg.wasm)
 echo "✓ WASM file size: $WASM_SIZE bytes"
 if [ "$WASM_SIZE" -lt 10000 ]; then
     echo "⚠ Warning: WASM file seems small (expected > 10KB)"

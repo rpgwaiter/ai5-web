@@ -1,30 +1,260 @@
+// YU-NO Web Engine dev server
+// - HTTP (8081): static frontend + wasm output
+// - WebSocket (8082): game file listing and binary streaming from Games/YUNO/
+//
+// Protocol (client -> server, JSON text frames):
+//   {type:'list'}                -> {type:'list', files:[{name,size}], dirs:[{name,count,size}]}
+//   {type:'download', name}      -> {type:'download-start',name,size} + binary chunks
+//                                    + {type:'progress',...}* + {type:'download-complete',name,size}
+//   {type:'download-dir', name}  -> streams every file in a top-level directory,
+//                                    one at a time, using the per-file messages above
+//                                    (names are "DIR/FILE"), ending with {type:'dir-complete',name}
+//
+// Downloads are serialized per connection: one file at a time, so binary chunks
+// can be unambiguously attributed by the client. Backpressure uses a polling
+// resume loop — the ws library does not emit 'drain' on the WebSocket object
+// for the send direction, only on its internal Receiver.
+
 import express from 'express';
+import { WebSocketServer } from 'ws';
+import { createReadStream } from 'fs';
+import { readdir, stat } from 'fs/promises';
 import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dirname, join, resolve, sep } from 'path';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+const GAMES_DIR = join(__dirname, '..', 'Games', 'YUNO');
+
+const PORT = 8081;
+const WS_PORT = 8082;
+
+// Backpressure thresholds for streaming large archives
+const WS_HIGH_WATER = 32 * 1024 * 1024;  // pause stream above 32 MB queued
+const WS_LOW_WATER = 8 * 1024 * 1024;   // resume below 8 MB queued
+const PROGRESS_INTERVAL = 512 * 1024;   // emit progress every 512 KB
 
 const app = express();
-const PORT = 8081;
 
-// Serve frontend static files
+// Static frontend
 app.use(express.static(__dirname));
-
-// Serve WASM files from ../wasm
+// WASM build output (flat dir, see LAYOUT.md)
 app.use('/wasm', express.static(join(__dirname, '..', 'wasm')));
-
-// CORS headers for WASM
-app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Cross-Origin-Embedder-Policy', 'require-corp');
-  res.header('Cross-Origin-Opener-Policy', 'same-origin');
-  next();
-});
 
 app.listen(PORT, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);
-  console.log(`Frontend: http://localhost:${PORT}/index.html`);
-  console.log(`WASM: http://localhost:${PORT}/wasm/yuno_web_bg.wasm`);
-  console.log('Press Ctrl+C to stop');
+  console.log(`WebSocket file server: ws://localhost:${WS_PORT}`);
+  console.log(`Game files: ${GAMES_DIR}`);
+});
+
+// Resolve a client-supplied relative name to a path inside GAMES_DIR,
+// rejecting anything that escapes (path traversal).
+function resolveGamePath(name) {
+  const resolved = resolve(GAMES_DIR, name);
+  if (resolved !== GAMES_DIR && !resolved.startsWith(GAMES_DIR + sep)) {
+    throw new Error(`invalid path: ${name}`);
+  }
+  return resolved;
+}
+
+async function dirStats(dirPath) {
+  let count = 0;
+  let size = 0;
+  const entries = await readdir(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isFile()) {
+      count++;
+      size += (await stat(join(dirPath, entry.name))).size;
+    } else if (entry.isDirectory()) {
+      const sub = await dirStats(join(dirPath, entry.name));
+      count += sub.count;
+      size += sub.size;
+    }
+  }
+  return { count, size };
+}
+
+const wss = new WebSocketServer({ port: WS_PORT });
+
+wss.on('connection', (ws) => {
+  console.log('[ws] client connected');
+
+  // Per-connection download queue: files are streamed one at a time so the
+  // client can attribute every binary frame to the file being streamed.
+  const queue = [];
+  let streaming = false;
+  let abortCurrent = false;
+
+  const sendJson = (obj) => {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+  };
+
+  async function handleList() {
+    const entries = await readdir(GAMES_DIR, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const files = [];
+    const dirs = [];
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        const s = await stat(join(GAMES_DIR, entry.name));
+        files.push({ name: entry.name, size: s.size });
+      } else if (entry.isDirectory()) {
+        const { count, size } = await dirStats(join(GAMES_DIR, entry.name));
+        dirs.push({ name: entry.name, count, size });
+      }
+    }
+    sendJson({ type: 'list', files, dirs });
+  }
+
+  // Stream one file (name may contain "DIR/FILE" for directory members).
+  // Resolves when the file has been fully sent, errored, or aborted.
+  function streamFile(name) {
+    return new Promise((resolvePromise) => {
+      let filePath;
+      try {
+        filePath = resolveGamePath(name);
+      } catch (err) {
+        sendJson({ type: 'error', name, message: err.message });
+        return resolvePromise();
+      }
+
+      stat(filePath).then((s) => {
+        if (!s.isFile()) throw new Error('not a file');
+        const totalSize = s.size;
+        abortCurrent = false;
+        let sent = 0;
+        let lastProgress = 0;
+        let paused = false;
+
+        sendJson({ type: 'download-start', name, size: totalSize });
+
+        const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
+
+        // The ws library does not emit 'drain' on the WebSocket for the send
+        // direction, so poll bufferedAmount until it drops below the low water
+        // mark, then resume the read stream.
+        const resumeWhenDrained = () => {
+          if (abortCurrent || ws.readyState !== ws.OPEN) return;
+          if (ws.bufferedAmount < WS_LOW_WATER) {
+            paused = false;
+            stream.resume();
+          } else {
+            setTimeout(resumeWhenDrained, 50);
+          }
+        };
+
+        stream.on('data', (chunk) => {
+          if (abortCurrent || ws.readyState !== ws.OPEN) {
+            stream.destroy();
+            return resolvePromise();
+          }
+          sent += chunk.length;
+          ws.send(chunk);
+
+          if (sent - lastProgress >= PROGRESS_INTERVAL) {
+            lastProgress = sent;
+            sendJson({ type: 'progress', name, received: sent, total: totalSize });
+          }
+
+          if (!paused && ws.bufferedAmount > WS_HIGH_WATER) {
+            paused = true;
+            stream.pause();
+            setTimeout(resumeWhenDrained, 50);
+          }
+        });
+
+        stream.on('end', () => {
+          sendJson({ type: 'progress', name, received: sent, total: totalSize });
+          sendJson({ type: 'download-complete', name, size: sent });
+          resolvePromise();
+        });
+
+        stream.on('error', (err) => {
+          sendJson({ type: 'error', name, message: err.message });
+          resolvePromise();
+        });
+      }).catch((err) => {
+        sendJson({ type: 'error', name, message: err.message });
+        resolvePromise();
+      });
+    });
+  }
+
+  async function streamDir(dirName) {
+    let dirPath;
+    try {
+      dirPath = resolveGamePath(dirName);
+    } catch (err) {
+      sendJson({ type: 'error', name: dirName, message: err.message });
+      return;
+    }
+
+    let entries;
+    try {
+      entries = await readdir(dirPath, { withFileTypes: true });
+    } catch (err) {
+      sendJson({ type: 'error', name: dirName, message: err.message });
+      return;
+    }
+
+    const names = entries.filter((e) => e.isFile()).map((e) => e.name).sort();
+    for (const file of names) {
+      if (abortCurrent || ws.readyState !== ws.OPEN) return;
+      await streamFile(`${dirName}/${file}`);
+    }
+    sendJson({ type: 'dir-complete', name: dirName });
+  }
+
+  async function processQueue() {
+    if (streaming) return;
+    streaming = true;
+    while (queue.length > 0 && ws.readyState === ws.OPEN && !abortCurrent) {
+      const item = queue.shift();
+      if (item.dir) {
+        await streamDir(item.name);
+      } else {
+        await streamFile(item.name);
+      }
+    }
+    if (queue.length === 0) abortCurrent = false;
+    streaming = false;
+  }
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      sendJson({ type: 'error', message: 'malformed request' });
+      return;
+    }
+
+    if (msg.type === 'list') {
+      handleList().catch((err) => sendJson({ type: 'error', message: err.message }));
+    } else if (msg.type === 'download') {
+      queue.push({ dir: false, name: String(msg.name) });
+      processQueue();
+    } else if (msg.type === 'download-dir') {
+      queue.push({ dir: true, name: String(msg.name) });
+      processQueue();
+    } else if (msg.type === 'cancel') {
+      abortCurrent = true;
+    } else {
+      sendJson({ type: 'error', message: `unknown request type: ${msg.type}` });
+    }
+  });
+
+  ws.on('close', () => {
+    console.log('[ws] client disconnected');
+    abortCurrent = true;
+  });
+
+  ws.on('error', (err) => {
+    console.error('[ws] error:', err.message);
+  });
+});
+
+wss.on('error', (err) => {
+  console.error('[ws] server error:', err.message);
+  process.exit(1);
 });

@@ -58,7 +58,8 @@
         apps.dev-server = {
           type = "app";
           program = toString (pkgs.writeShellScript "yuno-dev-server" ''
-            cd "$(git rev-parse --show-toplevel)/frontend" && npm start
+            export PATH="${pkgs.nodejs}/bin:${pkgs.git}/bin:$PATH"
+            cd "$(git rev-parse --show-toplevel)/frontend" && exec npm start
           '');
         };
 

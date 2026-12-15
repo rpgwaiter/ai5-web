@@ -5,104 +5,179 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>YU-NO Web Engine</title>
   <style>
+    * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 20px;
+      padding: 16px;
       background: #1a1a1a;
-      color: #fff;
+      color: #eee;
       font-family: monospace;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
       min-height: 100vh;
     }
-    
-    #status {
-      margin: 20px 0;
-      padding: 10px;
-      background: #2a2a2a;
-      border-radius: 4px;
-      min-width: 320px;
-      text-align: center;
+    h1 { font-size: 20px; margin: 0 0 12px 0; }
+    h2 { font-size: 14px; margin: 0 0 8px 0; color: #9cdcfe; text-transform: uppercase; }
+
+    #app {
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+      flex-wrap: wrap;
     }
-    
-    #game-canvas {
+
+    /* Game frame: kept separate from all debug UI */
+    #game-frame {
       border: 2px solid #444;
+      padding: 8px;
+      background: #000;
+    }
+    #game-canvas {
+      display: block;
+      width: 640px;
+      height: 480px;
       image-rendering: pixelated;
       image-rendering: crisp-edges;
       background: #000;
     }
-    
-    h1 {
-      margin: 0 0 20px 0;
-      font-size: 24px;
+    #game-status {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #888;
+      max-width: 640px;
     }
+
+    /* Debug panel: lives outside the game frame */
+    #debug-panel {
+      flex: 1;
+      min-width: 380px;
+      max-width: 620px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .panel {
+      background: #222;
+      border: 1px solid #333;
+      border-radius: 4px;
+      padding: 10px;
+    }
+    #conn-status { color: #ffb86c; }
+    #cache-stats { color: #8fbc8f; font-size: 12px; margin-top: 6px; }
+
+    /* Primary action */
+    #download-all {
+      display: block;
+      width: 100%;
+      padding: 12px;
+      font-family: inherit;
+      font-size: 16px;
+      font-weight: bold;
+      background: #1f6feb;
+      color: #fff;
+      border: 1px solid #388bfd;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    #download-all:hover:not(:disabled) { background: #388bfd; }
+    #download-all:disabled { background: #333; border-color: #444; color: #777; cursor: default; }
+    #overall-text { font-size: 12px; color: #aaa; margin-top: 6px; text-align: center; }
+    .debug-toggle {
+      display: block;
+      margin-top: 8px;
+      font-size: 11px;
+      color: #666;
+      cursor: pointer;
+      user-select: none;
+    }
+    .debug-toggle input { vertical-align: middle; }
+
+    .progress-wrap {
+      background: #111;
+      border: 1px solid #333;
+      height: 16px;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .progress-wrap.overall { height: 20px; margin-top: 8px; }
+    .progress-bar {
+      height: 100%;
+      width: 0;
+      background: #264f78;
+      color: #cde;
+      font-size: 10px;
+      line-height: 16px;
+      text-align: center;
+      white-space: nowrap;
+      transition: width 0.1s linear;
+    }
+    .progress-wrap.overall .progress-bar { line-height: 20px; font-size: 11px; }
+    .progress-bar.done { background: #3a5f3a; }
+
+    #file-list { max-height: 320px; overflow-y: auto; }
+    .file-row {
+      display: grid;
+      grid-template-columns: 1fr 80px 130px 70px 90px;
+      gap: 8px;
+      align-items: center;
+      padding: 3px 0;
+      border-bottom: 1px solid #2c2c2c;
+      font-size: 12px;
+    }
+    .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-size { text-align: right; color: #888; }
+    .file-badge { color: #8fbc8f; font-size: 11px; text-align: center; }
+
+    /* Per-file buttons exist only for rare debug scenarios */
+    .debug-btn {
+      display: none;
+      font-family: inherit;
+      font-size: 11px;
+      background: #333;
+      color: #eee;
+      border: 1px solid #555;
+      border-radius: 3px;
+      padding: 2px 6px;
+      cursor: pointer;
+    }
+    body.debug-mode .debug-btn { display: inline-block; }
+    .debug-btn:hover { background: #444; }
+    .debug-btn.cached { color: #8fbc8f; }
+
+    #debug-log {
+      max-height: 220px;
+      overflow-y: auto;
+      font-size: 11px;
+      color: #aaa;
+    }
+    .log-entry { white-space: pre-wrap; word-break: break-all; }
   </style>
 </head>
 <body>
   <h1>YU-NO Web Engine</h1>
-  <div id="status">Initializing...</div>
-  <script type="module">
-    // Import the wasm-bindgen glue code
-    import init, { run_script, get_framebuffer_size } from '/wasm/yuno_web.js';
-    
-    // Initialize WASM
-    await init('/wasm/yuno_web_bg.wasm');
-    
-    const status = document.getElementById('status');
-    
-    try {
-      console.log('Loading YU-NO wasm engine...');
-      
-      // Create canvas
-      const canvas = document.createElement('canvas');
-      canvas.width = 320;
-      canvas.height = 240;
-      canvas.id = 'game-canvas';
-      canvas.style.border = '2px solid #444';
-      canvas.style.imageRendering = 'pixelated';
-      document.body.appendChild(canvas);
-      
-      status.textContent = 'YU-NO Engine loaded. Canvas ready.';
-      console.log('Game canvas: 320x240');
-      
-      // Try to execute the title screen script
-      try {
-        console.log('Calling run_script("mes://MES.ARC")...');
-        const framebuffer = run_script('mes://MES.ARC');
-        
-        console.log('Script executed successfully!');
-        console.log('Framebuffer type:', framebuffer instanceof Uint8Array ? 'Uint8Array' : typeof framebuffer);
-        
-        // If we got back a Uint8Array, draw it
-        if (framebuffer instanceof Uint8Array) {
-          console.log('Drawing framebuffer with', framebuffer.length, 'bytes');
-          
-          const ctx = canvas.getContext('2d');
-          const data = new Uint8ClampedArray(320 * 240 * 4);
-          
-          // Convert BGRA to RGBA: swap R and B channels
-          for (let i = 0; i < framebuffer.length && i < 320 * 240; i++) {
-            const bgra = framebuffer[i] >>> 0;
-            data[i*4 + 0] = (bgra >> 16) & 0xFF;     // R <- old B  
-            data[i*4 + 1] = (bgra >> 8) & 0xFF;      // G unchanged
-            data[i*4 + 2] = bgra & 0xFF;             // B <- old R
-            data[i*4 + 3] = (bgra >> 24) & 0xFF;     // A
-          }
-          
-          ctx.putImageData(new ImageData(data, 320, 240), 0, 0);
-          status.textContent = 'Title screen rendered!';
-        }
-        
-      } catch (err) {
-        console.error('Script execution error:', err);
-        status.textContent = 'WASM loaded. Game files not available in browser (expected).';
-      }
-      
-    } catch (err) {
-      console.error('Init error:', err);
-      status.textContent = 'Error: ' + err.message;
-    }
-  </script>
+  <div id="app">
+    <div id="game-frame">
+      <canvas id="game-canvas" width="320" height="240"></canvas>
+      <div id="game-status">Initializing…</div>
+    </div>
+    <div id="debug-panel">
+      <div class="panel">
+        <h2>Downloads</h2>
+        <button id="download-all" disabled>Download all</button>
+        <div class="progress-wrap overall"><div id="overall-bar" class="progress-bar"></div></div>
+        <div id="overall-text">—</div>
+        <label class="debug-toggle"><input type="checkbox" id="debug-mode"> per-file buttons (debug)</label>
+      </div>
+      <div class="panel">
+        <h2>Game files</h2>
+        <div id="conn-status">Connecting…</div>
+        <div id="cache-stats">Cache: —</div>
+        <div id="file-list">Waiting for file list…</div>
+      </div>
+      <div class="panel">
+        <h2>Debug log</h2>
+        <div id="debug-log"></div>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="/main.js"></script>
 </body>
 </html>

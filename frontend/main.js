@@ -1,118 +1,86 @@
-// YU-NO Web Renderer - Loads Rust engine from wasm and draws output to canvas
-// Port of ai5-sdl2 engine for browser
+// YU-NO Web Engine frontend entry point.
+// Loads the wasm-bindgen glue for the Rust engine, draws its framebuffer to
+// the canvas, and starts the game-file downloader (WebSocket -> IndexedDB).
 
-async function loadWasm() {
-  const bytes = await fetch('/wasm/yuno_web_bg.wasm').then(r => r.arrayBuffer());
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  
-  return instance;
-}
+import { GameFileDownloader } from './downloader.js';
 
-// Create canvas for 320x240 game screen
-function createCanvas() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 320;
-  canvas.height = 240;
-  canvas.id = 'game-canvas';
-  
-  const ctx = canvas.getContext('2d', { 
-    alpha: false,
-    desynchronized: true
-  });
-  
-  return { canvas, ctx };
-}
+const canvas = document.getElementById('game-canvas');
+const gameStatus = document.getElementById('game-status');
+const downloadAllBtn = document.getElementById('download-all');
+const debugModeBtn = document.getElementById('debug-mode');
+const downloader = new GameFileDownloader();
 
-// Draw raw pixel buffer to canvas (RGBA from Rust)
-function drawBuffer(buffer) {
-  if (!buffer || buffer.length === 0) {
-    const canvas = document.getElementById('game-canvas');
-    const ctx = canvas.getContext('2d');
-    
-    // Fill black
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, 320, 240);
-    return;
-  }
-  
-  const canvas = document.getElementById('game-canvas');
-  if (!canvas) return;
-  
+// Draw a BGRA u32 pixel buffer (as returned by the Rust engine) to the canvas.
+function drawFramebuffer(pixels) {
   const ctx = canvas.getContext('2d');
-  
-  // Allocate RGBA buffer for canvas (Rust gives us BGRA u32 pixels)
-  const data = new Uint8ClampedArray(320 * 240 * 4);
-  
-  // Convert BGRA to RGBA: swap R and B channels
-  for (let i = 0; i < buffer.length && i < 320 * 240; i++) {
-    const bgra = buffer[i] >>> 0; // unsigned conversion
-    data[i*4 + 0] = (bgra >> 16) & 0xFF;     // R <- old B  
-    data[i*4 + 1] = (bgra >> 8) & 0xFF;      // G unchanged
-    data[i*4 + 2] = bgra & 0xFF;             // B <- old R
-    data[i*4 + 3] = (bgra >> 24) & 0xFF;     // A (should be FF for opaque)
+  const image = ctx.createImageData(canvas.width, canvas.height);
+  const data = image.data;
+  const count = Math.min(pixels.length, canvas.width * canvas.height);
+
+  for (let i = 0; i < count; i++) {
+    const bgra = pixels[i] >>> 0;
+    data[i * 4 + 0] = (bgra >> 16) & 0xff; // R <- low byte of engine pixel
+    data[i * 4 + 1] = (bgra >> 8) & 0xff; // G
+    data[i * 4 + 2] = bgra & 0xff;         // B
+    data[i * 4 + 3] = 0xff;                 // A (always opaque)
   }
-  
-  ctx.putImageData({
-    imageBitwiseOps: null,
-    data: data,
-    height: 240,
-    width: 320,
-    getImageData: function() { return this; },
-    createImageBitmap: function() { return this; }
-  }, 0, 0);
+  ctx.putImageData(image, 0, 0);
 }
 
-// Status element
-const status = document.getElementById('status');
+async function loadEngine() {
+  // wasm-bindgen emits an ES-module wrapper; importing it handles instantiation
+  // and imports correctly (direct WebAssembly.instantiate does not).
+  const { default: init, run_script, get_framebuffer_size } =
+    await import('/wasm/yuno_web.js');
+  await init('/wasm/yuno_web_bg.wasm');
+  downloader.log(`WASM engine loaded (framebuffer: ${get_framebuffer_size()} bytes)`);
 
-// Main initialization
-async function init() {
+  // The title script needs game files inside the engine's virtual FS; that
+  // bridge (IndexedDB -> engine reads) is not wired up yet, so this is
+  // expected to fail until then. Keep it non-fatal.
   try {
-    console.log('Loading YU-NO wasm engine...');
-    
-    // Load the WASM instance
-    const instance = await loadWasm();
-    
-    // Create canvas
-    const { canvas } = createCanvas();
-    document.body.appendChild(canvas);
-    
-    status.textContent = 'YU-NO Engine loaded. Canvas ready.';
-    console.log('Game canvas: 320x240');
-    console.log('WASM instance:', instance);
-    
-    // The engine exports functions like:
-    // - run_script(mes_path) -> Uint8Array (BGRA pixels as u32)
-    // - get_framebuffer_size() -> usize
-    
-    // Try to call the WASM function to execute the title screen script
-    try {
-      console.log('Calling run_script("mes://START.MES")...');
-      const framebuffer = instance.exports.run_script("mes://START.MES");
-      
-      console.log('Script executed successfully!');
-      console.log('Framebuffer type:', ArrayBuffer.isView(framebuffer) ? 'ArrayBuffer' : typeof framebuffer);
-      
-      // If we got back a Uint8Array (Vec<u8>), draw it
-      if (framebuffer instanceof Uint8Array) {
-        console.log('Drawing framebuffer with', framebuffer.length, 'bytes');
-        drawBuffer(framebuffer);
-        status.textContent = 'Title screen rendered!';
-      } else {
-        // If it's a different type, log for debugging
-        console.warn('Unexpected return type:', typeof framebuffer);
-      }
-      
-    } catch (err) {
-      console.error('Script execution error:', err);
-      status.textContent = 'Error: Script execution failed - ' + err.message;
+    const pixels = run_script('mes://MES.ARC');
+    if (pixels && pixels.length) {
+      drawFramebuffer(pixels);
+      gameStatus.textContent = 'Script executed — framebuffer drawn.';
+      downloader.log('run_script returned a framebuffer');
     }
-    
   } catch (err) {
-    console.error('Init error:', err);
-    status.textContent = 'Error: ' + err.message;
+    gameStatus.textContent = `Engine loaded; script failed (no virtual FS yet): ${err}`;
+    downloader.log(`run_script error: ${err}`);
   }
 }
 
-// Initialize when DOM is ready
-document.addEventListener('DOMContentLoaded', init);
+// Keep the primary "Download all" button in sync with aggregate download state.
+function updateDownloadButton() {
+  const allDone = downloader.allDone();
+  downloadAllBtn.disabled = allDone;
+  downloadAllBtn.textContent = allDone ? 'All files cached ✓' : 'Download all';
+}
+
+wireDebugToggle();
+function wireDebugToggle() {
+  debugModeBtn.addEventListener('change', () => {
+    document.body.classList.toggle('debug-mode', debugModeBtn.checked);
+  });
+}
+
+async function main() {
+  downloadAllBtn.addEventListener('click', () => downloader.downloadAll());
+  downloader.onUpdate = updateDownloadButton;
+
+  try {
+    await downloader.init();
+  } catch (err) {
+    gameStatus.textContent = `IndexedDB unavailable: ${err}`;
+  }
+
+  try {
+    await loadEngine();
+  } catch (err) {
+    gameStatus.textContent = `WASM load failed: ${err}`;
+    downloader.log(`WASM load error: ${err}`);
+  }
+}
+
+main();

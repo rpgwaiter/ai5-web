@@ -42,6 +42,67 @@
 <body>
   <h1>YU-NO Web Engine</h1>
   <div id="status">Initializing...</div>
-  <script src="main.js"></script>
+  <script type="module">
+    // Import the wasm-bindgen glue code
+    import init, { run_script, get_framebuffer_size } from '/wasm/yuno_web.js';
+    
+    // Initialize WASM
+    await init('/wasm/yuno_web_bg.wasm');
+    
+    const status = document.getElementById('status');
+    
+    try {
+      console.log('Loading YU-NO wasm engine...');
+      
+      // Create canvas
+      const canvas = document.createElement('canvas');
+      canvas.width = 320;
+      canvas.height = 240;
+      canvas.id = 'game-canvas';
+      canvas.style.border = '2px solid #444';
+      canvas.style.imageRendering = 'pixelated';
+      document.body.appendChild(canvas);
+      
+      status.textContent = 'YU-NO Engine loaded. Canvas ready.';
+      console.log('Game canvas: 320x240');
+      
+      // Try to execute the title screen script
+      try {
+        console.log('Calling run_script("mes://MES.ARC")...');
+        const framebuffer = run_script('mes://MES.ARC');
+        
+        console.log('Script executed successfully!');
+        console.log('Framebuffer type:', framebuffer instanceof Uint8Array ? 'Uint8Array' : typeof framebuffer);
+        
+        // If we got back a Uint8Array, draw it
+        if (framebuffer instanceof Uint8Array) {
+          console.log('Drawing framebuffer with', framebuffer.length, 'bytes');
+          
+          const ctx = canvas.getContext('2d');
+          const data = new Uint8ClampedArray(320 * 240 * 4);
+          
+          // Convert BGRA to RGBA: swap R and B channels
+          for (let i = 0; i < framebuffer.length && i < 320 * 240; i++) {
+            const bgra = framebuffer[i] >>> 0;
+            data[i*4 + 0] = (bgra >> 16) & 0xFF;     // R <- old B  
+            data[i*4 + 1] = (bgra >> 8) & 0xFF;      // G unchanged
+            data[i*4 + 2] = bgra & 0xFF;             // B <- old R
+            data[i*4 + 3] = (bgra >> 24) & 0xFF;     // A
+          }
+          
+          ctx.putImageData(new ImageData(data, 320, 240), 0, 0);
+          status.textContent = 'Title screen rendered!';
+        }
+        
+      } catch (err) {
+        console.error('Script execution error:', err);
+        status.textContent = 'WASM loaded. Game files not available in browser (expected).';
+      }
+      
+    } catch (err) {
+      console.error('Init error:', err);
+      status.textContent = 'Error: ' + err.message;
+    }
+  </script>
 </body>
 </html>

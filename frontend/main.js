@@ -3,7 +3,7 @@
 
 async function loadWasm() {
   const bytes = await fetch('/wasm/yuno_web_bg.wasm').then(r => r.arrayBuffer());
-  const { instance } = await WebAssembly.instantiate(bytes);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
   
   return instance;
 }

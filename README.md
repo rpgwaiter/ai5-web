@@ -12,46 +12,44 @@ A Rust→WebAssembly port of the [ai5-sdl2](https://github.com/elf13030798/ai5-s
 | VM Execution | ✅ Complete | SYS/UTIL dispatch working |
 | MES Parser | ✅ Verified | All 903 scripts parse successfully |
 | **Native Build** | ✅ Working | `cargo build -p ai5-core` succeeds |
-| **WASM Packaging** | 🚧 In Progress | Needs proper WASM toolchain |
+| **WASM Packaging** | 🚧 In Progress | Needs Emscripten toolchain |
 
 ## Quick Start with Nix (Recommended)
 
 ### Prerequisites
 
-- [Nix](https://nixos.org/download.html) installed
+- [Nix](https://nixos.org/download.html) installed, or manage the toolchain yourself
 
 ### Enter Development Shell
 
 ```bash
-cd /var/home/robots/git/personal/yuno-web
 nix develop .
 ```
 
 This provides:
-- Rust toolchain via rustup (`rustc`, `cargo`)
+- Rust toolchain (`rustc`, `cargo`)
 - wasm-pack for WASM packaging
-- GCC and LLD linker for WASM toolchain support
-- wasm-bindgen-cli and binaryen utilities
+- GCC and LLD linker for WASM build dependencies
 
-### Build Native Library
+### Build Native Library (Inside Dev Shell)
 
 ```bash
 # Inside dev shell
 cargo build -p ai5-core --release
 ```
 
-### Build WASM Package
+### Build WASM Package (Inside Dev Shell)
 
 ```bash
-# Inside dev shell (packages game files in web/pkg/)
+# Inside dev shell
 wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
 
 # Verify output
 ls -la web/pkg/*.wasm
-file web/pkg/*.wasm  # Should show "Wasm32-unknown-emscripten" or similar
+file web/pkg/*.wasm  # Should show "Wasm32" binary
 ```
 
-### Run Tests
+### Run Tests (Inside Dev Shell)
 
 ```bash
 cargo test -p ai5-core --lib
@@ -95,7 +93,7 @@ web/
 Games/YUNO/       # Game files directory (git-ignored)
 external/ai5-sdl2/# C reference source for format verification
 Cargo.lock        # Locked dependencies (GPL-2.0)
-flake.nix         # Nix flake with dev shell and packages
+flake.nix         # Nix flake with dev shell
 ```
 
 ## Architecture
@@ -114,16 +112,16 @@ flake.nix         # Nix flake with dev shell and packages
   - `get_framebuffer_size()` → `(u32, u32)`
 
 ### Reference Implementation
-- Ported from C/SDL2 ai5-sdl2 engine in `external/ai5-sdl2/`
+- Ported from C/SDL2 ai5-sdl2()
 - All format specifications verified against C source
 
 ## License & Attribution
 
 **GPL-2.0-only** - same as original ai5-sdl2 port.
 
-This is a derivative work of the [ai5-sdl2](https://github.com/elf13030798/ai5-sdl2) project by elf13030798. Please attribute to the original C source.
+`ai5-core` is a derivative work of the [ai5-sdl2](https://github.com/nunuhara/ai5-sdl2) project by [Nunuhara](https://haniwa.technology/).
 
-**No copyrighted assets** are included in this repository. Game files for YU-NO should be placed in `Games/YUNO/` from your own copy.
+No copyrighted assets are included in this repo.
 
 ## Running the Game
 
@@ -170,5 +168,4 @@ All new code should include doc comments citing the C reference function being p
 
 ## See Also
 
-- [ai5-sdl2 on GitHub](https://github.com/elf13030798/ai5-sdl2) - Original C reference
-- [YU-NO (elf Classics)](https://en.wikipedia.org/wiki/YU-NO) - The game this engine runs
+- [ai5-sdl2 on GitHub]([ai5-sdl2](https://github.com/nunuhara/ai5-sdl2)) - Original C reference

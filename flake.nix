@@ -7,105 +7,85 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    let
-      system = "x86_64-linux";
-      pkgs = import nixpkgs { inherit system; };
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        pkgs = import nixpkgs { inherit system; };
 
-      # Full development shell with all tooling
-      devShell = pkgs.mkShell {
-        name = "yuno-web-dev";
+        # Full development shell with all tooling
+        devShell = pkgs.mkShell {
+          name = "yuno-web-dev";
 
-        packages = [
-          pkgs.wasm-pack
-          pkgs.wasm-bindgen-cli
-          pkgs.binaryen
-        ];
+          packages = [
+            pkgs.wasm-pack
+            pkgs.wasm-bindgen-cli
+            pkgs.binaryen
+          ];
 
-        nativeBuildInputs = [
-          pkgs.gcc
-          pkgs.lld
-          pkgs.libcxx
-        ];
+          nativeBuildInputs = [
+            pkgs.gcc
+            pkgs.lld
+            pkgs.libcxx
+          ];
 
-        shellHook = ''
-          echo "=== yuno-web Development Shell ===" 
-          echo ""
-          echo "Rustc: $(rustc --version)"
-          echo "Wasm-pack: $(wasm-pack --version | head -1)"
-          echo "GCC: $(gcc --version 2>/dev/null | head -1)"
-          echo ""
-          echo "=== Available Commands ===" 
-          echo "  cargo build -p ai5-core           # Build native Rust core (inside shell)"
-          echo "  cargo test -p ai5-core            # Run tests (inside shell)"
-          echo "  wasm-pack build crates/yuno-web --target web \"\n          echo "                           --out-dir ../../web/pkg    # WASM packaging"
-        '';
-      };
-
-      # Build package with source reference and Cargo.lock for dependency resolution
-      # Note: To build the actual Rust library, use: nix develop . && cargo build -p ai5-core
-      ai5-core-native = pkgs.stdenv.mkDerivation {
-        name = "ai5-core";
-        
-        buildInputs = [];
-        
-        nativeBuildInputs = [
-          pkgs.makeWrapper
-        ];
-
-        src = ./.;
-        
-        buildPhase = ''
-          mkdir -p $out
-      
-          # Copy Cargo.lock for dependency resolution
-          if [ -f "./Cargo.lock" ]; then
-            cp ./Cargo.lock $out/
-            echo "Copied Cargo.lock to $out/"
-          fi
-      
-          # Copy source files for reference
-          find crates/ai5-core -name "*.rs" 2>/dev/null | while read file; do
-            if [ -f "$file" ]; then
-              mkdir -p "$(dirname $out/$file)"
-              cp --parents "$file" "$out/" 2>/dev/null || true
-            fi
-          done
-      
-          # Copy build artifacts if they exist (built inside dev shell)
-          if [ -d "./target/x86_64-unknown-linux-gnu/release/libai5_core*" ]; then
-            mkdir -p $out/lib
-            cp target/x86_64-unknown-linux-gnu/release/*.rlib $out/lib/ 2>/dev/null || true
-            cp target/x86_64-unknown-linux-gnu/release/*.so* $out/lib/ 2>/dev/null || true
-          fi
-      
-          echo ""
-          echo "Result contents:"
-          ls -laR $out/ | head -50
-        '';
-
-        installPhase = ''
-          # Nothing additional to do
-        '';
-      
-        doCheck = false;
-      };
-
-    in
-    {
-      # Main packages for nix build .#ai5-core syntax
-      packages = {
-        ai5-core = ai5-core-native;
-        default = ai5-core-native;
-      };
-
-      devShells.default = devShell;
-      
-      apps = {
-        default = pkgs.mkApp {
-          name = "yuno-web-dev-shell";
-          program = "${devShell}/bin/activate";
-          description = "Enter the YU-NO engine development shell";
+          shellHook = ''
+            echo "=== yuno-web Development Shell ==="
+            echo ""
+            echo "Rustc: $(rustc --version)"
+            echo "Wasm-pack: $(wasm-pack --version | head -1)"
+            echo "GCC: $(gcc --version 2>/dev/null | head -1)"
+            echo ""
+            echo "=== Available Commands ==="
+            echo "  cargo build -p ai5-core           # Build native Rust core (inside shell)"
+            echo "  cargo test -p ai5-core            # Run tests (inside shell)"
+            echo "  wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg"
+          '';
         };
-      };
-    };
+
+        # Real Rust build of the ai5-core library via nixpkgs' rustPlatform.
+        # Checks are not run here (HEAD has pre-existing failing tests); run
+        # them with `cargo test -p ai5-core` in the dev shell, per AGENTS.md.
+        ai5-core = pkgs.rustPlatform.buildRustPackage {
+          pname = "ai5-core";
+          version = "0.1.0";
+
+          # Flake source filtering excludes gitignored paths (Games/, target/).
+          src = ./.;
+
+          cargoHash = "sha256-UPRdNdVA49RUmLjtn5ubxTjWu+PXWxIwk99Naqj9/IE=";
+
+          cargoBuildFlags = [ "-p" "ai5-core" ];
+          cargoTestFlags = [ "-p" "ai5-core" ];
+
+          doCheck = false;
+
+          # Lib-only crate: install the rlib so the build produces an artifact.
+          # Cargo builds with --target <triple>, hence the find.
+          postInstall = ''
+            mkdir -p $out/lib
+            find target -name 'libai5_core*.rlib' -exec install -Dm644 {} $out/lib/ \;
+          '';
+        };
+
+      in
+      {
+        # Main packages for nix build .#ai5-core syntax
+        packages = {
+          inherit ai5-core;
+          default = ai5-core;
+        };
+
+        devShells.default = devShell;
+
+        apps = {
+          default = {
+            type = "app";
+            program = pkgs.lib.getExe (pkgs.writeShellApplication {
+              name = "yuno-web-dev-shell";
+              text = ''
+                exec ${pkgs.nixFlakes or pkgs.nix}/bin/nix develop ${self}
+              '';
+            });
+          };
+        };
+      });
 }

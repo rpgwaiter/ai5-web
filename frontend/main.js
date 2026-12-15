@@ -18,19 +18,19 @@ const downloader = new GameFileDownloader();
 // Engine exports, filled in by loadEngine().
 let engine = null;
 
-// Draw a BGRA u32 pixel buffer (as returned by the Rust engine) to the canvas.
+// Draw the engine framebuffer to the canvas. `pixels` is a byte array of
+// little-endian BGRA u32 values (as returned by run_script), 4 bytes per pixel.
 function drawFramebuffer(pixels) {
   const ctx = canvas.getContext('2d');
   const image = ctx.createImageData(canvas.width, canvas.height);
   const data = image.data;
-  const count = Math.min(pixels.length, canvas.width * canvas.height);
+  const count = Math.min(pixels.length / 4, canvas.width * canvas.height);
 
   for (let i = 0; i < count; i++) {
-    const bgra = pixels[i] >>> 0;
-    data[i * 4 + 0] = (bgra >> 16) & 0xff; // R <- low byte of engine pixel
-    data[i * 4 + 1] = (bgra >> 8) & 0xff; // G
-    data[i * 4 + 2] = bgra & 0xff;         // B
-    data[i * 4 + 3] = 0xff;                 // A (always opaque)
+    data[i * 4 + 0] = pixels[i * 4 + 2]; // R
+    data[i * 4 + 1] = pixels[i * 4 + 1]; // G
+    data[i * 4 + 2] = pixels[i * 4 + 0]; // B
+    data[i * 4 + 3] = 0xff;              // A (always opaque)
   }
   ctx.putImageData(image, 0, 0);
 }
@@ -84,10 +84,12 @@ async function runTitleScript() {
   runTitleBtn.disabled = true;
   try {
     await registerCachedFile('MES.ARC');
+    await registerCachedFile('DATA.ARC');
+    await registerCachedFile('BG.ARC');
     const pixels = engine.run_script('MES.ARC', 'START.MES');
     if (pixels && pixels.length) {
       drawFramebuffer(pixels);
-      gameStatus.textContent = 'START.MES executed — framebuffer drawn (see syscall trace below).';
+      gameStatus.textContent = 'START.MES run ended — framebuffer drawn; see the syscall trace below.';
     }
     renderTrace(engine.take_syscall_trace());
   } catch (err) {

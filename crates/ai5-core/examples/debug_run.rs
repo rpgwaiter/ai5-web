@@ -140,8 +140,8 @@ fn write_chunk(file: &mut File, typ: &[u8; 4], data: &[u8], table: &[u32; 256]) 
 /// Write the engine framebuffer (640x400, `0xAARRGGBB` pixels) as an 8-bit
 /// RGB PNG.
 fn write_png(path: &str, pixels: &[u32]) -> std::io::Result<()> {
-    let w = graphics::SCREEN_WIDTH as usize;
-    let h = graphics::SCREEN_HEIGHT as usize;
+    let w = graphics::SURFACE_SIZES[0].0 as usize;
+    let h = graphics::SURFACE_SIZES[0].1 as usize;
     let mut raw = Vec::with_capacity(h * (1 + w * 3));
     for y in 0..h {
         raw.push(0u8); // scanline filter: None
@@ -229,6 +229,26 @@ fn main() {
 
     let files = DirFiles::open(PathBuf::from(dir)).expect("open game archives");
     let mut vm = Vm::new(Box::new(files));
+    // Register the bundled OFL fonts (DotGothic16 = small face, Kosugi =
+    // large face), relative to the workspace root.
+    for (path, kind) in [
+        ("frontend/fonts/DotGothic16-Regular.ttf", "small"),
+        ("frontend/fonts/Kosugi-Regular.ttf", "large"),
+    ] {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let r = if kind == "small" {
+                    vm.fonts.set_small_font(&bytes)
+                } else {
+                    vm.fonts.set_large_font(&bytes)
+                };
+                if let Err(e) = r {
+                    eprintln!("font {}: {}", kind, e);
+                }
+            }
+            Err(e) => eprintln!("font {} ({}): {}", kind, path, e),
+        }
+    }
     let mut result = vm.run_mes(&script);
 
     // Park/resume loop fed by the scripted key sequence.
@@ -250,9 +270,16 @@ fn main() {
         }
     }
 
-    let fb = vm.graphics.pixel_data();
+    let fb = vm.graphics.to_bgra();
     let nonblack = fb.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
-    write_png(&out_path, fb).unwrap_or_else(|e| {
+    let indexed = vm.graphics.non_black_count();
+    let pal_used = vm
+        .graphics
+        .palette
+        .iter()
+        .filter(|&&[b, g, r, _]| b != 0 || g != 0 || r != 0)
+        .count();
+    write_png(&out_path, &fb).unwrap_or_else(|e| {
         eprintln!("failed to write {}: {}", out_path, e);
         std::process::exit(1);
     });
@@ -267,6 +294,8 @@ fn main() {
     println!("parked : {} ({:?})", vm.is_parked(), vm.park_reason());
     println!("keys fed: {}", fed);
     println!("non-black pixels: {} / {}", nonblack, fb.len());
+    println!("screen surface non-zero indices: {} / {}", indexed, 640 * 400);
+    println!("palette entries with colour: {} / 256", pal_used);
     println!("\n-- debug state --\n{}", vm.debug_state());
     println!("\n-- syscall trace --");
     for line in vm.take_trace() {

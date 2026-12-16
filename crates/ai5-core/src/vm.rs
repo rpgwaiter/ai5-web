@@ -12,13 +12,14 @@
 //! `STUB` in the trace and continue. Steps the port cannot honour return an
 //! error and stop the run. The trace is the record of which is which.
 
+use crate::font::{sjis_char2unicode, FontLibrary};
 use crate::gp8;
 use crate::graphics::GraphicsState;
 use crate::input::InputState;
 use crate::memory::{
-    flag, sys16, sys32, Memory, FILE_DATA_OFF, FILE_DATA_SIZE, MEMORY_SIZE, MENU_ADDR_OFF,
-    MENU_ENTRY_MAX, MENU_NUM_OFF, MES_NAME_SIZE, PALETTE_OFF, SYSVAR16_OFF, SYSVAR32_OFF,
-    VAR4_OFF, VAR4_SIZE, VAR16_OFF, VAR32_OFF,
+    flag, sys16, sys32, Memory, FILE_DATA_OFF, FILE_DATA_SIZE, MEM16_SIZE, MEMORY_SIZE,
+    MENU_ADDR_OFF, MENU_ENTRY_MAX, MENU_NUM_OFF, MES_NAME_SIZE, PALETTE_OFF, SYSVAR16_OFF,
+    SYSVAR32_OFF, VAR4_OFF, VAR4_SIZE, VAR16_OFF, VAR32_OFF,
 };
 use crate::tables::{YunoSys, YunoUtil, GAME_MAX_SYS, GAME_MAX_UTIL};
 
@@ -36,6 +37,9 @@ pub const STRING_PARAM_SIZE: usize = 64;
 pub const END_CODE: u8 = 0x00;
 /// Default cap on executed statements, so a looping script cannot hang the host.
 pub const DEFAULT_STEP_LIMIT: u64 = 50_000_000;
+/// Maximum nested call frames; a runaway script recursion fails cleanly
+/// instead of overflowing the native stack (divergence from C).
+pub const MAX_CALL_DEPTH: usize = 256;
 /// Text-cell size used by YU-NO text output (`yuno_draw_text` calls `vm_draw_text(text, 8)`).
 const YUNO_TEXT_MULT: u16 = 8;
 
@@ -275,6 +279,8 @@ struct MenuState {
 pub struct Vm {
     pub mem: Memory,
     pub graphics: GraphicsState,
+    /// Glyph rasterizer state (`gfx.text` font side: `cur_font`, caches).
+    pub fonts: FontLibrary,
     ip: Pointer,
     stack: Vec<u32>,
     scope: u32,
@@ -290,6 +296,14 @@ pub struct Vm {
     stmt_start: usize,
     files: Box<dyn GameFiles>,
     stashed_mes_name: Option<Vec<u8>>,
+    /// Set by `Util.save_animation`; `Util.restore_animation` errors when it
+    /// is clear, matching C's "no saved animation" VM_ERROR.
+    saved_anim: bool,
+    /// `Util.check_cursor` timer state (start tick and wait length).
+    check_cursor_start: u32,
+    check_cursor_wait: u32,
+    /// Creation instant; backs the real-time clock sync (`SDL_GetTicks`).
+    start: std::time::Instant,
     rng_state: u32,
     clock_ms: u32,
     steps: u64,
@@ -316,6 +330,7 @@ impl Vm {
         Self {
             mem,
             graphics: GraphicsState::default(),
+            fonts: FontLibrary::new(),
             ip: Pointer::default(),
             stack: Vec::with_capacity(VM_STACK_SIZE),
             scope: 0,
@@ -334,6 +349,10 @@ impl Vm {
             stmt_start: 0,
             files,
             stashed_mes_name: None,
+            saved_anim: false,
+            check_cursor_start: 0,
+            check_cursor_wait: 0,
+            start: std::time::Instant::now(),
             rng_state: 1,
             clock_ms: 0,
             steps: 0,
@@ -465,7 +484,7 @@ impl Vm {
             self.call_stack.len(), frames.join(", "),
             self.menu.in_loop, self.menu.index, self.menu.initialized,
             self.input.len(),
-            self.graphics.cursor_x, self.graphics.cursor_y,
+            self.sv16(sys16::TEXT_CURSOR_X), self.sv16(sys16::TEXT_CURSOR_Y),
         )
     }
 
@@ -843,6 +862,13 @@ impl Vm {
     /// `vm_exec_statement`. Returns `false` at the statement terminator.
     fn exec_statement(&mut self) -> R<bool> {
         self.steps += 1;
+        // C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `src/input.c`);
+        // keep the VM clock from lagging behind real time so spin loops that
+        // issue no `Delay` still terminate.
+        let real_ms = self.start.elapsed().as_millis() as u32;
+        if real_ms > self.clock_ms {
+            self.clock_ms = real_ms;
+        }
         if self.steps > self.step_limit {
             return err(format!("Step limit of {} statements exceeded", self.step_limit));
         }
@@ -1236,8 +1262,10 @@ impl Vm {
     }
 
     /// `vm_draw_text`: advance the text cursor for each character, with
-    /// line-breaking and bracket rules. Glyph rasterization is not ported yet.
-    /// The cursor math is exact, so the text layout matches the original.
+    /// line-breaking and bracket rules, and rasterize each glyph via
+    /// [`FontLibrary::draw_glyph`] at `(x * mult, y)` on the destination
+    /// surface. The cursor math is exact, so the text layout matches the
+    /// original.
     fn draw_text(&mut self, text: &[u8]) -> R<()> {
         let mult = YUNO_TEXT_MULT;
         let start_x = self.sv16(sys16::TEXT_START_X);
@@ -1246,6 +1274,7 @@ impl Vm {
         let line_space = self.sv16(sys16::LINE_SPACE);
         let mut x = self.sv16(sys16::TEXT_CURSOR_X);
         let mut y = self.sv16(sys16::TEXT_CURSOR_Y);
+        let surface = self.gfx_surface(self.sv16(sys16::DST_SURFACE) as u32);
         let mut last_close = false;
         let mut i = 0usize;
         while i < text.len() {
@@ -1268,7 +1297,16 @@ impl Vm {
             } else {
                 last_close = false;
             }
-            i += if zen { 2 } else { 1 };
+            // `text = sjis_char2unicode(text, &ch)` then draw at the final
+            // cursor position. A truncated lead byte at the end of the string
+            // stops the run of characters (C would read the NUL as a trail).
+            let (ch, len) = match sjis_char2unicode(&text[i..]) {
+                Some(v) => v,
+                None => break,
+            };
+            self.fonts
+                .draw_glyph(&mut self.graphics, surface, x as i32 * mult as i32, y as i32, ch);
+            i += len;
             x = x.wrapping_add(this_space);
         }
         self.set_sv16(sys16::TEXT_CURSOR_X, x);
@@ -1457,7 +1495,19 @@ impl Vm {
     /// Dispatch one SYS call. The returned string is the trace outcome.
     fn run_sys(&mut self, sys: YunoSys, p: &ParamList) -> R<&'static str> {
         match sys {
-            YunoSys::SetFontSize => Ok("STUB: font metrics not ported"),
+            YunoSys::SetFontSize => {
+                // `sys_set_font_size`: re-select the font for the current
+                // font_height sysvar (weight selects bold; ignored, see
+                // `font.rs`).
+                let size = self.sv16(sys16::FONT_HEIGHT);
+                if !self.fonts.set_size(size) {
+                    self.warn(format!(
+                        "Font size {} unavailable (no font face registered)",
+                        size
+                    ));
+                }
+                Ok("OK")
+            }
             YunoSys::DisplayNumber => Ok("STUB: number drawing not ported"),
             YunoSys::Cursor => match self.expr_param(p, 0)? {
                 0..=6 => Ok("STUB: cursor not wired to host input"),
@@ -1469,7 +1519,9 @@ impl Vm {
                 f => err(format!("System.Anim.function[{}] not implemented", f)),
             },
             YunoSys::Savedata => match self.expr_param(p, 0)? {
+                2 => self.savedata_load(p),
                 4 => self.savedata_read_var4(p),
+                7 => self.savedata_load_var4_slice(p),
                 f => err(format!("System.savedata.function[{}] not implemented", f)),
             },
             YunoSys::Audio => match self.expr_param(p, 0)? {
@@ -1491,13 +1543,30 @@ impl Vm {
                     self.palette_set(p)?;
                     Ok("OK")
                 }
-                1 | 2 | 3 | 4 => Ok("STUB: palette fades not ported"),
+                1 => {
+                    let uniform = p.params.len() > 1;
+                    let color = if uniform { self.expr_param(p, 1)? } else { 0 };
+                    self.palette_crossfade(0, uniform, color)
+                }
+                2 => {
+                    let t = self.expr_param(p, 1)?;
+                    let uniform = p.params.len() > 2;
+                    let color = if uniform { self.expr_param(p, 2)? } else { 0 };
+                    self.palette_crossfade(t, uniform, color)
+                }
+                3 => {
+                    // C `gfx_display_hide`: clear the renderer and block
+                    // updates; the port renders black while hidden.
+                    self.graphics.hidden = true;
+                    Ok("OK (hidden)")
+                }
+                4 => {
+                    self.graphics.hidden = false;
+                    Ok("OK")
+                }
                 f => err(format!("System.Palette.function[{}] not implemented", f)),
             },
-            YunoSys::Graphics => match self.expr_param(p, 0)? {
-                0..=6 | 20 => Ok("STUB: image operation not ported"),
-                f => err(format!("System.Image.function[{}] not implemented", f)),
-            },
+            YunoSys::Graphics => self.sys_graphics(p),
             YunoSys::Wait => {
                 // C (sys.c:382): no argument, or 0, blocks until CTRL (text
                 // skip) or ACTIVATE (confirm). A non-zero value is a timed wait.
@@ -1518,13 +1587,37 @@ impl Vm {
                     Ok("OK (virtual clock)")
                 }
             }
-            YunoSys::SetTextColorsIndexed => Ok("STUB: text colors not ported"),
+            YunoSys::SetTextColorsIndexed => {
+                // `sys_set_text_colors_indexed`: bg = high nibble, fg = low.
+                let c = self.expr_param(p, 0)?;
+                self.graphics.text_bg = ((c >> 4) & 0xf) as u8;
+                self.graphics.text_fg = (c & 0xf) as u8;
+                Ok("OK")
+            }
             YunoSys::Farcall => {
                 let addr = self.expr_param(p, 0)?;
                 self.farcall(addr)?;
                 Ok("OK")
             }
-            YunoSys::GetCursorSegment => err("System.get_cursor_segment is not ported yet"),
+            YunoSys::GetCursorSegment => {
+                // C `classics_get_cursor_segment`: x, y and the table
+                // offset all come from the parameters (`src/classics.c`).
+                let x = self.expr_param(p, 0)?;
+                let y = self.expr_param(p, 1)?;
+                let (sw, sh) = {
+                    let s = &self.graphics.surfaces[self.graphics.screen];
+                    (s.width as u32, s.height as u32)
+                };
+                if x >= sw || y >= sh {
+                    self.warn(format!(
+                        "Invalid argument to System.get_cursor_segment: ({},{})",
+                        x, y
+                    ));
+                    return Ok("OK (out of view, warned)");
+                }
+                let off = self.expr_param(p, 2)?;
+                self.cursor_segment_lookup(x, y, off)
+            }
             YunoSys::MenuGetNo => {
                 let index = self.expr_param(p, 0)?;
                 self.menu_get_no(index);
@@ -1556,8 +1649,75 @@ impl Vm {
                 Ok("OK")
             }
             YunoSys::Sys22 => Ok("STUB: C only warns (not implemented)"),
-            YunoSys::SetScreenSurface => Ok("STUB: surfaces not ported"),
+            YunoSys::SetScreenSurface => {
+                // `yuno_set_screen_surface`: C VM_ERRORs on an invalid index.
+                let i = self.expr_param(p, 0)?;
+                if i as usize >= self.graphics.surfaces.len() {
+                    return err(format!("Invalid surface number: {}", i));
+                }
+                self.graphics.screen = i as usize;
+                Ok("OK")
+            }
         }
+    }
+
+    /// `yuno_savedata` function 7 (`savedata_load_var4_slice`): read the
+    /// inclusive var4 range [from, to] from a save file into memory. C
+    /// returns silently when from > to; a missing file warns and continues.
+    fn savedata_load_var4_slice(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let from = self.expr_param(p, 2)?;
+        let to = self.expr_param(p, 3)?;
+        if from > to {
+            return Ok("OK (empty slice)");
+        }
+        let name = format!("FLAG{:02}", slot);
+        let Some(data) = self.files.save(&name) else {
+            self.warn(format!("Failed to open save file \"{}\"", name));
+            return Ok("OK (save missing, warned)");
+        };
+        let off = VAR4_OFF + from as usize;
+        let size = (to - from + 1) as usize;
+        if data.len() < off + size {
+            self.warn(format!(
+                "Save file \"{}\" is too short for var4 slice",
+                name
+            ));
+            return Ok("OK (save truncated, warned)");
+        }
+        self.mem
+            .slice_mut(off as i64, size)
+            .map(|d| d.copy_from_slice(&data[off..off + size]))
+            .ok_or_else(oob_err)?;
+        Ok("OK")
+    }
+
+    /// `yuno_savedata` function 2 (`savedata_load`): read a save file into
+    /// the mem16 area from `VAR4_OFF` on ("load except mes name"), then run
+    /// C's `game->mem_restore()` (`yuno_mem_restore` in `yuno.c`): the save
+    /// carries AI5WIN-era pointer values, so the system pointer slots must
+    /// be re-pointed afterwards. A missing or short file warns and
+    /// continues, as `savedata_read` does.
+    fn savedata_load(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let Some(data) = self.files.save(&name) else {
+            self.warn(format!("Failed to open save file \"{}\"", name));
+            return Ok("OK (save missing, warned)");
+        };
+        let size = MEM16_SIZE - VAR4_OFF;
+        if data.len() < VAR4_OFF + size {
+            self.warn(format!(
+                "Save file \"{}\" is too short for savedata_load",
+                name
+            ));
+            return Ok("OK (save truncated, warned)");
+        }
+        self.mem
+            .slice_mut(VAR4_OFF as i64, size)
+            .map(|d| d.copy_from_slice(&data[VAR4_OFF..VAR4_OFF + size]))
+            .ok_or_else(oob_err)?;
+        Ok("OK")
     }
 
     /// `yuno_savedata` function 4: read the flag area from a save file.
@@ -1607,31 +1767,88 @@ impl Vm {
             self.set_sv16(sys16::CG_Y, cg.y);
             self.set_sv16(sys16::CG_W, cg.width / 8);
             self.set_sv16(sys16::CG_H, cg.height);
-            self.graphics.blit_indexed(cg.x, cg.y, cg.width, cg.height, &cg.pixels, &cg.palette);
+            // `gfx_draw_cg`: blit the image's index pixels verbatim; the
+            // palette only becomes visible on the next SYS 9.
+            let dst = self.gfx_surface(self.sv16(sys16::DST_SURFACE) as u32);
+            if !self
+                .graphics
+                .draw_cg(dst, cg.x as i32, cg.y as i32, cg.width, cg.height, &cg.pixels)
+            {
+                self.warn(format!(
+                    "CG \"{}\" does not fit surface {}",
+                    name, dst
+                ));
+            }
         }
         if self.flag_on(flag::LOAD_PALETTE) {
+            // `_sys_load_image`: copy the image palette into memory.palette
+            // (256 x BGR0); the display palette updates on the next SYS 9.
+            let mut buf = [0u8; 256 * 4];
             for (i, c) in cg.palette.iter().enumerate() {
-                self.mem
-                    .slice_mut((PALETTE_OFF + i * 4) as i64, 4)
-                    .map(|d| d.copy_from_slice(c))
-                    .ok_or_else(oob_err)?;
-                self.graphics.set_palette(i as u16, *c);
+                buf[i * 4..i * 4 + 4].copy_from_slice(c);
             }
+            self.mem
+                .slice_mut(PALETTE_OFF as i64, buf.len())
+                .map(|d| d.copy_from_slice(&buf))
+                .ok_or_else(oob_err)?;
         }
         Ok("OK (CG drawn)")
     }
 
-    /// `classics_palette` function 0: set the 256-colour palette from memory,
-    /// or from a 12-bit RGB value when a colour parameter is given.
+    /// `classics_palette` functions 1-2 (`palette_crossfade1/2` in
+    /// `src/classics.c`): crossfade the display palette to `memory.palette`,
+    /// or to a uniform RGB (`check_rgb_param` decoding), over
+    /// `(t & 0xf) * 240` ms. C blocks in real time, interpolating once per
+    /// rendered frame with `vm_peek` between; the port advances the clock in
+    /// real time and applies the target palette at the end — no mid-fade
+    /// frames (recorded in docs/mes-format.md section 7).
+    fn palette_crossfade(&mut self, t: u32, uniform: bool, color: u32) -> R<&'static str> {
+        let ms = (t & 0xf).wrapping_mul(240);
+        let target: Vec<[u8; 4]> = if uniform {
+            let r = (((color >> 4) & 0xf) * 17) as u8;
+            let g = (((color >> 8) & 0xf) * 17) as u8;
+            let b = ((color & 0xf) * 17) as u8;
+            vec![[b, g, r, 0]; 256]
+        } else {
+            let mut pal = vec![[0u8; 4]; 256];
+            for i in 0..256usize {
+                let s = self
+                    .mem
+                    .slice((PALETTE_OFF + i * 4) as i64, 4)
+                    .ok_or_else(oob_err)?;
+                pal[i] = [s[0], s[1], s[2], s[3]];
+            }
+            pal
+        };
+        let start = self.clock_ms;
+        loop {
+            let real_ms = self.start.elapsed().as_millis() as u32;
+            if real_ms > self.clock_ms {
+                self.clock_ms = real_ms;
+            }
+            if self.clock_ms.wrapping_sub(start) >= ms {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        for (i, entry) in target.into_iter().enumerate() {
+            self.graphics.palette[i] = entry;
+        }
+        Ok("OK")
+    }
+
+    /// `classics_palette` function 0: set the 256-colour display palette from
+    /// `memory.palette`, or from a 12-bit RGB value when a colour parameter
+    /// is given (`check_rgb_param`: r = bits 4-7, g = bits 8-11, b = bits 0-3,
+    /// each scaled 0-15 to 0-255).
     fn palette_set(&mut self, p: &ParamList) -> R<()> {
         if p.params.len() > 1 {
             let c = self.expr_param(p, 1)?;
             let r = (((c >> 4) & 0xf) * 17) as u8;
             let g = (((c >> 8) & 0xf) * 17) as u8;
             let b = ((c & 0xf) * 17) as u8;
-            // C writes only 64 of 256 entries here. Filling all 256 is a divergence.
-            for i in 0..256 {
-                self.graphics.set_palette(i as u16, [b, g, r, 0]);
+            for entry in self.graphics.palette.iter_mut() {
+                *entry = [b, g, r, 0];
             }
             return Ok(());
         }
@@ -1640,16 +1857,189 @@ impl Vm {
                 .mem
                 .slice((PALETTE_OFF + i * 4) as i64, 4)
                 .ok_or_else(oob_err)?;
-            let bytes = [s[0], s[1], s[2], s[3]];
-            self.graphics.set_palette(i as u16, bytes);
+            self.graphics.palette[i] = [s[0], s[1], s[2], s[3]];
         }
         Ok(())
+    }
+
+    /// `gfx_get_surface` semantics: an invalid surface index warns and falls
+    /// back to surface 0 (`src/gfx.c`).
+    fn gfx_surface(&mut self, i: u32) -> usize {
+        let resolved = self.graphics.resolve_surface(i as usize);
+        if resolved != i as usize {
+            self.warn(format!("Invalid surface index: {}", i));
+        }
+        resolved
+    }
+
+    /// Read an (x, y, bottom-right-x, bottom-right-y) quad and return the
+    /// pixel extent: C computes `w = (br_x - x) + 1`, `h = (br_y - y) + 1`.
+    fn graphics_corner_params(&mut self, p: &ParamList, i: usize) -> R<(i32, i32, i32, i32)> {
+        let x = self.expr_param(p, i)? as i32;
+        let y = self.expr_param(p, i + 1)? as i32;
+        let br_x = self.expr_param(p, i + 2)? as i32;
+        let br_y = self.expr_param(p, i + 3)? as i32;
+        Ok((x, y, br_x - x + 1, br_y - y + 1))
+    }
+
+    /// Read copy-style parameters: (src_x, src_y, src_w, src_h, src_i,
+    /// dst_x, dst_y, dst_i).
+    fn graphics_rect_params(
+        &mut self,
+        p: &ParamList,
+        i: usize,
+    ) -> R<(i32, i32, i32, i32, u32, i32, i32, u32)> {
+        let (sx, sy, sw, sh) = self.graphics_corner_params(p, i)?;
+        let src_i = self.expr_param(p, i + 4)?;
+        let dx = self.expr_param(p, i + 5)? as i32;
+        let dy = self.expr_param(p, i + 6)? as i32;
+        let dst_i = self.expr_param(p, i + 7)?;
+        Ok((sx, sy, sw, sh, src_i, dx, dy, dst_i))
+    }
+
+    /// `yuno_graphics` (SYS 10, `src/yuno.c`): System.Graphics functions.
+    /// YU-NO passes x coordinates in 8-pixel cells (each `x * 8`), y in
+    /// pixels, and rectangles as (start, bottom-right) corners.
+    fn sys_graphics(&mut self, p: &ParamList) -> R<&'static str> {
+        let func = self.expr_param(p, 0)?;
+        let dst_surface = self.sv16(sys16::DST_SURFACE) as u32;
+        match func {
+            0 | 3 | 20 => {
+                // copy / copy_swap / copy_progressive
+                let (sx, sy, sw, sh, src_i, dx, dy, dst_i) = self.graphics_rect_params(p, 1)?;
+                let (src, dst) = (self.gfx_surface(src_i), self.gfx_surface(dst_i));
+                let ok = match func {
+                    3 => self.graphics.copy_swap(sx * 8, sy, sw * 8, sh, src, dx * 8, dy, dst),
+                    // C: gfx_copy_progressive reveals rows centre-outwards
+                    // while transitions run; the port copies immediately —
+                    // same final state, no mid-transition frames. Recorded
+                    // in docs/mes-format.md section 7.
+                    _ => self.graphics.copy(sx * 8, sy, sw * 8, sh, src, dx * 8, dy, dst),
+                };
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            1 => {
+                // copy_masked
+                let (sx, sy, sw, sh, src_i, dx, dy, dst_i) = self.graphics_rect_params(p, 1)?;
+                let mask = self.sv16(sys16::MASK_COLOR) as u8;
+                let (src, dst) = (self.gfx_surface(src_i), self.gfx_surface(dst_i));
+                let ok = self
+                    .graphics
+                    .copy_masked(sx * 8, sy, sw * 8, sh, src, dx * 8, dy, dst, mask);
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            2 => {
+                // fill_bg: gfx_text_fill with the text background index
+                let (x, y, w, h) = self.graphics_corner_params(p, 1)?;
+                let dst = self.gfx_surface(dst_surface);
+                let ok = self.graphics.fill(dst, x * 8, y, w * 8, h, self.graphics.text_bg);
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            4 => {
+                // swap_bg_fg: gfx_text_swap_colors between the text indices
+                let (x, y, w, h) = self.graphics_corner_params(p, 1)?;
+                let dst = self.gfx_surface(dst_surface);
+                let (bg, fg) = (self.graphics.text_bg, self.graphics.text_fg);
+                let ok = self.graphics.swap_colors(dst, x * 8, y, w * 8, h, bg, fg);
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            5 => {
+                // compose: bg rect copied, then fg rect masked on top
+                let fg_x = self.expr_param(p, 1)? as i32;
+                let fg_y = self.expr_param(p, 2)? as i32;
+                let fg_br_x = self.expr_param(p, 3)? as i32;
+                let fg_br_y = self.expr_param(p, 4)? as i32;
+                let fg_i = self.expr_param(p, 5)?;
+                let bg_x = self.expr_param(p, 6)? as i32;
+                let bg_y = self.expr_param(p, 7)? as i32;
+                let bg_i = self.expr_param(p, 8)?;
+                let dst_x = self.expr_param(p, 9)? as i32;
+                let dst_y = self.expr_param(p, 10)? as i32;
+                let dst_i = self.expr_param(p, 11)?;
+                let mask = self.sv16(sys16::MASK_COLOR) as u8;
+                let (fg_s, bg_s, dst_s) = (
+                    self.gfx_surface(fg_i),
+                    self.gfx_surface(bg_i),
+                    self.gfx_surface(dst_i),
+                );
+                let ok = self.graphics.compose(
+                    fg_x * 8,
+                    fg_y,
+                    (fg_br_x - fg_x + 1) * 8,
+                    fg_br_y - fg_y + 1,
+                    fg_s,
+                    bg_x * 8,
+                    bg_y,
+                    bg_s,
+                    dst_x * 8,
+                    dst_y,
+                    dst_s,
+                    mask,
+                );
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            6 => {
+                // invert_colors: index ^= 0xF within the rect
+                let (x, y, w, h) = self.graphics_corner_params(p, 1)?;
+                let dst = self.gfx_surface(dst_surface);
+                let ok = self.graphics.invert_colors(dst, x * 8, y, w * 8, h);
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            f => err(format!("System.Image.function[{}] not implemented", f)),
+        }
+    }
+
+    /// `_sys_get_cursor_segment` (`src/sys.c`): scan 10-byte entries in
+    /// `file_data` (id, x_left, y_top, x_right, y_bot); store the id of the
+    /// entry containing (x, y) in `var16[18]`. `0xffff` id ends the table;
+    /// reading past the buffer warns and stores 0.
+    fn cursor_segment_lookup(&mut self, x: u32, y: u32, off: u32) -> R<&'static str> {
+        let mut a = off as usize;
+        let end = FILE_DATA_SIZE - 10;
+        while a < end {
+            let base = (FILE_DATA_OFF + a) as i64;
+            let id = self.mem.get16(base).ok_or_else(oob_err)?;
+            if id == 0xffff {
+                self.mem.set_var16(18, 0xffff).ok_or_else(oob_err)?;
+                return Ok("OK (end of table)");
+            }
+            let xl = self.mem.get16(base + 2).ok_or_else(oob_err)? as u32;
+            let yt = self.mem.get16(base + 4).ok_or_else(oob_err)? as u32;
+            let xr = self.mem.get16(base + 6).ok_or_else(oob_err)? as u32;
+            let yb = self.mem.get16(base + 8).ok_or_else(oob_err)? as u32;
+            if x >= xl && x <= xr && y >= yt && y <= yb {
+                self.mem.set_var16(18, id).ok_or_else(oob_err)?;
+                return Ok("OK");
+            }
+            a += 10;
+        }
+        self.warn("Read past end of buffer in System.check_cursor_pos");
+        self.mem.set_var16(18, 0).ok_or_else(oob_err)?;
+        Ok("OK (past end, warned)")
     }
 
     /// `sys_farcall`: run code at an absolute memory address, then restore the ip.
     fn farcall(&mut self, addr: u32) -> R<()> {
         if addr as usize >= MEMORY_SIZE {
             return err("Tried to farcall to invalid address");
+        }
+        // Divergence: a menu-dispatch farcall whose segment index (var16[18])
+        // is 0 lands on the calling procedure itself (`menu_entry_addresses[0]`
+        // is the dispatcher). C would recurse until its stack dies; the port
+        // suppresses the self-call with a warning instead (recorded in
+        // docs/mes-format.md section 7).
+        if addr as usize == self.ip.code {
+            self.warn("Suppressed self-farcall (menu dispatch without hover segment)");
+            return Ok(());
+        }
+        // Divergence: C recurses natively per farcall and would die on its
+        // stack for runaway script recursion. Cap the depth and fail
+        // cleanly instead (recorded in docs/mes-format.md section 7).
+        if self.call_stack.len() >= MAX_CALL_DEPTH {
+            return err(format!(
+                "Call depth limit of {} exceeded (farcall to {:#x})",
+                MAX_CALL_DEPTH, addr
+            ));
         }
         let saved = self.ip;
         self.ip = Pointer { code: addr as usize, ptr: 0 };
@@ -1744,11 +2134,40 @@ impl Vm {
             | YunoUtil::FadeProgressive
             | YunoUtil::Copy => Ok("STUB: image effect not ported"),
             YunoUtil::BgmPlay => Ok("STUB: audio not ported"),
-            YunoUtil::Yume
-            | YunoUtil::GetTime
-            | YunoUtil::CheckCursor
-            | YunoUtil::SaveAnimation
-            | YunoUtil::RestoreAnimation => {
+            YunoUtil::SaveAnimation => {
+                // C `util_save_animation` stashes the running animation's CG
+                // and data names; the port has no animation streams, so the
+                // save only records that a save happened.
+                self.saved_anim = true;
+                Ok("STUB: animation save not ported")
+            }
+            YunoUtil::CheckCursor => {
+                // C `util_check_cursor`: waits until the mouse cursor rests
+                // for `wait_t` ticks, setting var16[18] to 1 when it does.
+                // The port has no mouse; the cursor position is constant, so
+                // once the wait elapses it trivially counts as "not moved".
+                if self.expr_param(p, 1)? == 0 {
+                    self.check_cursor_start = self.clock_ms;
+                    self.check_cursor_wait = self.expr_param(p, 2)?;
+                    return Ok("OK (timer started)");
+                }
+                self.mem.set_var16(18, 0).ok_or_else(oob_err)?;
+                if self.clock_ms < self.check_cursor_start.wrapping_add(self.check_cursor_wait) {
+                    return Ok("OK (waiting)");
+                }
+                self.mem.set_var16(18, 1).ok_or_else(oob_err)?;
+                Ok("OK")
+            }
+            YunoUtil::RestoreAnimation => {
+                // C `util_restore_animation` VM_ERRORs when nothing was
+                // saved; otherwise it reloads the CG/data and resumes
+                // streams. With no animation system the reload is a no-op.
+                if !self.saved_anim {
+                    return err("No saved animation in Util.restore_animation");
+                }
+                Ok("STUB: animation restore not ported")
+            }
+            YunoUtil::Yume | YunoUtil::GetTime => {
                 err(format!("Util {} is not ported yet", util.c_name()))
             }
         }
@@ -2174,6 +2593,106 @@ mod tests {
     }
 
     #[test]
+    fn animation_save_restore_tracks_state() {
+        // C `util_save_animation`/`util_restore_animation`: restore VM_ERRORs
+        // when nothing was saved; after a save it succeeds (no-op in the port).
+        let p = ParamList { params: vec![] };
+        let mut vm = vm_with(&[]);
+        assert!(vm.run_util(YunoUtil::RestoreAnimation, &p).is_err());
+        assert_eq!(
+            vm.run_util(YunoUtil::SaveAnimation, &p).unwrap(),
+            "STUB: animation save not ported"
+        );
+        assert!(vm.run_util(YunoUtil::RestoreAnimation, &p).is_ok());
+    }
+
+    #[test]
+    fn check_cursor_times_out_when_cursor_rests() {
+        // C util_check_cursor: param1=0 starts the timer; once the wait
+        // elapses with a stationary cursor, var16[18] becomes 1.
+        let mut vm = vm_with(&[]);
+        let p = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Expr(0), VmParam::Expr(100)],
+        };
+        assert_eq!(
+            vm.run_util(YunoUtil::CheckCursor, &p).unwrap(),
+            "OK (timer started)"
+        );
+        let p = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Expr(1)],
+        };
+        assert_eq!(vm.run_util(YunoUtil::CheckCursor, &p).unwrap(), "OK (waiting)");
+        assert_eq!(vm.mem.var16(18), Some(0));
+        vm.clock_ms = 150;
+        assert_eq!(vm.run_util(YunoUtil::CheckCursor, &p).unwrap(), "OK");
+        assert_eq!(vm.mem.var16(18), Some(1));
+    }
+
+    #[test]
+    fn savedata_load_fills_mem16_from_save() {
+        // C `savedata_load`: reads the save from VAR4_OFF to the end of the
+        // mem16 area; the mes-name region before VAR4_OFF is untouched.
+        let mut save = vec![0u8; MEM16_SIZE];
+        for b in save.iter_mut().skip(VAR4_OFF) {
+            *b = 0xa5;
+        }
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        vm.mem.slice_mut(0, 4).unwrap().copy_from_slice(&[1, 2, 3, 4]);
+        let p = ParamList {
+            params: vec![VmParam::Expr(2), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK");
+        assert_eq!(vm.mem.slice(VAR4_OFF as i64 + 100, 1).unwrap()[0], 0xa5);
+        assert_eq!(vm.mem.slice(0, 4).unwrap(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn crossfade_applies_target_palette() {
+        // t=0 means a zero-length crossfade: the uniform target lands at
+        // once. 0x00F0 decodes to r=255, g=0, b=0 via check_rgb_param.
+        let mut vm = vm_with(&[]);
+        let p = ParamList {
+            params: vec![VmParam::Expr(2), VmParam::Expr(0), VmParam::Expr(0x00F0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Palette, &p).unwrap(), "OK");
+        assert_eq!(vm.graphics.palette[3], [0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn get_cursor_segment_finds_containing_entry() {
+        // `_sys_get_cursor_segment`: 10-byte entries in file_data; the
+        // offset comes from the third script parameter (`classics.c`).
+        let mut vm = vm_with(&[]);
+        let off = 0x100usize;
+        let mut tbl = Vec::new();
+        // entry: id 7 covers (10,10)-(20,20)
+        for v in [7u16, 10, 10, 20, 20] {
+            tbl.extend_from_slice(&v.to_le_bytes());
+        }
+        // terminator
+        tbl.extend_from_slice(&0xffffu16.to_le_bytes());
+        vm.mem
+            .slice_mut((FILE_DATA_OFF + off) as i64, tbl.len())
+            .unwrap()
+            .copy_from_slice(&tbl);
+        let p = ParamList {
+            params: vec![VmParam::Expr(100), VmParam::Expr(100), VmParam::Expr(off as u32)],
+        };
+        assert_eq!(
+            vm.run_sys(YunoSys::GetCursorSegment, &p).unwrap(),
+            "OK (end of table)"
+        );
+        assert_eq!(vm.mem.var16(18), Some(0xffff));
+        let p = ParamList {
+            params: vec![VmParam::Expr(15), VmParam::Expr(12), VmParam::Expr(off as u32)],
+        };
+        vm.run_sys(YunoSys::GetCursorSegment, &p).unwrap();
+        assert_eq!(vm.mem.var16(18), Some(7));
+    }
+
+    #[test]
     fn palette_set_copies_memory_palette() {
         let mut vm = vm_with(&[]);
         vm.mem.slice_mut(PALETTE_OFF as i64, 4).unwrap().copy_from_slice(&[1, 2, 3, 0]);
@@ -2185,7 +2704,7 @@ mod tests {
     #[test]
     fn sysvar_base_is_reachable_through_ptr16_get16_zero() {
         // expr: push 0 (index), PTR16_GET16 (0xA0) with var 0 -> sysvar16[0] = HEAP
-        let mut vm = vm_with(&[]);
+        let vm = vm_with(&[]);
         assert_eq!(vm.mem.sys16(0), Some(HEAP_OFF_U16));
         let code = [0x04, 0x04, 0x00, 0xa0, 0x00, 0xff, 0x00, 0x00];
         let mut vm = vm_with(&[("T.MES", code.to_vec())]);

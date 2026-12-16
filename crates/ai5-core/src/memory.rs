@@ -48,8 +48,11 @@ pub const VAR32_OFF: usize = SYSVAR16_OFF + 26 * 2;
 pub const SYSVAR32_OFF: usize = VAR32_OFF + 26 * 4;
 /// First byte of the heap (`HEAP_OFF`). Asserted to equal 0x13d8 in `yuno.c`.
 pub const HEAP_OFF: usize = SYSVAR32_OFF + 161 * 4;
+/// Size of the 16-bit address space area (`MEMORY_MEM16_MAX_SIZE` in
+/// `memory.h`); `file_data` starts right after it.
+pub const MEM16_SIZE: usize = 0x2000;
 /// Start of the 16-bit address space's tail: the `file_data` buffer.
-pub const FILE_DATA_OFF: usize = 0x2000;
+pub const FILE_DATA_OFF: usize = MEM16_SIZE;
 /// Size of the file buffer (`MEMORY_FILE_DATA_SIZE` in `memory.h`).
 pub const FILE_DATA_SIZE: usize = 0x630d40;
 /// Start of the palette (`offsetof(struct memory, palette)`).

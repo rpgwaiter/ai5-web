@@ -16,7 +16,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arc_path = &args[1];
     let name = &args[2];
-    let n: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(256);
+    let _n: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(256);
     
     let mut arc = Archive::open(File::open(arc_path).expect("open")).expect("parse");
     let raw = arc.read_by_name(name, Compression::Raw).expect("read raw");

@@ -10,3 +10,4 @@ default = []
 yuno = []  # Enable tests using real YU-NO game files
 
 [dependencies]
+fontdue = "0.9.5"

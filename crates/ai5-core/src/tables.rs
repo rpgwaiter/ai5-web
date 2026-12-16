@@ -14,7 +14,8 @@ pub const GAME_MAX_UTIL: u32 = 601;
 /// YU-NO utility call table entry, indexed by the UTIL number.
 ///
 /// Slots 27, 100, 101, 213 point at `util_warn_unimplemented` in `src/sys.c`
-/// and are absent here, as are empty and NULL slots.
+/// (warn and continue, never fail), mapped to [`YunoUtil::WarnUnimplemented`].
+/// Empty and NULL slots are absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YunoUtil {
     GetTextColors,
@@ -35,6 +36,7 @@ pub enum YunoUtil {
     FadeProgressive,
     AnimRunning,
     Yume,
+    WarnUnimplemented,
     Copy,
     BgmPlay,
     BgmIsPlaying,
@@ -46,7 +48,8 @@ pub enum YunoUtil {
 }
 
 impl YunoUtil {
-    /// Look up a UTIL number. `None` for empty, NULL and warn-only slots.
+    /// Look up a UTIL number. `None` for empty and NULL slots; the C
+    /// warn-only slots (27, 100, 101, 213) map to [`YunoUtil::WarnUnimplemented`].
     pub fn from_number(no: u32) -> Option<YunoUtil> {
         Some(match no {
             1 => YunoUtil::GetTextColors,
@@ -67,6 +70,8 @@ impl YunoUtil {
             21 => YunoUtil::FadeProgressive,
             22 => YunoUtil::AnimRunning,
             26 => YunoUtil::Yume,
+            27 => YunoUtil::WarnUnimplemented,
+            100 | 101 => YunoUtil::WarnUnimplemented,
             200 => YunoUtil::Copy,
             201 => YunoUtil::BgmPlay,
             202 => YunoUtil::BgmIsPlaying,
@@ -74,6 +79,7 @@ impl YunoUtil {
             210 => YunoUtil::GetTicks,
             211 => YunoUtil::WaitUntil,
             212 => YunoUtil::WaitUntil2,
+            213 => YunoUtil::WarnUnimplemented,
             214 => YunoUtil::BgmIsFading,
             _ => return None,
         })
@@ -100,6 +106,7 @@ impl YunoUtil {
             YunoUtil::FadeProgressive => "util_fade_progressive",
             YunoUtil::AnimRunning => "util_anim_running",
             YunoUtil::Yume => "util_yume",
+            YunoUtil::WarnUnimplemented => "util_warn_unimplemented",
             YunoUtil::Copy => "util_copy",
             YunoUtil::BgmPlay => "util_bgm_play",
             YunoUtil::BgmIsPlaying => "util_bgm_is_playing",

@@ -431,6 +431,44 @@ impl Vm {
         self.clock_ms
     }
 
+    /// A snapshot of the key VM state for debugging: ip, step count, parked
+    /// reason, call stack, menu/input state and the text cursor. Used by the
+    /// `debug_run` example; can also be surfaced to the frontend debug window
+    /// over wasm.
+    pub fn debug_state(&self) -> String {
+        let park = match &self.park {
+            Some(p) => format!("{:?} at code=0x{:x} ptr=0x{:x}", p.reason, p.ip.code, p.ip.ptr),
+            None => "none".to_string(),
+        };
+        let frames: Vec<String> = self
+            .call_stack
+            .iter()
+            .map(|f| match f {
+                CallFrame::Proc(ip) => format!("Proc(code=0x{:x},ptr=0x{:x})", ip.code, ip.ptr),
+                CallFrame::MenuLoop(ip) => format!("MenuLoop(code=0x{:x},ptr=0x{:x})", ip.code, ip.ptr),
+                CallFrame::Mes { ip, mes_name, .. } => {
+                    format!("Mes({} code=0x{:x},ptr=0x{:x})", mes_name, ip.code, ip.ptr)
+                }
+            })
+            .collect();
+        format!(
+            "ip: code=0x{:x} ptr=0x{:x}\n\
+             steps: {}  clock_ms: {}\n\
+             parked: {}\n\
+             call_stack ({}): {}\n\
+             menu: in_loop={} index={} initialized={}\n\
+             input_queue: {}\n\
+             text cursor: ({}, {})",
+            self.ip.code, self.ip.ptr,
+            self.steps, self.clock_ms,
+            park,
+            self.call_stack.len(), frames.join(", "),
+            self.menu.in_loop, self.menu.index, self.menu.initialized,
+            self.input.len(),
+            self.graphics.cursor_x, self.graphics.cursor_y,
+        )
+    }
+
     fn trace(&mut self, line: String) {
         self.trace.push(line);
     }
@@ -1694,6 +1732,9 @@ impl Vm {
                 Ok("OK (nothing fading)")
             }
             YunoUtil::GetTextColors => Ok("STUB: text colors not tracked"),
+            // C `util_warn_unimplemented` (src/sys.c) warns and returns; the
+            // run must continue, not fail.
+            YunoUtil::WarnUnimplemented => Ok("STUB: C only warns (not implemented)"),
             YunoUtil::BlinkFade
             | YunoUtil::ScaleH
             | YunoUtil::InvertColors
@@ -1892,6 +1933,22 @@ mod tests {
         vm.push_input(crate::input::ACTIVATE);
         vm.tick().unwrap();
         assert_eq!(var16(&vm, 0), 5);
+        assert!(!vm.is_parked());
+    }
+
+    // UTIL slots 27/100/101/213 are `util_warn_unimplemented` in C (src/sys.c):
+    // they warn and the run continues. Before this was mapped, the port treated
+    // them as unknown slots and stopped with a fatal error.
+    // 12 | param expr 100 | end params | END
+    #[test]
+    fn util_warn_only_slot_warns_and_continues() {
+        let mut vm = run(vec![0x12, 0x02, 0xf1, 0x64, 0x00, 0xff, 0x00, 0x00]).unwrap();
+        let trace = vm.take_trace();
+        assert!(
+            trace.iter().any(|l| l.contains("UTIL 100") && l.contains("STUB")),
+            "UTIL 100 must warn and continue, trace: {:?}",
+            trace
+        );
         assert!(!vm.is_parked());
     }
 

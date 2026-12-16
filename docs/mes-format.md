@@ -19,9 +19,11 @@ disagree, the C wins and this document should be fixed.
 | Flat memory model (`memory.rs`) | Done, layout asserted in tests |
 | Bytecode interpreter (`vm.rs`) | Done for all YU-NO statements and expression opcodes |
 | SYS/UTIL dispatch (`tables.rs`, `vm.rs`) | Tables complete. Bodies: see section 8 |
-| Real START.MES | Runs palette, graphics, cursor, `def.mes` load, farcall, savedata read; stops at MENUEXEC |
+| Real START.MES | Runs palette, graphics, cursor, `def.mes` load, farcall, savedata read; reaches the menu and parks for input |
 | Rendering | Text cursor math is exact. Glyphs not drawn. CG blit is opaque and unverified |
-| Input, menus, audio, animation | Not ported. Stubbed or stopped (section 8) |
+| Input | Ported: edge-triggered press queue; the VM parks at blocking points and resumes via `tick` (section 7) |
+| Menus | Ported: `menu_exec` (0x15) runs the loop, parks/resumes on the press queue |
+| Audio, animation | Not ported. Stubbed or stopped (section 8) |
 | Parser (`mes.rs`) | Kept as an analysis tool only. Not used at runtime |
 
 Run the real script (needs the game files):
@@ -190,7 +192,7 @@ Source: `include/classics.h` `CLASSICS_STMT_OP` plus the YU-NO overrides in
 | `12` | UTIL | params, first is the UTIL number. Dispatch to `YunoUtil[no]` |
 | `13` | LINE | `byte arg`. If arg is 0: newline (cursor to start_x, y += line_space) |
 | `14` | DEF_PROC | `expr no`, `dword skip`. Body follows immediately, and execution resumes at `skip`; see 4.6 |
-| `15` | MENUEXEC | Runs the menu loop. Not ported |
+| `15` | MENUEXEC | Runs the menu loop. Parks/resumes on the press queue |
 | `16` | SET_VAR32 | `byte i`, then expr list. `var32[i++] = expr` |
 
 Unknown opcodes (`0x17`-`0x1F`, `0x20`+) are not statements. They fall into
@@ -338,11 +340,14 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 2 | `PALETTE_SET` with a colour fills all 256 entries. C writes only 64 (loop steps by 4 over a 256-byte buffer) | The rest of C's buffer is uninitialised, so there is nothing to reproduce |
 | 3 | `rand()` is a deterministic LCG, not glibc `rand()` | Scripts depending on the exact sequence will differ |
 | 4 | Time is virtual: waits and `GET_TICKS` advance a counter and never sleep | Sync wasm call, no real clock yet |
-| 5 | Input-wait (`SYS 11` without a time argument) is skipped | No input device yet |
-| 6 | `CHECK_INPUT` always reports all keys up | No input device yet |
+| 5 | Input-wait (`SYS 11` without a time argument) parks the VM and resumes via `tick` when a press is queued | No real input device; the host supplies presses from key-down events |
+| 6 | `CHECK_INPUT` reads the edge-triggered press queue: a press reads as down only in the poll that consumes it | Input is edge-triggered, not C's level-triggered `input_down` |
 | 7 | Missing data or save files warn and continue | Matches C |
 | 8 | Division and modulo by zero are errors | C would crash |
 | 9 | Opaque CG blit: index 0 is drawn, not treated as transparent | Transparency rule in `gfx_draw_cg` not checked yet |
+| 10 | Input is an edge-triggered press queue, not C's level-triggered `input_down`: each press is consumed by exactly one action; holding a key does not auto-repeat | The web host delivers discrete key-down events |
+| 11 | `menu_exec` dispatches presses in arrival order (FIFO); C re-checks ACTIVATE, then CANCEL, then the directions every frame | The queue has no frame priority |
+| 12 | Procedure 39 ("update menu") is required by `menu_exec` but never called. C calls `vm_call_procedure(39)` every loop iteration (`menu.c:96`), including the no-input `vm_delay` branch | The park model has no idle frames to drive updates; calling it only on presses would change game-script timing unverified. Revisit when menus are drawn |
 
 ---
 
@@ -364,12 +369,12 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 8 | yuno_load_image | OK in code (CG copy, GP8 decode, opaque blit, palette). Not yet exercised by START.MES |
 | 9 | classics_palette | OK for function 0. 1-4 STUB |
 | 10 | yuno_graphics | STUB (all listed functions) |
-| 11 | sys_wait | STUB (input wait). OK (virtual clock) for timed wait |
+| 11 | sys_wait | OK (parks for a queued press; `tick` resumes). OK (virtual clock) for timed wait |
 | 12 | sys_set_text_colors_indexed | STUB |
 | 13 | sys_farcall | OK |
 | 14 | classics_get_cursor_segment | ERROR |
 | 15 | sys_menu_get_no | OK |
-| 18 | sys_check_input | OK (no input device: all keys up) |
+| 18 | sys_check_input | OK (reads the edge-triggered press queue) |
 | 21 | sys_strlen | OK |
 | 22 | sys_22 | STUB (C only warns) |
 | 23 | yuno_set_screen_surface | STUB |
@@ -394,8 +399,8 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 211, 212 | wait_until | OK (virtual clock). 211 needs procedures 110 and 111 |
 | 214 | util_bgm_is_fading | OK (0) |
 
-MENUEXEC (statement `0x15`) is an ERROR, and it is the next blocker for
-START.MES.
+MENUEXEC (statement `0x15`) is ported: it runs the menu loop and parks for
+input. START.MES reaches it and waits.
 
 ---
 
@@ -405,17 +410,12 @@ START.MES.
    `yuno-eng` (`src/main.c:370`). `yuno.c` has a different text path
    (`yuno_eng_draw_text`, `en_char_size`) for `yuno_eng`. The user's game is the
    English build (`AI5ENG.INI`). Confirm which path applies before drawing text.
-2. **MENUEXEC** (`menu.c` `menu_exec`). Needs procedures 32-39, the input
-   loop, and `FLAG_MENU_RETURN`.
-3. **Input model.** A host-driven key state for `CHECK_INPUT`, `WAIT`, and the
-   menu loop. Probably a pause and resume design, since wasm calls are
-   synchronous.
-4. **Glyph rendering.** The font lives in the executable or a data file. Find
+2. **Glyph rendering.** The font lives in the executable or a data file. Find
    the source (`src/text.c`, `gfx_text_draw_glyph`).
-5. **Graphics operations** (SYS 10, UTIL 5-21, 200). Port `gfx.c` copy, mask,
+3. **Graphics operations** (SYS 10, UTIL 5-21, 200). Port `gfx.c` copy, mask,
    fill, swap, and fade.
-6. **Audio and animation.** Out of scope until the title screen is interactive.
-7. **`rand()`.** If scripts depend on the sequence, port glibc `random_r`
+4. **Audio and animation.** Out of scope until the title screen is interactive.
+5. **`rand()`.** If scripts depend on the sequence, port glibc `random_r`
    TYPE_3 (the `rand` used by the reference build).
 
 ---

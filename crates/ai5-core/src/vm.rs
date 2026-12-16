@@ -1298,6 +1298,8 @@ impl Vm {
     /// Divergence: C spins here with `vm_delay(16)` until input arrives; the
     /// port parks on an empty input queue instead (the host resumes with
     /// `tick`). `input_wait_until_up` after each dispatch is a no-op.
+    /// Procedure 39 is required but never called; C calls it every iteration
+    /// (`menu.c:96`) — see docs/mes-format.md section 7.
     fn menu_exec(&mut self) -> R<()> {
         for i in 32u32..40 {
             if self.procedures[i as usize].is_none() {
@@ -1347,9 +1349,11 @@ impl Vm {
         }
     }
 
-    /// Call a menu procedure: like [`Vm::call_procedure`], but the frame records
-    /// that the menu loop (not a script ip) continues when the procedure's
-    /// stream ends.
+    /// Call a menu procedure. Like [`Vm::call_procedure`] (and C's
+    /// `vm_call_procedure` in `src/vm.c`): save the ip, run the procedure,
+    /// restore the ip — so the caller resumes after the `menu_exec` statement.
+    /// The frame also records that the menu loop continues when the procedure's
+    /// stream ends, for the park/resume trampoline.
     fn menu_call_procedure(&mut self, no: u32) -> R<()> {
         if no as usize >= VM_MAX_PROCEDURES {
             return err(format!("Invalid procedure number: {}", no));
@@ -1357,6 +1361,7 @@ impl Vm {
         let Some(p) = self.procedures[no as usize] else {
             return err(format!("Procedure {} is not defined", no));
         };
+        let saved = self.ip;
         let after = Pointer { code: self.menu.exec_ip.code, ptr: self.menu.exec_ip.ptr + 1 };
         self.call_stack.push(CallFrame::MenuLoop(after));
         self.ip = p;
@@ -1365,6 +1370,7 @@ impl Vm {
             self.call_stack.pop();
         }
         r?;
+        self.ip = saved;
         Ok(())
     }
 

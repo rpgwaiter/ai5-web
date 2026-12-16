@@ -348,6 +348,15 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 10 | Input is an edge-triggered press queue, not C's level-triggered `input_down`: each press is consumed by exactly one action; holding a key does not auto-repeat | The web host delivers discrete key-down events |
 | 11 | `menu_exec` dispatches presses in arrival order (FIFO); C re-checks ACTIVATE, then CANCEL, then the directions every frame | The queue has no frame priority |
 | 12 | Procedure 39 ("update menu") is required by `menu_exec` but never called. C calls `vm_call_procedure(39)` every loop iteration (`menu.c:96`), including the no-input `vm_delay` branch | The park model has no idle frames to drive updates; calling it only on presses would change game-script timing unverified. Revisit when menus are drawn |
+| 13 | The virtual clock is synced to real time every statement (`exec_statement`: `clock_ms = max(clock_ms, elapsed)`) | C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `input.c`); spin loops like `util_check_cursor` must terminate |
+| 14 | Palette crossfade (SYS 9 fns 1/2) blocks in real time like C's `SDL_Delay` loop, but applies the target palette once at the end | No mid-fade frames: the wasm host renders per tick, not per engine frame |
+| 15 | Display hide/unhide (SYS 9 fns 3/4) render the framebuffer as opaque black while hidden | C clears the renderer and blocks updates (`gfx_display_hide`); the port has no renderer state |
+| 16 | SYS 14 bounds-checks `(x, y)` against the current screen surface and leaves var16[18] untouched out of view | C checks `gfx_view` (fixed 640x400, `sys.c`); the port tracks the active surface instead |
+| 17 | A farcall whose target equals the caller's own stream base is warned about and skipped | Menu dispatch with var16[18] = 0 lands on the dispatcher itself (`menu_entry_addresses[0]`); C would recurse until its stack dies |
+| 18 | Call depth is capped at 256 frames (`MAX_CALL_DEPTH`) with a clean error | C recurses natively per farcall; the port fails traceably instead of overflowing |
+| 19 | Progressive copy (SYS 10 fn 20) completes immediately | C animates it over frames; the port has no incremental draw state |
+| 20 | `draw_cg` clips out-of-bounds blits with a warning instead of asserting; invalid Unicode draws as an empty glyph; font weight (bold) is ignored | C asserts or substitutes via SDL_ttf; the bundled fonts carry no bold face |
+| 21 | `util_check_cursor` treats the cursor as stationary at its last queued position | The port has no moving hardware cursor; after the wait elapses var16[18] = 1 |
 
 ---
 
@@ -367,12 +376,12 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 5 | classics_audio | STUB (all listed functions) |
 | 7 | sys_file | OK for function 0 (DATA.ARC into file_data). Function 1 ERROR |
 | 8 | yuno_load_image | OK in code (CG copy, GP8 decode, opaque blit, palette). Not yet exercised by START.MES |
-| 9 | classics_palette | OK for function 0. 1-4 STUB |
+| 9 | classics_palette | OK (0-4: set, crossfade, hide, unhide) |
 | 10 | yuno_graphics | STUB (all listed functions) |
 | 11 | sys_wait | OK (parks for a queued press; `tick` resumes). OK (virtual clock) for timed wait |
 | 12 | sys_set_text_colors_indexed | STUB |
 | 13 | sys_farcall | OK |
-| 14 | classics_get_cursor_segment | ERROR |
+| 14 | classics_get_cursor_segment | OK (offset = third param) |
 | 15 | sys_menu_get_no | OK |
 | 18 | sys_check_input | OK (reads the edge-triggered press queue) |
 | 21 | sys_strlen | OK |
@@ -388,7 +397,9 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 3 | util_noop | OK |
 | 5, 6, 8, 10, 12, 20, 21 | blink, scale, invert, fade, pixelate, copy_progressive, fade_progressive | STUB |
 | 11 | util_savedata_stash_name | OK |
-| 14, 15, 17, 18 | get_time, check_cursor, save/restore animation | ERROR (not ported) |
+| 14 | util_get_time | ERROR (not ported) |
+| 15 | util_check_cursor | OK (cursor treated as stationary) |
+| 17, 18 | save/restore animation | STUB (state-tracked no-op) |
 | 16 | util_delay | OK (virtual clock) |
 | 19, 22 | anim_save_running, anim_running | OK (nothing running) |
 | 26 | util_yume | ERROR (not ported) |

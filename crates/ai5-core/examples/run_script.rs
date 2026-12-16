@@ -6,6 +6,8 @@
 //!
 //! Each SYS/UTIL call prints one line with its parameters and outcome.
 //! `STUB` means the step was skipped. `ERROR` means the run stopped there.
+//! When the VM parks (waiting for input), keys are read from stdin:
+//! Enter -> ACTIVATE, q/Esc -> CANCEL, w/a/s/d -> up/left/down/right.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -60,13 +62,50 @@ fn main() {
 
     let files = DirFiles::open(PathBuf::from(dir)).expect("open game archives");
     let mut vm = Vm::new(Box::new(files));
-    let result = vm.run_mes(&script);
+    let mut result = vm.run_mes(&script);
+
+    // Park/resume loop: while the VM waits for input, read keys from stdin.
+    while vm.is_parked() {
+        println!("-- parked ({:?}); keys: enter=activate q=cancel wasd=directions",
+            vm.park_reason());
+        let Some(evt) = read_key() else { break };
+        vm.push_input(evt);
+        result = vm.tick();
+        if let Err(e) = &result {
+            if !e.parked {
+                println!("== {} stopped: {}", script, e);
+                break;
+            }
+        }
+    }
 
     for line in vm.take_trace() {
         println!("{}", line);
     }
     match result {
         Ok(()) => println!("== {} finished", script),
+        Err(e) if e.parked => println!("== {} parked: {}", script, e),
         Err(e) => println!("== {} stopped: {}", script, e),
+    }
+}
+
+/// Read one key from stdin and map it to an input event type.
+/// Returns `None` at EOF (stdin closed).
+fn read_key() -> Option<u32> {
+    use ai5_core::input;
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    match std::io::stdin().read(&mut b) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(match b[0] {
+            b'\n' | b'\r' => input::ACTIVATE,
+            b'q' | 0x1b => input::CANCEL,
+            b'w' => input::UP,
+            b'a' => input::LEFT,
+            b's' => input::DOWN,
+            b'd' => input::RIGHT,
+            b'l' => input::L,
+            _ => input::SPACE,
+        }),
     }
 }

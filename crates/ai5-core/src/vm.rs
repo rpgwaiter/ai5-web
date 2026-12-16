@@ -14,6 +14,7 @@
 
 use crate::gp8;
 use crate::graphics::GraphicsState;
+use crate::input::InputState;
 use crate::memory::{
     flag, sys16, sys32, Memory, FILE_DATA_OFF, FILE_DATA_SIZE, MEMORY_SIZE, MENU_ADDR_OFF,
     MENU_ENTRY_MAX, MENU_NUM_OFF, MES_NAME_SIZE, PALETTE_OFF, SYSVAR16_OFF, SYSVAR32_OFF,
@@ -41,9 +42,14 @@ const YUNO_TEXT_MULT: u16 = 8;
 type R<T> = Result<T, VmError>;
 
 /// Virtual-machine error. Carries a message only, like the rest of this crate.
+///
+/// `parked` marks the control-flow "error" the VM uses to hand control back to
+/// the host at a blocking point (waiting for input). It is not a failure: the
+/// host resumes with [`Vm::tick`] after pushing input.
 #[derive(Debug, Clone)]
 pub struct VmError {
     pub message: String,
+    pub parked: bool,
 }
 
 impl std::fmt::Display for VmError {
@@ -54,8 +60,65 @@ impl std::fmt::Display for VmError {
 
 impl std::error::Error for VmError {}
 
+/// Why the VM parked. The C engine blocks inside `sys_wait` (`src/sys.c`) and
+/// inside the `menu_exec` loop (`src/menu.c`); the port yields to the host at
+/// the same two points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkReason {
+    /// `sys_wait` with no (or a zero) argument: C blocks until CTRL or
+    /// ACTIVATE. The port waits for a queued press.
+    WaitKey,
+    /// The `menu_exec` input loop: C spins on `vm_delay(16)` until input; the
+    /// port waits for a queued press.
+    Menu,
+}
+
+/// Where the VM stopped: the statement-start ip to re-execute on resume, and
+/// why. The statement start is recorded by `exec_statement` so the whole
+/// blocking statement re-runs after resume, exactly as C resumes inside it.
+#[derive(Debug, Clone)]
+struct Park {
+    reason: ParkReason,
+    ip: Pointer,
+}
+
+/// One pending call, kept so the VM can resume across a park.
+///
+/// During normal execution the Rust call stack mirrors these frames (each call
+/// site pushes before `exec` and pops after); when the VM parks, the Rust stack
+/// unwinds but the frames stay, and [`Vm::tick`] walks them.
+#[derive(Debug, Clone)]
+enum CallFrame {
+    /// CALL_PROC / FARCALL: resume the script at this ip when the callee's
+    /// code stream ends (`vm_call_procedure` restores `vm.ip`).
+    Proc(Pointer),
+    /// A procedure called by the `menu_exec` loop: when its stream ends, the
+    /// menu loop continues. Carries the ip after the 0x15 statement, used when
+    /// the loop ends on FLAG_MENU_RETURN/FLAG_RETURN.
+    MenuLoop(Pointer),
+    /// MESCALL: restore caller state when the callee's stream ends
+    /// (`_vm_stmt_mescall` in `src/vm.c`).
+    Mes {
+        ip: Pointer,
+        mes_name: String,
+        procedures: Vec<Option<Pointer>>,
+    },
+}
+
 fn err<T>(message: impl Into<String>) -> R<T> {
-    Err(VmError { message: message.into() })
+    Err(VmError { message: message.into(), parked: false })
+}
+
+/// The control-flow error that parks the VM. Never traced as `ERROR:`.
+fn park_err<T>(reason: ParkReason) -> R<T> {
+    Err(VmError {
+        message: match reason {
+            ParkReason::WaitKey => "PARK: waiting for input (sys_wait)",
+            ParkReason::Menu => "PARK: waiting for menu input",
+        }
+        .into(),
+        parked: true,
+    })
 }
 
 fn oob<T>() -> R<T> {
@@ -63,7 +126,7 @@ fn oob<T>() -> R<T> {
 }
 
 fn oob_err() -> VmError {
-    VmError { message: "Out of bounds memory access".to_string() }
+    VmError { message: "Out of bounds memory access".to_string(), parked: false }
 }
 
 /// Effective address `base + off` in the 32-bit engine: wraps modulo 2^32.
@@ -199,6 +262,12 @@ struct MenuState {
     initialized: bool,
     index: usize,
     no_to_index: Vec<u32>,
+    /// True while the `menu_exec` input loop is running (across parks).
+    /// Guards the one-time init call of procedure 38.
+    in_loop: bool,
+    /// Start of the 0x15 statement currently being menu-executed; menu parks
+    /// resume here so the loop re-enters without re-running the init.
+    exec_ip: Pointer,
 }
 
 /// The script VM. Owns the address space, the expression stack and the
@@ -211,7 +280,14 @@ pub struct Vm {
     scope: u32,
     procedures: Vec<Option<Pointer>>,
     mes_stack: Vec<MesFrame>,
+    /// Pending calls, kept across parks (see [`CallFrame`]).
+    call_stack: Vec<CallFrame>,
     menu: MenuState,
+    input: InputState,
+    park: Option<Park>,
+    /// `ip.ptr` of the statement being executed; set by `exec_statement`,
+    /// used as the park/resume point.
+    stmt_start: usize,
     files: Box<dyn GameFiles>,
     stashed_mes_name: Option<Vec<u8>>,
     rng_state: u32,
@@ -245,11 +321,17 @@ impl Vm {
             scope: 0,
             procedures: vec![None; VM_MAX_PROCEDURES],
             mes_stack: Vec::new(),
+            call_stack: Vec::new(),
             menu: MenuState {
                 initialized: false,
                 index: 0,
                 no_to_index: vec![u32::MAX; MENU_ENTRY_MAX],
+                in_loop: false,
+                exec_ip: Pointer::default(),
             },
+            input: InputState::new(),
+            park: None,
+            stmt_start: 0,
             files,
             stashed_mes_name: None,
             rng_state: 1,
@@ -261,13 +343,81 @@ impl Vm {
     }
 
     /// Load `name` from `MES.ARC` and run it from the top (`vm_init` + `vm_exec`).
+    ///
+    /// An `Err` with `parked == true` means the VM stopped at a blocking point
+    /// (waiting for input); resume with [`Vm::tick`] after [`Vm::push_input`].
     pub fn run_mes(&mut self, name: &str) -> R<()> {
         self.ip = Pointer { code: FILE_DATA_OFF, ptr: 0 };
         let result = self.load_mes(name).and_then(|()| self.exec());
         if let Err(e) = &result {
-            self.trace(format!("STOPPED in {}: {}", name, e.message));
+            if !e.parked {
+                self.trace(format!("STOPPED in {}: {}", name, e.message));
+            }
         }
         result
+    }
+
+    /// Queue a key press for the VM to consume at its next blocking point.
+    /// Types are the [`crate::input`] constants (ACTIVATE, CANCEL, ...).
+    pub fn push_input(&mut self, input: u32) {
+        self.input.push(input);
+    }
+
+    /// True while the VM is parked at a blocking point.
+    pub fn is_parked(&self) -> bool {
+        self.park.is_some()
+    }
+
+    /// Why the VM is parked, if it is.
+    pub fn park_reason(&self) -> Option<ParkReason> {
+        self.park.as_ref().map(|p| p.reason)
+    }
+
+    /// Resume a parked VM and run until it parks again or the script ends.
+    ///
+    /// A no-op (Ok) when the VM is not parked. The parked statement re-executes
+    /// from its start; when the code stream ends, pending [`CallFrame`]s unwind
+    /// like C call returns, so control reaches the right caller.
+    pub fn tick(&mut self) -> R<()> {
+        let Some(park) = self.park.take() else {
+            return Ok(());
+        };
+        self.ip = park.ip;
+        self.run_trampolined()
+    }
+
+    /// Drive resumed execution: run the current code stream, and when it ends,
+    /// pop one [`CallFrame`] and continue the caller — the trampoline equivalent
+    /// of C's native call stack unwinding after a park.
+    fn run_trampolined(&mut self) -> R<()> {
+        loop {
+            match self.exec() {
+                Ok(()) => {
+                    // The current code stream ended; unwind one call frame.
+                    match self.call_stack.pop() {
+                        None => return Ok(()),
+                        Some(CallFrame::Proc(ip)) => self.ip = ip,
+                        Some(CallFrame::MenuLoop(after)) => {
+                            match self.menu_exec_body() {
+                                Ok(()) => self.ip = after,
+                                Err(e) if e.parked => return Ok(()),
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Some(CallFrame::Mes { ip, mes_name, procedures }) => {
+                            self.ip.code = ip.code;
+                            if !self.flag_on(flag::RETURN) {
+                                self.ip.ptr = ip.ptr;
+                                self.procedures = procedures;
+                                self.load_mes(&mes_name)?;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.parked => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Take (and clear) the syscall trace. One line per SYS/UTIL call, plus
@@ -634,7 +784,12 @@ impl Vm {
     fn exec_loop(&mut self) -> R<()> {
         loop {
             if self.flag_on(flag::RETURN) {
-                if self.scope != 1 {
+                // C: `if (vm.scope_counter != 1) break;` — a FLAG_RETURN set
+                // inside a procedure unwinds one call level per nested vm_exec,
+                // until the outermost loop clears it and restarts the script.
+                // During a resumed (trampolined) run the scope is always 1, so
+                // the pending-call stack is the depth indicator there.
+                if self.scope != 1 || !self.call_stack.is_empty() {
                     break;
                 }
                 self.flag_clear(flag::RETURN);
@@ -653,6 +808,9 @@ impl Vm {
         if self.steps > self.step_limit {
             return err(format!("Step limit of {} statements exceeded", self.step_limit));
         }
+        // Park/resume point: the start of this statement (C resumes inside the
+        // blocking call, so the whole statement re-runs after a park).
+        self.stmt_start = self.ip.ptr;
         let op = self.peek_u8()?;
         if op == END_CODE {
             return Ok(false);
@@ -755,9 +913,7 @@ impl Vm {
                 self.ip.ptr = self.read_u32()? as usize;
                 Ok(())
             }
-            Stmt::MenuExec => {
-                err("MENUEXEC is not ported yet (needs the input loop and menu procedures)")
-            }
+            Stmt::MenuExec => self.menu_exec(),
             Stmt::SetVar32 => self.stmt_set_var32(),
         }
     }
@@ -776,10 +932,21 @@ impl Vm {
             mes_name: self.mem.mes_name(),
             procedures: self.procedures.clone(),
         });
+        // Park/resume record: if the callee parks, the Rust frames are gone and
+        // this is what `tick` uses to restore the caller.
+        self.call_stack.push(CallFrame::Mes {
+            ip: self.ip,
+            mes_name: self.mem.mes_name(),
+            procedures: self.procedures.clone(),
+        });
 
         self.ip = Pointer { code: FILE_DATA_OFF, ptr: 0 };
         self.load_mes(&name)?;
-        self.exec()?;
+        let r = self.exec();
+        if r.is_ok() {
+            self.call_stack.pop();
+        }
+        r?;
 
         let frame = match self.mes_stack.pop() {
             Some(f) => f,
@@ -817,7 +984,12 @@ impl Vm {
         };
         let saved = self.ip;
         self.ip = p;
-        self.exec()?;
+        self.call_stack.push(CallFrame::Proc(saved));
+        let r = self.exec();
+        if r.is_ok() {
+            self.call_stack.pop();
+        }
+        r?;
         self.ip = saved;
         Ok(())
     }
@@ -1119,6 +1291,83 @@ impl Vm {
         self.set_sv16(sys16::MENU_NO, found.unwrap_or(200) as u16);
     }
 
+    /// `menu_exec` (`src/menu.c`): the 0x15 statement. Requires procedures
+    /// 32-39, runs the procedure-38 init once, then loops over input until
+    /// FLAG_MENU_RETURN or FLAG_RETURN is set.
+    ///
+    /// Divergence: C spins here with `vm_delay(16)` until input arrives; the
+    /// port parks on an empty input queue instead (the host resumes with
+    /// `tick`). `input_wait_until_up` after each dispatch is a no-op.
+    fn menu_exec(&mut self) -> R<()> {
+        for i in 32u32..40 {
+            if self.procedures[i as usize].is_none() {
+                return err(format!("Procedure {} is undefined in menuexec", i));
+            }
+        }
+        self.set_sv16(sys16::NR_MENU_ENTRIES, self.count_menu_entries() as u16);
+        // C: texthook_commit / set_buffered around the init call — the port has
+        // no buffered text, so nothing to do.
+        if !self.menu.in_loop {
+            self.menu.exec_ip = Pointer { code: self.ip.code, ptr: self.stmt_start };
+            self.menu.in_loop = true;
+            self.menu_call_procedure(38)?;
+        }
+        self.menu_exec_body()
+    }
+
+    /// The `menu_exec` input loop: one queued press consumed per iteration.
+    /// Ends (Ok) when FLAG_MENU_RETURN or FLAG_RETURN is set; clears the
+    /// in-loop guard there, since the trampoline can complete the loop without
+    /// re-entering `menu_exec`.
+    fn menu_exec_body(&mut self) -> R<()> {
+        loop {
+            if self.flag_on(flag::MENU_RETURN) || self.flag_on(flag::RETURN) {
+                self.menu.in_loop = false;
+                return Ok(());
+            }
+            let Some(evt) = self.input.take_any() else {
+                self.park(ParkReason::Menu);
+                return park_err(ParkReason::Menu);
+            };
+            // C dispatches ACTIVATE before CANCEL before the directions; the
+            // port consumes presses in arrival order instead.
+            let proc_no = match evt {
+                crate::input::ACTIVATE => 32,
+                crate::input::CANCEL => 33,
+                crate::input::UP => 34,
+                crate::input::DOWN => 35,
+                crate::input::LEFT => 36,
+                crate::input::RIGHT => 37,
+                // C ignores other event types here (they fall through to the
+                // vm_delay branch).
+                _ => continue,
+            };
+            self.menu_call_procedure(proc_no)?;
+            // C: input_wait_until_up — a no-op in the edge-triggered port.
+        }
+    }
+
+    /// Call a menu procedure: like [`Vm::call_procedure`], but the frame records
+    /// that the menu loop (not a script ip) continues when the procedure's
+    /// stream ends.
+    fn menu_call_procedure(&mut self, no: u32) -> R<()> {
+        if no as usize >= VM_MAX_PROCEDURES {
+            return err(format!("Invalid procedure number: {}", no));
+        }
+        let Some(p) = self.procedures[no as usize] else {
+            return err(format!("Procedure {} is not defined", no));
+        };
+        let after = Pointer { code: self.menu.exec_ip.code, ptr: self.menu.exec_ip.ptr + 1 };
+        self.call_stack.push(CallFrame::MenuLoop(after));
+        self.ip = p;
+        let r = self.exec();
+        if r.is_ok() {
+            self.call_stack.pop();
+        }
+        r?;
+        Ok(())
+    }
+
     // ---- SYS (vm.c: _vm_stmt_sys) ----
 
     fn call_sys(&mut self, no: u32, params: &ParamList) -> R<()> {
@@ -1140,11 +1389,25 @@ impl Vm {
                 self.trace(format!("{} {} -> {}", desc, args, outcome));
                 Ok(())
             }
+            // A park is control flow, not a failure: not traced as an error.
+            Err(e) if e.parked => Err(e),
             Err(e) => {
                 self.trace(format!("{} {} -> ERROR: {}", desc, args, e.message));
                 Err(e)
             }
         }
+    }
+
+    /// Record a park: the VM will stop until the host pushes input and calls
+    /// `tick`. Wait-key parks resume at the start of the blocking statement;
+    /// menu parks resume at the start of the 0x15 statement, so the menu loop
+    /// re-enters without re-running the procedure-38 init.
+    fn park(&mut self, reason: ParkReason) {
+        let ip = match reason {
+            ParkReason::WaitKey => Pointer { code: self.ip.code, ptr: self.stmt_start },
+            ParkReason::Menu => self.menu.exec_ip,
+        };
+        self.park = Some(Park { reason, ip });
     }
 
     /// Dispatch one SYS call. The returned string is the trace outcome.
@@ -1192,10 +1455,20 @@ impl Vm {
                 f => err(format!("System.Image.function[{}] not implemented", f)),
             },
             YunoSys::Wait => {
-                // C: no argument, or 0, waits for a key. A non-zero value is a timed wait.
+                // C (sys.c:382): no argument, or 0, blocks until CTRL (text
+                // skip) or ACTIVATE (confirm). A non-zero value is a timed wait.
                 let timed = if p.params.is_empty() { 0 } else { self.expr_param(p, 0)? };
                 if timed == 0 {
-                    Ok("STUB: input wait skipped (no input device yet)")
+                    // C checks CTRL first, then ACTIVATE, each frame. The
+                    // edge-triggered queue hands each press out exactly once.
+                    if self.input.take_where(|t| t == crate::input::CTRL).is_some() {
+                        return Ok("OK (skip)");
+                    }
+                    if self.input.take(crate::input::ACTIVATE) {
+                        return Ok("OK");
+                    }
+                    self.park(ParkReason::WaitKey);
+                    park_err(ParkReason::WaitKey)
                 } else {
                     self.clock_ms = self.clock_ms.wrapping_add((timed / 4) * 15);
                     Ok("OK (virtual clock)")
@@ -1214,11 +1487,19 @@ impl Vm {
                 Ok("OK")
             }
             YunoSys::CheckInput => {
-                // No input device yet, so every key reads as up.
-                let _input = self.expr_param(p, 0)?;
+                // C (sys.c:501): var32[18] = (value == input_down(type)).
+                // Edge-triggered: a press reads as "down" only in the poll that
+                // consumes it.
+                let no = self.expr_param(p, 0)?;
                 let value = self.expr_param(p, 1)? != 0;
-                self.mem.set_var32(18, (!value) as u32).ok_or_else(oob_err)?;
-                Ok("OK (no input device: all keys up)")
+                if no as usize >= crate::input::NR {
+                    self.warn(format!("Invalid input number: {}", no));
+                    self.mem.set_var32(18, 0).ok_or_else(oob_err)?;
+                    return Ok("OK (invalid input number)");
+                }
+                let is_down = self.input.take(no);
+                self.mem.set_var32(18, (value == is_down) as u32).ok_or_else(oob_err)?;
+                Ok("OK")
             }
             YunoSys::Strlen => {
                 let ptr = self.expr_param(p, 0)? as usize;
@@ -1328,7 +1609,12 @@ impl Vm {
         }
         let saved = self.ip;
         self.ip = Pointer { code: addr as usize, ptr: 0 };
-        self.exec()?;
+        self.call_stack.push(CallFrame::Proc(saved));
+        let r = self.exec();
+        if r.is_ok() {
+            self.call_stack.pop();
+        }
+        r?;
         self.ip = saved;
         Ok(())
     }
@@ -1562,14 +1848,179 @@ mod tests {
     }
 
     #[test]
-    fn sys_wait_is_traced_as_stub() {
+    fn sys_wait_parks_until_input() {
         // SYS 11 with no parameters: 0D | expr 0x0B FF | params 00 | END 00
-        let vm = run(vec![0x0d, 0x0b, 0xff, 0x00, 0x00]).unwrap();
-        let mut vm = vm;
-        let trace = vm.take_trace();
-        assert_eq!(trace.len(), 1);
-        assert!(trace[0].starts_with("SYS 11 (sys_wait) []"), "got: {}", trace[0]);
-        assert!(trace[0].contains("STUB"), "got: {}", trace[0]);
+        let mut vm = vm_with(&[("T.MES", vec![0x0d, 0x0b, 0xff, 0x00, 0x00])]);
+        let e = vm.run_mes("T.MES").unwrap_err();
+        assert!(e.parked, "SYS 11 with no args must park, got: {}", e.message);
+        assert!(vm.is_parked());
+        assert_eq!(vm.park_reason(), Some(ParkReason::WaitKey));
+        // A park is control flow: not traced as an error.
+        assert!(vm.take_trace().is_empty());
+    }
+
+    #[test]
+    fn sys_wait_resume_consumes_one_activate() {
+        // SYS 11 (parks), then SET_VAR16 0 = 5 after it.
+        let mut code = vec![0x0d, 0x0b, 0xff, 0x00];
+        code.extend([0x04, 0x00, 0xf1, 0x05, 0x00, 0xff, 0x00]);
+        let mut vm = vm_with(&[("T.MES", code)]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        assert_eq!(var16(&vm, 0), 0, "must not run past the wait yet");
+
+        vm.push_input(crate::input::ACTIVATE);
+        vm.tick().unwrap();
+        assert_eq!(var16(&vm, 0), 5, "the statement after the wait must run");
+        assert!(!vm.is_parked());
+    }
+
+    #[test]
+    fn sys_wait_ctrl_takes_priority_like_c() {
+        // C checks CTRL before ACTIVATE. Queue both; the wait must consume CTRL
+        // and continue, leaving the ACTIVATE press queued for a later point.
+        let mut code = vec![0x0d, 0x0b, 0xff, 0x00];
+        code.extend([0x04, 0x00, 0xf1, 0x05, 0x00, 0xff, 0x00]);
+        let mut vm = vm_with(&[("T.MES", code)]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        vm.push_input(crate::input::CTRL);
+        vm.push_input(crate::input::ACTIVATE);
+        vm.tick().unwrap();
+        assert_eq!(var16(&vm, 0), 5);
+        assert!(!vm.is_parked());
+    }
+
+    #[test]
+    fn check_input_reads_queued_presses() {
+        // SYS 18 (CheckInput) with expr params (input=DOWN=3, value=0).
+        // C (sys.c:501): var32[18] = (value == is_down). Edge-triggered: a
+        // press reads as "down" only in the poll that consumes it.
+        let sys18 = [0x0d, 0x12, 0xff, 0x02, 0x03, 0xff, 0x02, 0x00, 0xff, 0x00];
+        let mut code = sys18.to_vec();
+        code.push(0x00); // END
+
+        // No press queued: is_down = false, value = false -> var32[18] = 1.
+        let vm = run(code.clone()).unwrap();
+        assert_eq!(vm.mem.var32(18), Some(1));
+
+        // DOWN queued: the poll consumes it -> is_down = true -> var32[18] = 0.
+        let mut vm = vm_with(&[("T.MES", code)]);
+        vm.push_input(crate::input::DOWN);
+        vm.run_mes("T.MES").unwrap();
+        assert_eq!(vm.mem.var32(18), Some(0));
+    }
+
+    // ---- menu (src/menu.c) ----
+
+    /// Assemble a script that defines menu procedures 32-39 with DEF_PROC and
+    /// then runs 0x15 (MenuExec). `body32` is the ACTIVATE handler's body;
+    /// procedure 38 (the init C calls before the loop) clears FLAG_MENU_RETURN
+    /// so the loop waits instead of exiting at once; the rest are empty.
+    /// After the menu: SET_VAR16 0 = 7, END.
+    fn menu_script(body32: &[u8]) -> Vec<u8> {
+        let mut code = Vec::new();
+        let mut headers = Vec::new();
+        for p in 32u8..40 {
+            headers.push(code.len());
+            code.push(0x14); // DEF_PROC
+            code.push(p); // proc number, as a literal expression byte
+            code.push(0xFF); // expression terminator
+            code.extend([0u8; 4]); // skip address, patched below
+            if p == 32 {
+                code.extend_from_slice(body32);
+            } else if p == 38 {
+                code.extend_from_slice(BODY38_CLEARS_MENU_RETURN);
+            } else {
+                code.push(0x00); // END
+            }
+        }
+        for (i, &h) in headers.iter().enumerate() {
+            let target: u32 = if i + 1 < headers.len() {
+                headers[i + 1] as u32
+            } else {
+                code.len() as u32 // where the 0x15 goes
+            };
+            code[h + 3..h + 7].copy_from_slice(&target.to_le_bytes());
+        }
+        code.push(0x15); // MenuExec
+        code.extend([0x04, 0x00, 0xF1, 0x07, 0x00, 0xFF, 0x00]); // SET_VAR16 0 = 7
+        code.push(0x00); // END
+        code
+    }
+
+    /// body32: sysvar16[FLAGS] |= FLAG_MENU_RETURN, then END.
+    /// PTR16_SET16 (07) index 2 -> sysvar16[2]; value = sysvar16[2] | 8.
+    const BODY32_SETS_MENU_RETURN: &[u8] =
+        &[0x07, 0x02, 0xFF, 0x00, 0x02, 0xA0, 0x00, 0x08, 0xE9, 0xFF, 0x00, 0x00];
+
+    /// body38 (menu init): sysvar16[FLAGS] &= ~FLAG_MENU_RETURN, then END.
+    /// The engine boots sysvar16[FLAGS] = 0x260d with MENU_RETURN set
+    /// (`yuno_mem_init` in `yuno.c`); C's `menu_exec` loop breaks on that bit,
+    /// so the real game's init procedure clears it before the loop waits.
+    /// PTR16_SET16 (07) index 2 -> sysvar16[2]; value = sysvar16[2] & 0xfff7.
+    const BODY38_CLEARS_MENU_RETURN: &[u8] =
+        &[0x07, 0x02, 0xFF, 0x00, 0x02, 0xA0, 0x00, 0xF1, 0xF7, 0xFF, 0xE8, 0xFF, 0x00, 0x00];
+
+    #[test]
+    fn menu_exec_requires_procedures_32_to_39() {
+        // A bare 0x15 with no procedures defined errors, as in C.
+        let (_, e) = run(vec![0x15, 0x00]).unwrap_err();
+        assert_eq!(e.message, "Procedure 32 is undefined in menuexec");
+    }
+
+    #[test]
+    fn menu_exec_parks_until_input() {
+        let mut vm = vm_with(&[("T.MES", menu_script(BODY32_SETS_MENU_RETURN))]);
+        let e = vm.run_mes("T.MES").unwrap_err();
+        assert!(e.parked, "got: {}", e.message);
+        assert_eq!(vm.park_reason(), Some(ParkReason::Menu));
+        assert!(vm.is_parked());
+    }
+
+    #[test]
+    fn menu_activate_exits_on_menu_return() {
+        let mut vm = vm_with(&[("T.MES", menu_script(BODY32_SETS_MENU_RETURN))]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        vm.push_input(crate::input::ACTIVATE);
+        vm.tick().unwrap();
+        assert!(!vm.is_parked());
+        // The statement after the 0x15 ran: procedure 32 set FLAG_MENU_RETURN,
+        // the menu loop broke, and the script continued.
+        assert_eq!(var16(&vm, 0), 7);
+    }
+
+    #[test]
+    fn menu_empty_handlers_keep_waiting() {
+        // With every handler empty, no flag is ever set: the menu waits, as in
+        // C. Each tick consumes one press and parks again.
+        let mut vm = vm_with(&[("T.MES", menu_script(&[]))]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        for _ in 0..3 {
+            vm.push_input(crate::input::UP);
+            vm.tick().unwrap();
+            assert!(vm.is_parked());
+        }
+        // A CANCEL press is consumed the same way.
+        vm.push_input(crate::input::CANCEL);
+        vm.tick().unwrap();
+        assert!(vm.is_parked());
+    }
+
+    #[test]
+    fn sys_wait_in_procedure_resumes_caller() {
+        // Top level: CALL_PROC 0; SET_VAR16 1 = 7; END.
+        // Procedure 0: SYS 11 (parks); END.
+        let mut code = vec![0x14, 0x00, 0xFF, 12, 0, 0, 0]; // DEF_PROC 0 -> 12
+        code.extend([0x0d, 0x0b, 0xff, 0x00, 0x00]); // proc 0 body: 7..11
+        code.extend([0x11, 0x02, 0x00, 0xff, 0x00]); // CALL_PROC 0: 12..16
+        code.extend([0x04, 0x01, 0xf1, 0x07, 0x00, 0xff, 0x00]); // SET_VAR16 1 = 7
+        code.push(0x00); // END
+        let mut vm = vm_with(&[("T.MES", code)]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        vm.push_input(crate::input::ACTIVATE);
+        vm.tick().unwrap();
+        assert!(!vm.is_parked());
+        // The procedure finished and the caller continued after the call.
+        assert_eq!(var16(&vm, 1), 7);
     }
 
     #[test]

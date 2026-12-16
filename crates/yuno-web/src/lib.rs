@@ -27,12 +27,15 @@ thread_local! {
     static FONT_SMALL: RefCell<Option<Vec<u8>>> = RefCell::new(None);
     /// Raw bytes of the large font face, Kosugi.
     static FONT_LARGE: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+    /// Status of the most recent run: `parked`, `finished`, or the error text.
+    static LAST_STATUS: RefCell<Option<String>> = RefCell::new(None);
 }
 
 /// Register the small font face (DotGothic16, OFL 1.1) raw bytes. The
 /// frontend fetches it once and the engine rasterizes glyphs from it.
 #[wasm_bindgen]
 pub fn register_font_small(data: &[u8]) {
+    console_error_panic_hook::set_once();
     FONT_SMALL.with(|f| *f.borrow_mut() = Some(data.to_vec()));
 }
 
@@ -111,6 +114,14 @@ pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
     }
     let files = WebFiles { mes_archive: archive.to_ascii_uppercase() };
     let mut vm = Vm::new(Box::new(files));
+    // std::time::Instant panics on wasm32-unknown-unknown; drive the VM clock
+    // from the page clock instead (monotonic, like SDL_GetTicks).
+    vm.now_ms = Box::new(|| {
+        web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now() as u32)
+            .unwrap_or_else(|| js_sys::Date::now() as u32)
+    });
     // Attach the registered font faces, if the frontend provided them.
     FONT_SMALL.with(|f| {
         if let Some(bytes) = f.borrow().as_ref() {
@@ -137,7 +148,15 @@ pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
     for pixel in &fb {
         out.extend_from_slice(&pixel.to_le_bytes());
     }
+    let status = if vm.is_parked() {
+        "parked".to_string()
+    } else if result.is_ok() {
+        "finished".to_string()
+    } else {
+        result.as_ref().err().map(|e| e.message.clone()).unwrap_or_default()
+    };
     LAST_VM.with(|vm_slot| *vm_slot.borrow_mut() = Some(vm));
+    LAST_STATUS.with(|s| *s.borrow_mut() = Some(status));
     Ok(out)
 }
 
@@ -157,4 +176,70 @@ pub fn take_syscall_trace() -> Vec<String> {
 pub fn get_framebuffer_size() -> usize {
     let (w, h) = ai5_core::graphics::SURFACE_SIZES[0];
     w as usize * h as usize * 4
+}
+
+/// Queue a key press for the VM to consume at its next blocking point.
+/// Codes are the `ai5_core::input` constants: ACTIVATE 0, CANCEL 1, UP 2,
+/// DOWN 3, LEFT 4, RIGHT 5, SHIFT 6, CTRL 7.
+#[wasm_bindgen]
+pub fn push_input(code: u32) {
+    LAST_VM.with(|slot| {
+        if let Some(vm) = slot.borrow_mut().as_mut() {
+            vm.push_input(code);
+        }
+    });
+}
+
+/// True while the VM waits for input at a blocking point.
+#[wasm_bindgen]
+pub fn is_parked() -> bool {
+    LAST_VM.with(|slot| slot.borrow().as_ref().is_some_and(|vm| vm.is_parked()))
+}
+
+/// Why the VM is parked (`WaitKey` or `Menu`), if it is.
+#[wasm_bindgen]
+pub fn park_reason() -> Option<String> {
+    LAST_VM.with(|slot| slot.borrow().as_ref().and_then(|vm| vm.park_reason()).map(|r| format!("{:?}", r)))
+}
+
+/// Status of the most recent run: `parked`, `finished`, or the stop error.
+#[wasm_bindgen]
+pub fn last_run_status() -> String {
+    LAST_STATUS.with(|s| s.borrow().clone()).unwrap_or_else(|| "not started".to_string())
+}
+
+/// Resume a parked VM until it parks again, ends, or errors; returns the
+/// framebuffer as little-endian BGRA bytes. A no-op run (not parked) returns
+/// the current framebuffer without executing anything.
+#[wasm_bindgen]
+pub fn tick() -> Result<Vec<u8>, String> {
+    let result = LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.tick().map_err(|e| e.message.clone()),
+        None => Err("no script running".to_string()),
+    });
+    if let Err(msg) = &result {
+        LAST_STATUS.with(|s| *s.borrow_mut() = Some(msg.clone()));
+        return Err(msg.clone());
+    }
+    if is_parked() {
+        LAST_STATUS.with(|s| *s.borrow_mut() = Some("parked".to_string()));
+    } else {
+        LAST_STATUS.with(|s| *s.borrow_mut() = Some("finished".to_string()));
+    }
+    Ok(framebuffer_bytes())
+}
+
+/// The current framebuffer of the stored VM as little-endian BGRA bytes.
+fn framebuffer_bytes() -> Vec<u8> {
+    LAST_VM.with(|slot| match slot.borrow().as_ref() {
+        Some(vm) => {
+            let fb = vm.graphics.to_bgra();
+            let mut out = Vec::with_capacity(fb.len() * 4);
+            for pixel in &fb {
+                out.extend_from_slice(&pixel.to_le_bytes());
+            }
+            out
+        }
+        None => Vec::new(),
+    })
 }

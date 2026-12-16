@@ -35,6 +35,45 @@ function drawFramebuffer(pixels) {
   ctx.putImageData(image, 0, 0);
 }
 
+// ------------------------------------------------------------- play loop
+
+// Browser keys to engine input codes (ai5_core::input).
+const KEY_CODES = {
+  Enter: 0, Space: 0,
+  ArrowUp: 2, ArrowDown: 3, ArrowLeft: 4, ArrowRight: 5,
+  Escape: 1, KeyX: 1,
+  ControlLeft: 7, ControlRight: 7,
+};
+
+function updatePlayStatus() {
+  if (!engine) return;
+  const status = engine.last_run_status();
+  if (status === 'parked') {
+    gameStatus.textContent =
+      `Waiting for input (${engine.park_reason() || 'parked'}) — Enter=confirm, arrows=move, Esc=cancel`;
+  } else if (status === 'finished') {
+    gameStatus.textContent = 'Script finished — see the syscall trace below.';
+  } else if (status === 'not started') {
+    gameStatus.textContent = status;
+  } else {
+    gameStatus.textContent = `Stopped: ${status}`;
+  }
+}
+
+// Feed one press to the parked VM, resume it, and redraw.
+function handleInput(code) {
+  if (!engine || !engine.is_parked()) return;
+  engine.push_input(code);
+  try {
+    const fb = engine.tick();
+    if (fb && fb.length) drawFramebuffer(fb);
+    updatePlayStatus();
+  } catch (err) {
+    gameStatus.textContent = `tick failed: ${err}`;
+    try { renderTrace(engine.take_syscall_trace()); } catch { /* engine absent */ }
+  }
+}
+
 // ------------------------------------------------------------- syscall trace
 
 let traceTotal = 0;
@@ -101,8 +140,8 @@ async function runTitleScript() {
     const pixels = engine.run_script('MES.ARC', 'START.MES');
     if (pixels && pixels.length) {
       drawFramebuffer(pixels);
-      gameStatus.textContent = 'START.MES run ended — framebuffer drawn; see the syscall trace below.';
     }
+    updatePlayStatus();
     renderTrace(engine.take_syscall_trace());
   } catch (err) {
     gameStatus.textContent = `run_script failed: ${err}`;
@@ -150,6 +189,13 @@ async function main() {
   downloader.onUpdate = updateDownloadButton;
   runTitleBtn.addEventListener('click', runTitleScript);
   clearTraceBtn.addEventListener('click', clearTrace);
+  window.addEventListener('keydown', (ev) => {
+    const code = KEY_CODES[ev.code];
+    if (code === undefined) return;
+    if (engine && engine.is_parked()) ev.preventDefault();
+    handleInput(code);
+  });
+  canvas.addEventListener('click', () => handleInput(0));
 
   try {
     await downloader.init();

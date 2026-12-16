@@ -40,6 +40,17 @@ pub const DEFAULT_STEP_LIMIT: u64 = 50_000_000;
 /// Maximum nested call frames; a runaway script recursion fails cleanly
 /// instead of overflowing the native stack (divergence from C).
 pub const MAX_CALL_DEPTH: usize = 256;
+
+/// Default real-time clock: `Instant` where available; a frozen zero on
+/// wasm32-unknown-unknown (the host injects `performance.now()` instead).
+fn default_now_ms() -> Box<dyn Fn() -> u32 + 'static> {
+    if cfg!(target_arch = "wasm32") {
+        Box::new(|| 0)
+    } else {
+        let start = std::time::Instant::now();
+        Box::new(move || start.elapsed().as_millis() as u32)
+    }
+}
 /// Text-cell size used by YU-NO text output (`yuno_draw_text` calls `vm_draw_text(text, 8)`).
 const YUNO_TEXT_MULT: u16 = 8;
 
@@ -302,8 +313,10 @@ pub struct Vm {
     /// `Util.check_cursor` timer state (start tick and wait length).
     check_cursor_start: u32,
     check_cursor_wait: u32,
-    /// Creation instant; backs the real-time clock sync (`SDL_GetTicks`).
-    start: std::time::Instant,
+    /// Real-time clock source in ms (`SDL_GetTicks` in C). Injected because
+    /// `std::time::Instant` panics on wasm32-unknown-unknown; the wasm host
+    /// replaces it with `performance.now()`.
+    pub now_ms: Box<dyn Fn() -> u32 + 'static>,
     rng_state: u32,
     clock_ms: u32,
     steps: u64,
@@ -352,7 +365,7 @@ impl Vm {
             saved_anim: false,
             check_cursor_start: 0,
             check_cursor_wait: 0,
-            start: std::time::Instant::now(),
+            now_ms: default_now_ms(),
             rng_state: 1,
             clock_ms: 0,
             steps: 0,
@@ -865,7 +878,7 @@ impl Vm {
         // C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `src/input.c`);
         // keep the VM clock from lagging behind real time so spin loops that
         // issue no `Delay` still terminate.
-        let real_ms = self.start.elapsed().as_millis() as u32;
+        let real_ms = (self.now_ms)();
         if real_ms > self.clock_ms {
             self.clock_ms = real_ms;
         }
@@ -1822,13 +1835,14 @@ impl Vm {
         };
         let start = self.clock_ms;
         loop {
-            let real_ms = self.start.elapsed().as_millis() as u32;
+            let real_ms = (self.now_ms)();
             if real_ms > self.clock_ms {
                 self.clock_ms = real_ms;
             }
             if self.clock_ms.wrapping_sub(start) >= ms {
                 break;
             }
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::yield_now();
         }
         for (i, entry) in target.into_iter().enumerate() {

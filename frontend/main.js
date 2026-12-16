@@ -76,6 +76,16 @@ async function registerCachedFile(name) {
   downloader.log(`Registered ${name} (${buffer.byteLength} bytes) with the engine`);
 }
 
+// Load a font face (OFL-licensed, served from /fonts/) into the engine.
+async function registerFont(path, register) {
+  const resp = await fetch(path);
+  if (!resp.ok) {
+    throw new Error(`${path}: HTTP ${resp.status}`);
+  }
+  register(new Uint8Array(await resp.arrayBuffer()));
+  downloader.log(`Registered font ${path}`);
+}
+
 async function runTitleScript() {
   if (!engine) {
     gameStatus.textContent = 'Engine not loaded yet';
@@ -86,6 +96,8 @@ async function runTitleScript() {
     await registerCachedFile('MES.ARC');
     await registerCachedFile('DATA.ARC');
     await registerCachedFile('BG.ARC');
+    await registerFont('/fonts/DotGothic16-Regular.ttf', engine.register_font_small);
+    await registerFont('/fonts/Kosugi-Regular.ttf', engine.register_font_large);
     const pixels = engine.run_script('MES.ARC', 'START.MES');
     if (pixels && pixels.length) {
       drawFramebuffer(pixels);
@@ -111,6 +123,8 @@ async function loadEngine() {
     register_file: mod.register_file,
     unregister_file: mod.unregister_file,
     registered_files: mod.registered_files,
+    register_font_small: mod.register_font_small,
+    register_font_large: mod.register_font_large,
     run_script: mod.run_script,
     take_syscall_trace: mod.take_syscall_trace,
   };

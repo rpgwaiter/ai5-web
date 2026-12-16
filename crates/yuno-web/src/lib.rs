@@ -23,6 +23,23 @@ thread_local! {
     /// The VM from the most recent `run_script`, kept alive so the frontend
     /// debug window can pull its syscall trace afterwards.
     static LAST_VM: RefCell<Option<Vm>> = RefCell::new(None);
+    /// Raw bytes of the small (size <= 18) font face, DotGothic16.
+    static FONT_SMALL: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+    /// Raw bytes of the large font face, Kosugi.
+    static FONT_LARGE: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+}
+
+/// Register the small font face (DotGothic16, OFL 1.1) raw bytes. The
+/// frontend fetches it once and the engine rasterizes glyphs from it.
+#[wasm_bindgen]
+pub fn register_font_small(data: &[u8]) {
+    FONT_SMALL.with(|f| *f.borrow_mut() = Some(data.to_vec()));
+}
+
+/// Register the large font face (Kosugi, OFL 1.1) raw bytes.
+#[wasm_bindgen]
+pub fn register_font_large(data: &[u8]) {
+    FONT_LARGE.with(|f| *f.borrow_mut() = Some(data.to_vec()));
 }
 
 /// Register a game file's raw bytes so the engine can read it.
@@ -94,15 +111,30 @@ pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
     }
     let files = WebFiles { mes_archive: archive.to_ascii_uppercase() };
     let mut vm = Vm::new(Box::new(files));
+    // Attach the registered font faces, if the frontend provided them.
+    FONT_SMALL.with(|f| {
+        if let Some(bytes) = f.borrow().as_ref() {
+            if let Err(e) = vm.fonts.set_small_font(bytes) {
+                web_sys::console::error_1(&format!("small font: {}", e).into());
+            }
+        }
+    });
+    FONT_LARGE.with(|f| {
+        if let Some(bytes) = f.borrow().as_ref() {
+            if let Err(e) = vm.fonts.set_large_font(bytes) {
+                web_sys::console::error_1(&format!("large font: {}", e).into());
+            }
+        }
+    });
     let result = vm.run_mes(entry);
 
     if let Err(e) = &result {
         web_sys::console::error_1(&format!("VM stopped in {}: {}", entry, e).into());
     }
 
-    let fb = vm.graphics.pixel_data();
+    let fb = vm.graphics.to_bgra();
     let mut out = Vec::with_capacity(fb.len() * 4);
-    for pixel in fb {
+    for pixel in &fb {
         out.extend_from_slice(&pixel.to_le_bytes());
     }
     LAST_VM.with(|vm_slot| *vm_slot.borrow_mut() = Some(vm));
@@ -123,5 +155,6 @@ pub fn take_syscall_trace() -> Vec<String> {
 /// Get the framebuffer size in bytes (640x400 BGRA).
 #[wasm_bindgen]
 pub fn get_framebuffer_size() -> usize {
-    ai5_core::graphics::SCREEN_WIDTH as usize * ai5_core::graphics::SCREEN_HEIGHT as usize * 4
+    let (w, h) = ai5_core::graphics::SURFACE_SIZES[0];
+    w as usize * h as usize * 4
 }

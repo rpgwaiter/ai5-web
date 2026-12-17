@@ -21,6 +21,7 @@ const traceEl = document.getElementById('syscall-trace');
 const traceCountEl = document.getElementById('syscall-count');
 const engineBusyEl = document.getElementById('engine-busy');
 const gameHudEl = document.getElementById('game-hud');
+const variantSelect = document.getElementById('variant-select');
 const downloader = new GameFileDownloader();
 
 // ------------------------------------------------------------- engine worker
@@ -231,14 +232,26 @@ function clearTrace() {
 // Pull a cached file from IndexedDB into the engine's file registry (in the
 // worker). The buffer is *transferred*, not copied: BG.ARC is ~23 MB and a
 // structured-clone copy on the main thread would stall the page.
-async function registerCachedFile(name) {
-  const buffer = await downloader.getFile(name);
+// Game variants: which physical archives back the engine's fixed logical
+// archive names (MES.ARC / DATA.ARC / BG.ARC). Japanese uses the original
+// AI5WIN files; English is the TLWiki translation (z*-prefixed archives),
+// matching AI5ENG.INI's ARCMESNAME/ARCDATANAME/ARCBGNAME.
+const VARIANTS = {
+  jp: { label: 'Japanese', mes: 'MES.ARC', data: 'DATA.ARC', bg: 'BG.ARC' },
+  en: { label: 'English', mes: 'zMES.ARC', data: 'zDATA.ARC', bg: 'zBG.ARC' },
+};
+
+// Register a cached file with the engine. `cacheName` is the file as stored
+// in IndexedDB; `engineName` is the logical name the engine reads under
+// (they differ when a variant's z* files fill the engine's fixed slots).
+async function registerCachedFile(cacheName, engineName = cacheName) {
+  const buffer = await downloader.getFile(cacheName);
   if (!buffer) {
-    throw new Error(`${name} is not cached yet — download files first`);
+    throw new Error(`${cacheName} is not cached yet — download files first`);
   }
   const size = buffer.byteLength;
-  await callEngine('register_file', [name, new Uint8Array(buffer)], [buffer]);
-  downloader.log(`Registered ${name} (${size} bytes) with the engine`);
+  await callEngine('register_file', [engineName, new Uint8Array(buffer)], [buffer]);
+  downloader.log(`Registered ${engineName} from ${cacheName} (${size} bytes)`);
 }
 
 // Load a font face (OFL-licensed, served from /fonts/) into the engine.
@@ -259,13 +272,16 @@ async function runTitleScript() {
   }
   runTitleBtn.disabled = true;
   try {
-    gameStatus.textContent = 'Registering game files…';
-    await registerCachedFile('MES.ARC');
-    await registerCachedFile('DATA.ARC');
-    await registerCachedFile('BG.ARC');
+    const variant = VARIANTS[variantSelect ? variantSelect.value : 'jp'] || VARIANTS.jp;
+    gameStatus.textContent = `Registering ${variant.label} game files…`;
+    // The engine reads its archives under fixed logical names, so each
+    // variant's physical files are registered under those names.
+    await registerCachedFile(variant.mes, 'MES.ARC');
+    await registerCachedFile(variant.data, 'DATA.ARC');
+    await registerCachedFile(variant.bg, 'BG.ARC');
     await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
-    gameStatus.textContent = 'Running title script… (in the engine worker — the page stays responsive)';
+    gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;
     logInput('starting title script run (START.MES) in the engine worker');
     const pixels = await callEngine('run_script', ['MES.ARC', 'START.MES']);
     if (pixels && pixels.length) drawFramebuffer(pixels);

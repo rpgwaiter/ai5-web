@@ -211,6 +211,8 @@
       align-items: center;
       margin-bottom: 6px;
     }
+    #variant-label { font-size: 11px; color: #888; display: flex; align-items: center; gap: 4px; }
+    #variant-select { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 4px; }
     #syscall-count { font-size: 11px; color: #888; margin-left: auto; }
   </style>
 </head>
@@ -229,6 +231,12 @@
       <div id="syscall-panel">
         <h2>Syscall trace</h2>
         <div id="syscall-toolbar">
+          <label id="variant-label">Version
+            <select id="variant-select">
+              <option value="jp">Japanese</option>
+              <option value="en">English (TLWiki)</option>
+            </select>
+          </label>
           <button id="run-title-btn">Run title script</button>
           <button id="clear-trace-btn">Clear</button>
           <span id="syscall-count">0 events</span>

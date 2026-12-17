@@ -360,11 +360,12 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 19 | Progressive copy (SYS 10 fn 20) completes immediately | C animates it over frames; the port has no incremental draw state |
 | 20 | `draw_cg` clips out-of-bounds blits with a warning instead of asserting; invalid Unicode draws as an empty glyph; font weight (bold) is ignored | C asserts or substitutes via SDL_ttf; the bundled fonts carry no bold face |
 | 21 | The mouse-cursor position is fed by the host from browser mouse events (`set_cursor_pos`), and `util_check_cursor` detects movement like C. The cursor *bitmap* is not drawn — C loads it from the engine executable's PE resources (`cursor.c` parses ai5.exe's group_cursor/icon) — and `cursor_set_pos` sets a logical position instead of warping the OS pointer | The port has no hardware cursor or ai5.exe resources; the browser shows its own pointer over the canvas |
-| 22 | Animation draws land in the framebuffer as streams execute, but the host renders only at the end of a run (`run_script` returns one framebuffer). Progressive per-frame presentation is not wired | Phase 1 gets the engine running and drawing; frame-by-frame interleave is a `yuno-web` change (phase 2) |
+| 22 | Animation draws land in the framebuffer as streams execute, but the one-shot `run_script` still returns only the final framebuffer | Phase 1 gets the engine running and drawing; frame-by-frame interleave is now wired via the bounded-run budget (row 27). `run_script` remains for non-streaming callers |
 | 23 | `yuno_anim` function 20 (`anim_set_offset`) scales only x by 8: `anim_set_offset(p1, p2*8, p3)`. y is passed through, not multiplied | Follows `yuno_anim` in `src/yuno.c`; an earlier note claiming `p3*8` was wrong |
 | 24 | Only the S4 animation type is ported (`anim_type = ANIM_S4`, `anim_draw_call_size = 33`). A8/A paths and the `anim_load_palette` hook are absent | YU-NO hits the `anim_set_game` default branch (S4); C's `anim_load_palette` is NULL for YU-NO, so the port always takes the draw-call path (`src/anim.c`) |
 | 25 | A statement-count cap (`DEFAULT_STEP_LIMIT`, 500M) stops runaway scripts with an error | C has no cap and would spin forever on a buggy script; animation waits are busy-waits, so the cap needs headroom (section 6) |
 | 26 | Animation pumping (`anim_execute`) is gated on the **real** clock, not `clock_ms` | C gates on `vm_get_ticks()` = `SDL_GetTicks()` (real time). Waits push `clock_ms` into the virtual future (row 4), and a virtual-clock gate freezes the pumps for minutes while the script busy-waits on `util_anim_running` — the streams never reach HALTED and the run dies on the step cap. With the real-clock gate the streams complete and the waits end, as in C |
+| 27 | Bounded runs: `run_bounded`/`run_mes_bounded` arm a real-time budget (`now_ms` clock); a statement that reads past the deadline parks with `ParkReason::TimeBudget` at its own start, so resume re-runs it exactly once. The wasm host streams the intro in ~33 ms chunks and renders each chunk's framebuffer (`run_script_bounded`/`run_chunk`/`stream_done` in `yuno-web`; loop in `frontend/streaming.js`) | C renders inside its own frame loop and never hands control back mid-run. Port innovation for browser frame streaming (row 22): without it the intro plays offscreen and only the final title menu is visible. Internal blocking waits (palette fades, `vm_delay` polls) do not check the budget, so a chunk may overshoot one wait |
 
 ---
 
@@ -434,8 +435,8 @@ input. START.MES reaches it and waits.
 3. **Graphics operations** (SYS 10, UTIL 5-21, 200). Port `gfx.c` copy, mask,
    fill, swap, and fade.
 4. **Audio.** Out of scope until the title screen is interactive. Animation is
-   ported (`anim.rs`, S4); the remaining work is progressive per-frame
-   presentation in `yuno-web` (section 7, row 22).
+   ported (`anim.rs`, S4); progressive per-frame presentation is wired
+   (section 7, rows 22/27).
 5. **`rand()`.** If scripts depend on the sequence, port glibc `random_r`
    TYPE_3 (the `rand` used by the reference build).
 

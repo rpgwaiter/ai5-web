@@ -10,6 +10,7 @@
 // worker).
 
 import { GameFileDownloader } from './downloader.js';
+import { streamScript } from './streaming.js';
 
 const canvas = document.getElementById('game-canvas');
 const gameStatus = document.getElementById('game-status');
@@ -34,7 +35,10 @@ const pending = new Map();  // rpc id -> { resolve, reject }
 // input presses that resume the VM (which can take seconds when the menu
 // action crossfades palettes or runs a scene) and the title script run. Quick
 // status RPCs don't count, so the indicator doesn't flicker on every refresh.
-const SLOW_FNS = new Set(['press', 'run_script']);
+// `run_chunk` stays out: it is bounded (~CHUNK_MS) and fires every frame
+// during streaming — the rendered frames are the feedback there, and marking
+// each one slow would flicker the indicator.
+const SLOW_FNS = new Set(['press', 'run_script', 'run_script_bounded']);
 let engineBusy = 0;         // slow operations in flight
 
 // Engine state mirrored on the main thread, refreshed after each run/press.
@@ -291,8 +295,11 @@ async function runTitleScript() {
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;
     logInput('starting title script run (START.MES) in the engine worker');
-    const pixels = await callEngine('run_script', ['MES.ARC', 'START.MES']);
-    if (pixels && pixels.length) drawFramebuffer(pixels);
+    // Stream the intro in chunked runs (streaming.js): each chunk renders one
+    // frame, so the cutscene plays visibly like a video instead of appearing
+    // all at once when the title menu parks.
+    await streamScript(callEngine, drawFramebuffer, 'MES.ARC', 'START.MES');
+    logInput('title script streamed to the menu park');
     await refreshEngineState();
     updatePlayStatus();
     renderTrace(await callEngine('take_syscall_trace', []));

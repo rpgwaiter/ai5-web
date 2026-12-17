@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use wasm_bindgen::prelude::*;
-use ai5_core::{Archive, Compression, GameFiles, Vm};
+use ai5_core::{Archive, Compression, GameFiles, ParkReason, Vm};
 
 /// Archive holding data files (`asset_data_load`).
 const DATA_ARCHIVE: &str = "DATA.ARC";
@@ -197,6 +197,77 @@ pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Run a MES script in chunked (streaming) mode and return the framebuffer as
+/// little-endian BGRA bytes.
+///
+/// Same setup as [`run_script`], but the first chunk runs under a real-time
+/// budget of `chunk_ms`: the VM parks with `ParkReason::TimeBudget` at the
+/// start of the next statement and the host renders what has been drawn so
+/// far. Keep pulling chunks with [`run_chunk`] until [`stream_done`] is true.
+#[wasm_bindgen]
+pub fn run_script_bounded(archive: &str, entry: &str, chunk_ms: u32) -> Result<Vec<u8>, String> {
+    if !FILES.with(|f| f.borrow().contains_key(&archive.to_ascii_uppercase())) {
+        return Err(format!(
+            "Archive not registered: {} (registered: {:?})",
+            archive,
+            registered_files()
+        ));
+    }
+    let files = WebFiles { mes_archive: archive.to_ascii_uppercase() };
+    let mut vm = Vm::new(Box::new(files));
+    // Same clock as `run_script` (see the note there): `performance.now()`
+    // where available, a monotonic `Date` fallback in the worker. The budget
+    // is measured against this clock.
+    let clock_base = js_sys::Date::now() as u64;
+    vm.now_ms = Box::new(move || {
+        web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now() as u32)
+            .unwrap_or_else(|| ((js_sys::Date::now() as u64).wrapping_sub(clock_base)) as u32)
+    });
+    // Attach the registered font faces, if the frontend provided them.
+    FONT_SMALL.with(|f| {
+        if let Some(bytes) = f.borrow().as_ref() {
+            if let Err(e) = vm.fonts.set_small_font(bytes) {
+                web_sys::console::error_1(&format!("small font: {}", e).into());
+            }
+        }
+    });
+    FONT_LARGE.with(|f| {
+        if let Some(bytes) = f.borrow().as_ref() {
+            if let Err(e) = vm.fonts.set_large_font(bytes) {
+                web_sys::console::error_1(&format!("large font: {}", e).into());
+            }
+        }
+    });
+    let result = vm.run_mes_bounded(entry, chunk_ms);
+
+    // A budget park is the expected mid-stream yield, not a failure: only
+    // real errors are logged (unlike `run_script`, which logs every Err,
+    // parks included).
+    if let Err(e) = &result {
+        if !e.parked {
+            web_sys::console::error_1(&format!("VM stopped in {}: {}", entry, e).into());
+        }
+    }
+
+    let fb = vm.graphics.to_bgra();
+    let mut out = Vec::with_capacity(fb.len() * 4);
+    for pixel in &fb {
+        out.extend_from_slice(&pixel.to_le_bytes());
+    }
+    let status = if vm.is_parked() {
+        "parked".to_string()
+    } else if result.is_ok() {
+        "finished".to_string()
+    } else {
+        result.as_ref().err().map(|e| e.message.clone()).unwrap_or_default()
+    };
+    LAST_VM.with(|vm_slot| *vm_slot.borrow_mut() = Some(vm));
+    LAST_STATUS.with(|s| *s.borrow_mut() = Some(status));
+    Ok(out)
+}
+
 /// Take (and clear) the syscall trace log of the most recent `run_script`.
 ///
 /// Returns one line per SYS/UTIL call with its parameters and outcome, plus warnings.
@@ -264,6 +335,41 @@ pub fn tick() -> Result<Vec<u8>, String> {
         LAST_STATUS.with(|s| *s.borrow_mut() = Some("finished".to_string()));
     }
     Ok(framebuffer_bytes())
+}
+
+/// Resume the streaming VM for one chunk and return the framebuffer as
+/// little-endian BGRA bytes. The VM runs for at most `chunk_ms` of real time
+/// (or until it parks at a real blocking point, finishes, or errors). Pair
+/// with [`stream_done`]: keep calling while it is false. Like [`tick`], a
+/// resumed run reports parks as `Ok` — the park state tells a budget stop
+/// from the end of the script.
+#[wasm_bindgen]
+pub fn run_chunk(chunk_ms: u32) -> Result<Vec<u8>, String> {
+    let result = LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.run_bounded(chunk_ms).map_err(|e| e.message.clone()),
+        None => Err("no script running".to_string()),
+    });
+    if let Err(msg) = &result {
+        LAST_STATUS.with(|s| *s.borrow_mut() = Some(msg.clone()));
+        return Err(msg.clone());
+    }
+    if is_parked() {
+        LAST_STATUS.with(|s| *s.borrow_mut() = Some("parked".to_string()));
+    } else {
+        LAST_STATUS.with(|s| *s.borrow_mut() = Some("finished".to_string()));
+    }
+    Ok(framebuffer_bytes())
+}
+
+/// True when the streaming loop should stop: the VM is parked at a real
+/// blocking point (input/menu), the run finished, or it errored. A
+/// `TimeBudget` park is a mid-stream yield — keep streaming.
+#[wasm_bindgen]
+pub fn stream_done() -> bool {
+    LAST_VM.with(|slot| match slot.borrow().as_ref() {
+        Some(vm) => !matches!(vm.park_reason(), Some(ParkReason::TimeBudget)),
+        None => true,
+    })
 }
 
 /// The current framebuffer of the stored VM as little-endian BGRA bytes.

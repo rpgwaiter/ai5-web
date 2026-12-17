@@ -35,6 +35,9 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'register_font_small':  return mod.register_font_small(args[0]);
             case 'register_font_large':  return mod.register_font_large(args[0]);
             case 'run_script':           return mod.run_script(args[0], args[1]);
+            case 'run_script_bounded':   return mod.run_script_bounded(args[0], args[1], args[2]);
+            case 'run_chunk':            return mod.run_chunk(args[0]);
+            case 'stream_done':          return mod.stream_done();
             case 'take_syscall_trace':   return mod.take_syscall_trace();
             case 'get_framebuffer_size': return mod.get_framebuffer_size();
             case 'push_input':           return mod.push_input(args[0]);

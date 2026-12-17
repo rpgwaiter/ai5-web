@@ -92,6 +92,12 @@ pub enum ParkReason {
     /// The `menu_exec` input loop: C spins on `vm_delay(16)` until input; the
     /// port waits for a queued press.
     Menu,
+    /// A bounded run (`run_bounded`) reached its real-time budget mid-stream
+    /// and yielded to the host. Not a C-engine park: a port innovation for
+    /// frame streaming (docs §7). Resumes through the same park path as the
+    /// other reasons; the host keeps calling `run_bounded` until a non-budget
+    /// park or the end of the script.
+    TimeBudget,
 }
 
 /// Where the VM stopped: the statement-start ip to re-execute on resume, and
@@ -141,6 +147,7 @@ fn park_err<T>(reason: ParkReason) -> R<T> {
         message: match reason {
             ParkReason::WaitKey => "PARK: waiting for input (sys_wait)",
             ParkReason::Menu => "PARK: waiting for menu input",
+            ParkReason::TimeBudget => "PARK: time budget reached (run_bounded)",
         }
         .into(),
         parked: true,
@@ -355,6 +362,13 @@ pub struct Vm {
     steps: u64,
     /// Maximum statements to execute before failing with an error.
     pub step_limit: u64,
+    /// Real-time deadline (ms, `now_ms` clock) for a bounded run; `None` when
+    /// unbounded. Set by [`Vm::run_bounded`]: a statement that reads past the
+    /// deadline parks with [`ParkReason::TimeBudget`] instead of running, so
+    /// the host can render the framebuffer mid-stream. Port innovation for
+    /// frame streaming (docs §7); no budget means a cheap `None` check per
+    /// statement, as before.
+    budget_deadline: Option<u32>,
     trace: Vec<String>,
 }
 
@@ -412,6 +426,7 @@ impl Vm {
             clock_ms: 0,
             steps: 0,
             step_limit: DEFAULT_STEP_LIMIT,
+            budget_deadline: None,
             trace: Vec::new(),
         }
     }
@@ -428,6 +443,48 @@ impl Vm {
                 self.trace(format!("STOPPED in {}: {}", name, e.message));
             }
         }
+        result
+    }
+
+    /// The bounded analogue of [`run_mes`]: load `name` and run it under a
+    /// real-time budget of `budget_ms` (the first chunk of a streaming run).
+    /// Same entry, stop tracing and error semantics as `run_mes`; the run
+    /// additionally yields at the budget via [`run_bounded`].
+    pub fn run_mes_bounded(&mut self, name: &str, budget_ms: u32) -> R<()> {
+        self.ip = Pointer { code: FILE_DATA_OFF, ptr: 0 };
+        let result = self.load_mes(name).and_then(|()| self.run_bounded(budget_ms));
+        if let Err(e) = &result {
+            if !e.parked {
+                self.trace(format!("STOPPED in {}: {}", name, e.message));
+            }
+        }
+        result
+    }
+
+    /// Run under a real-time budget: execute for at most `budget_ms` of wall
+    /// time (`now_ms` clock), then park with [`ParkReason::TimeBudget`] at
+    /// the start of the next statement — or park/end/error first. A parked VM
+    /// (including a previous budget stop) resumes from its park ip exactly
+    /// like [`tick`]; a fresh VM runs from its current ip. The budget is
+    /// cleared afterwards; internal blocking waits (palette fades, `vm_delay`
+    /// polls) do not check it, so a chunk may overshoot one wait — the same
+    /// shape C's frame loop has. Port innovation for frame streaming
+    /// (docs §7): the host renders the framebuffer between chunks.
+    ///
+    /// Parks surface the same way they do in [`run_mes`] and [`tick`]: an
+    /// `Err` with `parked == true` from a fresh run, `Ok` from a resumed one —
+    /// check [`is_parked`] / [`park_reason`] to tell a budget stop from the
+    /// end of the script.
+    pub fn run_bounded(&mut self, budget_ms: u32) -> R<()> {
+        self.budget_deadline = Some((self.now_ms)().saturating_add(budget_ms));
+        let result = match self.park.take() {
+            Some(park) => {
+                self.ip = park.ip;
+                self.run_trampolined()
+            }
+            None => self.exec(),
+        };
+        self.budget_deadline = None;
         result
     }
 
@@ -958,6 +1015,17 @@ impl Vm {
         let real_ms = (self.now_ms)();
         if real_ms > self.clock_ms {
             self.clock_ms = real_ms;
+        }
+        // Bounded-run budget: yield before this statement runs, so resume
+        // re-executes it exactly once (the park ip is this statement's start;
+        // `self.ip` still points there — `stmt_start` is set below). Port
+        // innovation for frame streaming (docs §7); `None` is the unbounded
+        // fast path.
+        if let Some(deadline) = self.budget_deadline {
+            if real_ms >= deadline {
+                self.park = Some(Park { reason: ParkReason::TimeBudget, ip: self.ip });
+                return park_err(ParkReason::TimeBudget);
+            }
         }
         if self.steps > self.step_limit {
             return err(format!("Step limit of {} statements exceeded", self.step_limit));
@@ -1584,7 +1652,9 @@ impl Vm {
     /// re-enters without re-running the procedure-38 init.
     fn park(&mut self, reason: ParkReason) {
         let ip = match reason {
-            ParkReason::WaitKey => Pointer { code: self.ip.code, ptr: self.stmt_start },
+            ParkReason::WaitKey | ParkReason::TimeBudget => {
+                Pointer { code: self.ip.code, ptr: self.stmt_start }
+            }
             ParkReason::Menu => self.menu.exec_ip,
         };
         self.park = Some(Park { reason, ip });
@@ -2911,6 +2981,148 @@ mod tests {
         vm.step_limit = 1000;
         let e = vm.run_mes("T.MES").unwrap_err();
         assert!(e.message.starts_with("Step limit"), "got: {}", e.message);
+    }
+
+    // ---- bounded runs (frame streaming; docs §7) ----
+
+    /// Fake real clock: +1 ms per read. The budget check, the anim pump and
+    /// the clock sync all read `now_ms`, so fake time advances with work and
+    /// a small budget parks after a few statements.
+    fn fake_ms_clock(vm: &mut Vm) {
+        let ms = std::cell::Cell::new(0u32);
+        vm.now_ms = Box::new(move || {
+            let n = ms.get() + 1;
+            ms.set(n);
+            n
+        });
+    }
+
+    /// SET_VAR16 1 = 100; loop: var16[1] = var16[1] - 1; JZ var16[1] (loop);
+    /// END. 99 iterations; final var16[1] = 1. `base` is the offset the loop
+    /// starts at inside the full script (the JZ target is absolute).
+    fn decrement_loop(base: usize) -> Vec<u8> {
+        let mut code = vec![0x04, 0x01, 0x64, 0xff, 0x00]; // var16[1] = 100
+        let loop_at = base + code.len();
+        code.extend([0x04, 0x01, 0x80, 0x01, 0x01, 0xe1, 0xff, 0x00]);
+        code.push(0x0b); // JZ
+        code.extend([0x80, 0x01, 0xff]);
+        code.extend_from_slice(&(loop_at as u32).to_le_bytes());
+        code.push(0x00); // END
+        code
+    }
+
+    #[test]
+    fn budget_stop_parks_with_time_budget_reason() {
+        let mut vm = vm_with(&[("T.MES", decrement_loop(0))]);
+        fake_ms_clock(&mut vm);
+        let e = vm.run_mes_bounded("T.MES", 3).unwrap_err();
+        assert!(e.parked, "budget stop must be a park, got: {}", e.message);
+        assert_eq!(vm.park_reason(), Some(ParkReason::TimeBudget));
+        // A budget park is control flow: never traced, and the budget is
+        // cleared so a later unbounded `tick` is not cut short.
+        assert!(vm.take_trace().is_empty());
+        assert!(vm.budget_deadline.is_none());
+    }
+
+    #[test]
+    fn budgeted_chunks_match_one_unbounded_run() {
+        // The intro shape: animation streams pumping between statements, and
+        // a bounded loop driven to completion in tiny chunks. The chunked run
+        // must agree with one unbounded run on the final state, and the
+        // statement pending at each budget stop must re-run exactly once.
+        let mut code = vec![
+            // SYS 3 (yuno_anim): init_stream(slot 0, stream 0), then start.
+            0x0d, 0x03, 0xff,
+            0x02, 0x00, 0xff,
+            0x02, 0x00, 0xff,
+            0x02, 0x00, 0xff,
+            0x00,
+            0x0d, 0x03, 0xff,
+            0x02, 0x01, 0xff,
+            0x02, 0x00, 0xff,
+            0x00,
+        ];
+        code.extend(decrement_loop(code.len()));
+
+        let mut plain = vm_with(&[("T.MES", code.clone())]);
+        put_anim_file(&mut plain);
+        plain.run_mes("T.MES").unwrap();
+        let plain_steps = plain.steps;
+        let plain_trace = plain.take_trace();
+
+        let mut chunked = vm_with(&[("T.MES", code.clone())]);
+        put_anim_file(&mut chunked);
+        fake_ms_clock(&mut chunked);
+        let mut budget_parks = 0u64;
+        let mut first = true;
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            assert!(rounds < 100_000, "budgeted run did not terminate");
+            let r = if first {
+                first = false;
+                chunked.run_mes_bounded("T.MES", 3)
+            } else {
+                chunked.run_bounded(3)
+            };
+            // A park surfaces as `Err(parked)` on a fresh run and as `Ok` on a
+            // resumed one (the trampoline swallows parks, like `tick`); the
+            // park state tells budget stops from the end either way.
+            match r {
+                Ok(()) if !chunked.is_parked() => break, // script ended
+                Err(e) if !e.parked => panic!("budgeted run stopped: {}", e.message),
+                _ => {
+                    assert_eq!(chunked.park_reason(), Some(ParkReason::TimeBudget));
+                    budget_parks += 1;
+                }
+            }
+        }
+        assert!(budget_parks > 0, "budget never fired — the test proves nothing");
+        assert!(!chunked.is_parked());
+        // Every budget stop added exactly one statement count: the pending
+        // statement counted, parked, then re-ran and counted again. No
+        // statement ran twice and none was skipped.
+        assert_eq!(chunked.steps, plain_steps + budget_parks);
+        // Same final state: loop counter and syscall trace.
+        assert_eq!(var16(&chunked, 1), 1);
+        assert_eq!(var16(&chunked, 1), var16(&plain, 1));
+        assert_eq!(chunked.take_trace(), plain_trace);
+        // Animation streams survived the budget stops.
+        assert_eq!(
+            chunked.anim.get_state(0).unwrap(),
+            crate::anim::AnimState::Running
+        );
+        assert_eq!(plain.anim.get_state(0).unwrap(), crate::anim::AnimState::Running);
+    }
+
+    #[test]
+    fn park_reason_separates_budget_input_and_finish() {
+        // The host's streaming loop (yuno-web `stream_done`) keeps pulling
+        // chunks only while the VM is parked on a budget; a real input park
+        // or the end of the script must stop it. The three stops are
+        // distinguishable through `park_reason`.
+        fn stream_done(vm: &Vm) -> bool {
+            !matches!(vm.park_reason(), Some(ParkReason::TimeBudget))
+        }
+
+        // Budget stop: mid-stream yield, keep streaming.
+        let mut vm = vm_with(&[("T.MES", decrement_loop(0))]);
+        fake_ms_clock(&mut vm);
+        assert!(vm.run_mes_bounded("T.MES", 3).unwrap_err().parked);
+        assert_eq!(vm.park_reason(), Some(ParkReason::TimeBudget));
+        assert!(!stream_done(&vm));
+
+        // Input stop: the real wait-key park, end of stream.
+        let mut vm = vm_with(&[("T.MES", vec![0x0d, 0x0b, 0xff, 0x00, 0x00])]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        assert_eq!(vm.park_reason(), Some(ParkReason::WaitKey));
+        assert!(stream_done(&vm));
+
+        // Finish: no park at all, end of stream.
+        let vm = run(vec![0x04, 0x00, 0xf1, 0x05, 0x00, 0xff, 0x00, 0x00]).unwrap();
+        assert!(!vm.is_parked());
+        assert_eq!(vm.park_reason(), None);
+        assert!(stream_done(&vm));
     }
 
     // START.MES: MESJMP "B.MES". B sets var16[1] = 9 and ends.

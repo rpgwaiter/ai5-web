@@ -121,8 +121,11 @@ missing, the submodule isn't initialised.
 - The VM runs the real START.MES up to MENUEXEC (title menu). Next blockers are
   listed in `docs/mes-format.md` section 9: English text path, MENUEXEC, input,
   glyph rendering, graphics operations.
-- `yuno-web` exposes archives, `run_script` (returns the BGRA framebuffer), and the
-  syscall trace. Rendering is not in the browser yet.
+- `yuno-web` exposes archives, `run_script` (returns the BGRA framebuffer), the
+  bounded streaming entry points (`run_script_bounded`/`run_chunk`/`stream_done`),
+  and the syscall trace. The title intro streams frame-by-frame to the canvas
+  (`frontend/streaming.js`); deeper game rendering (text, interactive menus) is
+  still limited.
 - Shell output in this environment sometimes comes back garbled or missing.
   Redirect output to a file under `/tmp` and read it back.
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>YU-NO Web Engine</title>
+  <title>YU-NO WASM dev tools</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -67,6 +67,8 @@
     }
     #conn-status { color: #ffb86c; }
     #cache-stats { color: #8fbc8f; font-size: 12px; margin-top: 6px; }
+    #cache-stats.checking { animation: cache-pulse 1.2s ease-in-out infinite; }
+    @keyframes cache-pulse { 50% { opacity: 0.35; } }
 
     /* Primary action */
     #download-all {

@@ -69,8 +69,12 @@ export class GameFileDownloader {
   }
 
   // One-time scan of the cache: builds the cached maps and cache stats.
+  // Large caches (MUSIC.ARC, voice dirs) take seconds to walk, so show a
+  // live indicator instead of leaving "Cache: —" on screen the whole time.
   initialCacheScan() {
     if (!this.db) return;
+    this.log('Cache check: scanning IndexedDB ...');
+    this.renderCacheChecking();
     return new Promise((resolve, reject) => {
       const tx = this.db.transaction(STORE, 'readonly');
       let count = 0;
@@ -87,6 +91,8 @@ export class GameFileDownloader {
             const dir = name.slice(0, slash);
             this.cachedDirCounts.set(dir, (this.cachedDirCounts.get(dir) || 0) + 1);
           }
+          // Refresh the indicator periodically so a long scan never looks stuck.
+          if (count % 512 === 0) this.renderCacheChecking(count, bytes);
           cursor.continue();
         } else {
           this.cacheCount = count;
@@ -366,7 +372,20 @@ export class GameFileDownloader {
 
   renderCacheStats() {
     const el = document.getElementById('cache-stats');
-    if (el) el.textContent = `Cache: ${this.cacheCount} files, ${this.formatSize(this.cacheBytes)}`;
+    if (!el) return;
+    el.classList.remove('checking');
+    el.textContent = `Cache: ${this.cacheCount} files, ${this.formatSize(this.cacheBytes)}`;
+  }
+
+  // Indicator for the startup cache scan: pulses while the cursor walks the
+  // store; the record count refreshes as records are found.
+  renderCacheChecking(count = 0, bytes = 0) {
+    const el = document.getElementById('cache-stats');
+    if (!el) return;
+    el.classList.add('checking');
+    el.textContent = count
+      ? `Checking cache… ${count.toLocaleString()} records (${this.formatSize(bytes)})`
+      : 'Checking cache…';
   }
 
   log(message) {

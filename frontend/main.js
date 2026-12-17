@@ -166,6 +166,12 @@ async function loadEngine() {
     register_font_large: mod.register_font_large,
     run_script: mod.run_script,
     take_syscall_trace: mod.take_syscall_trace,
+    // Play loop: the parked VM consumes these to accept input and resume.
+    push_input: mod.push_input,
+    is_parked: mod.is_parked,
+    park_reason: mod.park_reason,
+    tick: mod.tick,
+    last_run_status: mod.last_run_status,
   };
   downloader.log(`WASM engine loaded (framebuffer: ${mod.get_framebuffer_size()} bytes)`);
 }

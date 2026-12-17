@@ -37,12 +37,20 @@ function drawFramebuffer(pixels) {
 
 // ------------------------------------------------------------- play loop
 
-// Browser keys to engine input codes (ai5_core::input).
+// Browser keys to engine input codes (ai5_core::input), matching
+// input_event_from_keycode in external/ai5-sdl2/src/input.c.
 const KEY_CODES = {
-  Enter: 0, Space: 0,
+  Enter: 0, NumpadEnter: 0,   // RETURN / KP_ENTER -> ACTIVATE
+  Escape: 1,                   // ESCAPE -> CANCEL
   ArrowUp: 2, ArrowDown: 3, ArrowLeft: 4, ArrowRight: 5,
-  Escape: 1, KeyX: 1,
-  ControlLeft: 7, ControlRight: 7,
+  ShiftLeft: 6, ShiftRight: 6, // SHIFT
+  ControlLeft: 7, ControlRight: 7, // CTRL
+  Space: 9,                    // SPACE
+  Backspace: 10,
+  PageUp: 11, PageDown: 12,
+  KeyL: 13,                    // 'l' -> L
+  KeyS: 14,                    // 's' -> S
+  Tab: 15,
 };
 
 function updatePlayStatus() {
@@ -50,7 +58,7 @@ function updatePlayStatus() {
   const status = engine.last_run_status();
   if (status === 'parked') {
     gameStatus.textContent =
-      `Waiting for input (${engine.park_reason() || 'parked'}) — Enter=confirm, arrows=move, Esc=cancel`;
+      `Waiting for input (${engine.park_reason() || 'parked'}) — Enter/click=confirm, arrows=move, Esc/right-click=cancel`;
   } else if (status === 'finished') {
     gameStatus.textContent = 'Script finished — see the syscall trace below.';
   } else if (status === 'not started') {
@@ -196,12 +204,18 @@ async function main() {
   runTitleBtn.addEventListener('click', runTitleScript);
   clearTraceBtn.addEventListener('click', clearTrace);
   window.addEventListener('keydown', (ev) => {
+    // C gates each action with input_wait_until_up (input.c): one physical
+    // press is one action. Browser auto-repeat would queue extra presses,
+    // so only the first keydown counts.
+    if (ev.repeat) return;
     const code = KEY_CODES[ev.code];
     if (code === undefined) return;
     if (engine && engine.is_parked()) ev.preventDefault();
     handleInput(code);
   });
-  canvas.addEventListener('click', () => handleInput(0));
+  // C's mouse_event (input.c): left button -> ACTIVATE, right button -> CANCEL.
+  canvas.addEventListener('click', (ev) => handleInput(ev.button === 2 ? 1 : 0));
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
   try {
     await downloader.init();

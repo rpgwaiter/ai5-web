@@ -1820,9 +1820,12 @@ impl Vm {
     /// `src/classics.c`): crossfade the display palette to `memory.palette`,
     /// or to a uniform RGB (`check_rgb_param` decoding), over
     /// `(t & 0xf) * 240` ms. C blocks in real time, interpolating once per
-    /// rendered frame with `vm_peek` between; the port advances the clock in
-    /// real time and applies the target palette at the end — no mid-fade
-    /// frames (recorded in docs/mes-format.md section 7).
+    /// rendered frame with `vm_peek` between; the port waits real
+    /// milliseconds and applies the target palette at the end — no mid-fade
+    /// frames (recorded in docs/mes-format.md section 7). The wait measures
+    /// `now_ms`, not `clock_ms`: vm_delay pushes clock_ms into virtual future
+    /// time, and a clock_ms-based wait spins forever once it outruns the real
+    /// clock.
     fn palette_crossfade(&mut self, t: u32, uniform: bool, color: u32) -> R<&'static str> {
         let ms = (t & 0xf).wrapping_mul(240);
         let target: Vec<[u8; 4]> = if uniform {
@@ -1841,13 +1844,17 @@ impl Vm {
             }
             pal
         };
-        let start = self.clock_ms;
+        // C blocks here in real time (the SDL_Delay loop inside
+        // gfx_palette_crossfade). Measure against the real clock: vm_delay
+        // pushes clock_ms into virtual future time, and once it outruns the
+        // real clock a clock_ms-based wait would spin forever.
+        let start = (self.now_ms)();
         loop {
             let real_ms = (self.now_ms)();
             if real_ms > self.clock_ms {
                 self.clock_ms = real_ms;
             }
-            if self.clock_ms.wrapping_sub(start) >= ms {
+            if real_ms.wrapping_sub(start) >= ms {
                 break;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2767,6 +2774,32 @@ mod tests {
         };
         assert_eq!(vm.run_sys(YunoSys::Palette, &p).unwrap(), "OK");
         assert_eq!(vm.graphics.palette[3], [0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn crossfade_completes_when_virtual_clock_outruns_real_time() {
+        // vm_delay pushes clock_ms into virtual future time, so after a long
+        // intro clock_ms sits far ahead of the real clock. The crossfade wait
+        // must measure real milliseconds (now_ms); waiting on clock_ms would
+        // spin forever here. The call cap turns a regression into a panic
+        // instead of a hang.
+        let mut vm = vm_with(&[]);
+        vm.clock_ms = 310_000;
+        let calls = std::cell::Cell::new(0u32);
+        vm.now_ms = Box::new(move || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            assert!(n <= 20_000, "crossfade wait did not terminate");
+            n
+        });
+        // t=15 -> a 3600 ms fade; now_ms counts 1 ms per call.
+        let p = ParamList {
+            params: vec![VmParam::Expr(2), VmParam::Expr(15), VmParam::Expr(0x00F0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Palette, &p).unwrap(), "OK");
+        assert_eq!(vm.graphics.palette[3], [0, 0, 255, 0]);
+        // A real-time pause leaves the virtual clock alone.
+        assert_eq!(vm.clock_ms, 310_000);
     }
 
     #[test]

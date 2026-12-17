@@ -356,7 +356,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 18 | Call depth is capped at 256 frames (`MAX_CALL_DEPTH`) with a clean error | C recurses natively per farcall; the port fails traceably instead of overflowing |
 | 19 | Progressive copy (SYS 10 fn 20) completes immediately | C animates it over frames; the port has no incremental draw state |
 | 20 | `draw_cg` clips out-of-bounds blits with a warning instead of asserting; invalid Unicode draws as an empty glyph; font weight (bold) is ignored | C asserts or substitutes via SDL_ttf; the bundled fonts carry no bold face |
-| 21 | `util_check_cursor` treats the cursor as stationary at its last queued position | The port has no moving hardware cursor; after the wait elapses var16[18] = 1 |
+| 21 | The mouse-cursor position is fed by the host from browser mouse events (`set_cursor_pos`), and `util_check_cursor` detects movement like C. The cursor *bitmap* is not drawn — C loads it from the engine executable's PE resources (`cursor.c` parses ai5.exe's group_cursor/icon) — and `cursor_set_pos` sets a logical position instead of warping the OS pointer | The port has no hardware cursor or ai5.exe resources; the browser shows its own pointer over the canvas |
 
 ---
 
@@ -370,7 +370,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | --- | --- | --- |
 | 0 | sys_set_font_size | STUB (font metrics not ported) |
 | 1 | sys_display_number | STUB (number drawing) |
-| 2 | classics_cursor | STUB (functions 0-6). Function 2 cursor-save is not wired |
+| 2 | classics_cursor | OK (functions 0-6: reload/unload/save_pos/set_pos/load/show/hide). Bitmap not drawn (no ai5.exe resources); position fed by host via set_cursor_pos |
 | 3 | yuno_anim | STUB (functions 0-3, 5, 6, 20). Function 4 is a warning in C |
 | 4 | yuno_savedata | OK for function 4 (read FLAG slot into var4). Others ERROR |
 | 5 | classics_audio | STUB (all listed functions) |
@@ -398,7 +398,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 5, 6, 8, 10, 12, 20, 21 | blink, scale, invert, fade, pixelate, copy_progressive, fade_progressive | STUB |
 | 11 | util_savedata_stash_name | OK |
 | 14 | util_get_time | ERROR (not ported) |
-| 15 | util_check_cursor | OK (cursor treated as stationary) |
+| 15 | util_check_cursor | OK (movement detected; cursor position fed by host via set_cursor_pos) |
 | 17, 18 | save/restore animation | STUB (state-tracked no-op) |
 | 16 | util_delay | OK (virtual clock) |
 | 19, 22 | anim_save_running, anim_running | OK (nothing running) |

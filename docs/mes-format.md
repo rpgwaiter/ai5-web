@@ -23,7 +23,8 @@ disagree, the C wins and this document should be fixed.
 | Rendering | Text cursor math is exact. Glyphs not drawn. CG blit is opaque and unverified |
 | Input | Ported: edge-triggered press queue; the VM parks at blocking points and resumes via `tick` (section 7) |
 | Menus | Ported: `menu_exec` (0x15) runs the loop, parks/resumes on the press queue; proc 39 ("update menu") runs once per loop pass (`menu.c:96`) |
-| Audio, animation | Not ported. Stubbed or stopped (section 8) |
+| Audio | Not ported. Stubbed or stopped (section 8) |
+| Animation (S4) | Ported: 100 streams, the `anim.c` state machine, S4 draw calls (copy/fill/compose/masked/swap/palette), pumped from the VM statement loop and the wait paths (section 7) |
 | Parser (`mes.rs`) | Kept as an analysis tool only. Not used at runtime |
 
 Run the real script (needs the game files):
@@ -326,8 +327,10 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 - `vm.ip` changes only through the statement handlers, `farcall`, `mescall`,
   `call_procedure`, and the RETURN reset in `exec_loop`.
 - Every error aborts the run. The VM is not resumable after an error.
-- `steps` counts statements. `step_limit` (default 50M) stops a looping script
-  with an error instead of hanging the host.
+- `steps` counts statements. `step_limit` (default 500M) stops a looping script
+  with an error instead of hanging the host. C has no cap; the port's valve must
+  stay generous because animation waits are busy-waits that burn statements
+  while the animation advances on the real clock (see section 7).
 - The expression stack is shared across nested calls, as in C.
 
 ---
@@ -357,6 +360,11 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 19 | Progressive copy (SYS 10 fn 20) completes immediately | C animates it over frames; the port has no incremental draw state |
 | 20 | `draw_cg` clips out-of-bounds blits with a warning instead of asserting; invalid Unicode draws as an empty glyph; font weight (bold) is ignored | C asserts or substitutes via SDL_ttf; the bundled fonts carry no bold face |
 | 21 | The mouse-cursor position is fed by the host from browser mouse events (`set_cursor_pos`), and `util_check_cursor` detects movement like C. The cursor *bitmap* is not drawn — C loads it from the engine executable's PE resources (`cursor.c` parses ai5.exe's group_cursor/icon) — and `cursor_set_pos` sets a logical position instead of warping the OS pointer | The port has no hardware cursor or ai5.exe resources; the browser shows its own pointer over the canvas |
+| 22 | Animation draws land in the framebuffer as streams execute, but the host renders only at the end of a run (`run_script` returns one framebuffer). Progressive per-frame presentation is not wired | Phase 1 gets the engine running and drawing; frame-by-frame interleave is a `yuno-web` change (phase 2) |
+| 23 | `yuno_anim` function 20 (`anim_set_offset`) scales only x by 8: `anim_set_offset(p1, p2*8, p3)`. y is passed through, not multiplied | Follows `yuno_anim` in `src/yuno.c`; an earlier note claiming `p3*8` was wrong |
+| 24 | Only the S4 animation type is ported (`anim_type = ANIM_S4`, `anim_draw_call_size = 33`). A8/A paths and the `anim_load_palette` hook are absent | YU-NO hits the `anim_set_game` default branch (S4); C's `anim_load_palette` is NULL for YU-NO, so the port always takes the draw-call path (`src/anim.c`) |
+| 25 | A statement-count cap (`DEFAULT_STEP_LIMIT`, 500M) stops runaway scripts with an error | C has no cap and would spin forever on a buggy script; animation waits are busy-waits, so the cap needs headroom (section 6) |
+| 26 | Animation pumping (`anim_execute`) is gated on the **real** clock, not `clock_ms` | C gates on `vm_get_ticks()` = `SDL_GetTicks()` (real time). Waits push `clock_ms` into the virtual future (row 4), and a virtual-clock gate freezes the pumps for minutes while the script busy-waits on `util_anim_running` — the streams never reach HALTED and the run dies on the step cap. With the real-clock gate the streams complete and the waits end, as in C |
 
 ---
 
@@ -371,7 +379,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 0 | sys_set_font_size | STUB (font metrics not ported) |
 | 1 | sys_display_number | STUB (number drawing) |
 | 2 | classics_cursor | OK (functions 0-6: reload/unload/save_pos/set_pos/load/show/hide). Bitmap not drawn (no ai5.exe resources); position fed by host via set_cursor_pos |
-| 3 | yuno_anim | STUB (functions 0-3, 5, 6, 20). Function 4 is a warning in C |
+| 3 | yuno_anim | OK (functions 0-3, 5, 6, 20 ported from `yuno_anim` in `src/yuno.c` onto `anim.rs`; S4 only, which is what YU-NO uses). Function 4 only warns in C; kept as a stub trace |
 | 4 | yuno_savedata | OK for function 4 (read FLAG slot into var4). Others ERROR |
 | 5 | classics_audio | STUB (all listed functions) |
 | 7 | sys_file | OK for function 0 (DATA.ARC into file_data). Function 1 ERROR |
@@ -399,9 +407,9 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 11 | util_savedata_stash_name | OK |
 | 14 | util_get_time | ERROR (not ported) |
 | 15 | util_check_cursor | OK (movement detected; cursor position fed by host via set_cursor_pos) |
-| 17, 18 | save/restore animation | STUB (state-tracked no-op) |
-| 16 | util_delay | OK (virtual clock) |
-| 19, 22 | anim_save_running, anim_running | OK (nothing running) |
+| 17, 18 | save/restore animation | STUB (state-tracked no-op; restore cannot consume real per-stream flags yet) |
+| 16 | util_delay | OK (virtual clock; pumps `anim_execute` in `anim_frame_t` chunks while waiting) |
+| 19, 22 | anim_save_running, anim_running | OK (var16[18] reflects the animation engine; the save-side per-stream flag array is not stored) |
 | 26 | util_yume | ERROR (not ported) |
 | 200 | util_copy | STUB |
 | 201 | util_bgm_play | STUB |
@@ -425,7 +433,9 @@ input. START.MES reaches it and waits.
    the source (`src/text.c`, `gfx_text_draw_glyph`).
 3. **Graphics operations** (SYS 10, UTIL 5-21, 200). Port `gfx.c` copy, mask,
    fill, swap, and fade.
-4. **Audio and animation.** Out of scope until the title screen is interactive.
+4. **Audio.** Out of scope until the title screen is interactive. Animation is
+   ported (`anim.rs`, S4); the remaining work is progressive per-frame
+   presentation in `yuno-web` (section 7, row 22).
 5. **`rand()`.** If scripts depend on the sequence, port glibc `random_r`
    TYPE_3 (the `rand` used by the reference build).
 

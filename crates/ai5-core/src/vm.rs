@@ -12,6 +12,7 @@
 //! `STUB` in the trace and continue. Steps the port cannot honour return an
 //! error and stop the run. The trace is the record of which is which.
 
+use crate::anim::{AnimEngine, AnimError};
 use crate::font::{sjis_char2unicode, FontLibrary};
 use crate::gp8;
 use crate::graphics::GraphicsState;
@@ -35,8 +36,13 @@ pub const MAX_PARAMS: usize = 30;
 pub const STRING_PARAM_SIZE: usize = 64;
 /// Statement terminator for AI5/YU-NO (`VM_AI5.end_code`, `include/game.h`).
 pub const END_CODE: u8 = 0x00;
-/// Default cap on executed statements, so a looping script cannot hang the host.
-pub const DEFAULT_STEP_LIMIT: u64 = 50_000_000;
+/// Default cap on executed statements, so a looping script cannot hang the
+/// host. C has no such cap; this is a port-only safety valve. It must be
+/// generous because animation waits are busy-waits: the logo cutscene's
+/// `anim_running` poll alone burns ~50M statements over a ~2.7 s animation
+/// (the animation advances on the real clock, the poll spins as fast as the
+/// host runs statements).
+pub const DEFAULT_STEP_LIMIT: u64 = 500_000_000;
 /// Maximum nested call frames; a runaway script recursion fails cleanly
 /// instead of overflowing the native stack (divergence from C).
 pub const MAX_CALL_DEPTH: usize = 256;
@@ -122,6 +128,11 @@ enum CallFrame {
 
 fn err<T>(message: impl Into<String>) -> R<T> {
     Err(VmError { message: message.into(), parked: false })
+}
+
+/// Animation engine errors stop the run, as C's `VM_ERROR` does (`src/anim.c`).
+fn anim_err(e: AnimError) -> VmError {
+    VmError { message: e.message, parked: false }
 }
 
 /// The control-flow error that parks the VM. Never traced as `ERROR:`.
@@ -292,6 +303,10 @@ pub struct Vm {
     pub graphics: GraphicsState,
     /// Glyph rasterizer state (`gfx.text` font side: `cur_font`, caches).
     pub fonts: FontLibrary,
+    /// Animation streams (`streams[]`, `src/anim.c`). C keeps these as
+    /// file-scope globals; the VM owns them and pumps them from its statement
+    /// loop and wait paths.
+    pub anim: AnimEngine,
     ip: Pointer,
     stack: Vec<u32>,
     scope: u32,
@@ -362,6 +377,7 @@ impl Vm {
             mem,
             graphics: GraphicsState::default(),
             fonts: FontLibrary::new(),
+            anim: AnimEngine::new(),
             ip: Pointer::default(),
             stack: Vec::with_capacity(VM_STACK_SIZE),
             scope: 0,
@@ -549,6 +565,22 @@ impl Vm {
 
     fn warn(&mut self, msg: impl Into<String>) {
         self.trace.push(format!("WARNING: {}", msg.into()));
+    }
+
+    /// `anim_execute` (`src/anim.c`): advance the animation streams. C calls
+    /// this from `vm_peek`, which `vm_exec` runs after every statement and
+    /// the spin loops (`vm_delay`, `sys_wait`, palette fades) run between
+    /// frames; the port pumps it at the same points. Gated by
+    /// FLAG_ANIM_ENABLE and the `anim_frame_t` period.
+    ///
+    /// C gates on `vm_get_ticks()`, which is `SDL_GetTicks()` — real time.
+    /// The port passes the real clock, not `clock_ms`: waits push `clock_ms`
+    /// into the virtual future (divergence 4), and a virtual-clock gate would
+    /// freeze the pumps until real time caught up — minutes later — while the
+    /// script busy-waits on `util_anim_running` (docs §7).
+    fn anim_execute(&mut self) {
+        let t = (self.now_ms)();
+        self.anim.execute(&self.mem, &mut self.graphics, t);
     }
 
     // ---- file loading (vm.c: vm_load_file, vm_load_data_file, vm_load_mes) ----
@@ -910,6 +942,9 @@ impl Vm {
             if !self.exec_statement()? {
                 break;
             }
+            // C: `vm_exec` calls `vm_peek()` (which runs `anim_execute`)
+            // after every statement (`src/vm.c`).
+            self.anim_execute();
         }
         Ok(())
     }
@@ -1613,11 +1648,69 @@ impl Vm {
                 }
                 f => err(format!("System.Cursor.function[{}] not implemented", f)),
             },
-            YunoSys::Anim => match self.expr_param(p, 0)? {
-                4 => Ok("STUB: anim function 4 (C only warns)"),
-                0..=3 | 5 | 6 | 20 => Ok("STUB: animation not ported"),
-                f => err(format!("System.Anim.function[{}] not implemented", f)),
-            },
+            // `yuno_anim` (`src/yuno.c`): 0 init_stream(slot, stream), 1
+            // start(slot), 2 stop(slot), 3 halt(slot), 4 warns, 5 stop_all,
+            // 6 halt_all, 20 set_offset(slot, p2 * 8, p3) — note C scales
+            // only x by 8.
+            YunoSys::Anim => {
+                let f = self.expr_param(p, 0)?;
+                match f {
+                    0 => {
+                        let slot = self.expr_param(p, 1)?;
+                        let stream = self.expr_param(p, 2)?;
+                        // C reads `mem_get_sysvar32(mes_sysvar32_data_offset)`
+                        // inside anim_init_stream; the data lives at
+                        // file_data + data_offset.
+                        let base = self
+                            .mem
+                            .sys32(sys32::DATA_OFFSET as i64)
+                            .unwrap_or(0);
+                        // C: `memory.file_data + off` — 32-bit pointer arithmetic.
+                        self.anim
+                            .init_stream(
+                                slot,
+                                stream,
+                                (FILE_DATA_OFF as u32).wrapping_add(base),
+                                &self.mem,
+                            )
+                            .map_err(anim_err)?;
+                        Ok("OK")
+                    }
+                    1 => {
+                        let slot = self.expr_param(p, 1)?;
+                        self.anim.start(slot).map_err(anim_err)?;
+                        Ok("OK (started)")
+                    }
+                    2 => {
+                        let slot = self.expr_param(p, 1)?;
+                        self.anim.stop(slot).map_err(anim_err)?;
+                        Ok("OK (stopping)")
+                    }
+                    3 => {
+                        let slot = self.expr_param(p, 1)?;
+                        self.anim.halt(slot).map_err(anim_err)?;
+                        Ok("OK (halted)")
+                    }
+                    // C only warns for function 4.
+                    4 => Ok("STUB: anim function 4 (C only warns)"),
+                    5 => {
+                        self.anim.stop_all();
+                        Ok("OK (all stopping)")
+                    }
+                    6 => {
+                        self.anim.halt_all();
+                        Ok("OK (all halted)")
+                    }
+                    20 => {
+                        let slot = self.expr_param(p, 1)?;
+                        let x = self.expr_param(p, 2)?.wrapping_mul(8);
+                        let y = self.expr_param(p, 3)?;
+                        self.anim.set_offset(slot, x, y).map_err(anim_err)?;
+                        Ok("OK (offset set)")
+                    }
+                    f => err(format!("System.Anim.function[{}] not implemented", f)),
+                }
+            }
             YunoSys::Savedata => match self.expr_param(p, 0)? {
                 2 => self.savedata_load(p),
                 4 => self.savedata_read_var4(p),
@@ -1683,7 +1776,20 @@ impl Vm {
                     self.park(ParkReason::WaitKey);
                     park_err(ParkReason::WaitKey)
                 } else {
-                    self.clock_ms = self.clock_ms.wrapping_add((timed / 4) * 15);
+                    // C (sys.c:398): spins `vm_peek` in 8 ms chunks until the
+                    // target; the port steps the virtual clock in
+                    // `anim_frame_t` chunks and runs `anim_execute` per
+                    // chunk (no real-time wait, divergence §7). C also
+                    // breaks on SHIFT, which the port ignores here.
+                    let target = self.clock_ms.wrapping_add((timed / 4).wrapping_mul(15));
+                    while self.clock_ms < target {
+                        let step = self
+                            .anim
+                            .anim_frame_t
+                            .min(target - self.clock_ms);
+                        self.clock_ms += step;
+                        self.anim_execute();
+                    }
                     Ok("OK (virtual clock)")
                 }
             }
@@ -1936,6 +2042,10 @@ impl Vm {
             if real_ms.wrapping_sub(start) >= ms {
                 break;
             }
+            // C pumps `vm_peek` (and so `anim_execute`) once per fade frame
+            // (`FADE_FRAME_TIME`, src/gfx.c); the animation's own frame gate
+            // keeps the port's pump at the same rate.
+            self.anim_execute();
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::yield_now();
         }
@@ -2196,11 +2306,28 @@ impl Vm {
                 self.mem.set_var32(16, self.clock_ms).ok_or_else(oob_err)?;
                 Ok("OK")
             }
+            // C (`util_delay`, `src/yuno.c`) spins `vm_peek` +
+            // `vm_timer_tick` in <=15 ms chunks, so animations advance while
+            // the wait runs. The port steps the virtual clock in
+            // `anim_frame_t` chunks and runs `anim_execute` per chunk instead
+            // of sleeping; the total advance is unchanged (divergence: no
+            // real-time wait).
             YunoUtil::Delay => {
                 let ticks = self.expr_param(p, 1)?;
-                self.clock_ms = self.clock_ms.wrapping_add(ticks.wrapping_mul(15));
+                let target = self.clock_ms.wrapping_add(ticks.wrapping_mul(15));
+                while self.clock_ms < target {
+                    let step = self
+                        .anim
+                        .anim_frame_t
+                        .min(target - self.clock_ms);
+                    self.clock_ms += step;
+                    self.anim_execute();
+                }
                 Ok("OK (virtual clock)")
             }
+            // C (`util_wait_until`, `src/yuno.c`) is a do-while: it runs
+            // `vm_peek` once even when the stop time has passed, then steps
+            // 16 ms at a time. Same port adaptation as `util_delay`.
             YunoUtil::WaitUntil | YunoUtil::WaitUntil2 => {
                 if util == YunoUtil::WaitUntil
                     && (self.procedures[110].is_none() || self.procedures[111].is_none())
@@ -2208,7 +2335,15 @@ impl Vm {
                     return err("procedures 110-111 not defined in Util.wait_until");
                 }
                 let stop = self.expr_param(p, 1)?;
-                self.clock_ms = self.clock_ms.max(stop);
+                self.anim_execute();
+                while self.clock_ms < stop {
+                    let step = self
+                        .anim
+                        .anim_frame_t
+                        .min(stop - self.clock_ms);
+                    self.clock_ms += step;
+                    self.anim_execute();
+                }
                 Ok("OK (virtual clock)")
             }
             YunoUtil::SavedataStashName => {
@@ -2220,10 +2355,23 @@ impl Vm {
                 self.stashed_mes_name = Some(name);
                 Ok("OK")
             }
-            YunoUtil::BgmIsPlaying | YunoUtil::SeIsPlaying | YunoUtil::AnimRunning
-            | YunoUtil::AnimSaveRunning => {
+            YunoUtil::BgmIsPlaying | YunoUtil::SeIsPlaying => {
                 self.mem.set_var16(18, 0).ok_or_else(oob_err)?;
                 Ok("OK (nothing playing)")
+            }
+            // C `util_anim_save_running` (`src/yuno.c`): reports whether
+            // streams 0-9 are running in var16[18]; the per-stream flags it
+            // also stores feed Util.restore_animation, which is not ported.
+            YunoUtil::AnimSaveRunning => {
+                let running = (0..10).any(|i| self.anim.stream_running(i));
+                self.mem.set_var16(18, running as u16).ok_or_else(oob_err)?;
+                Ok("OK")
+            }
+            // C `util_anim_running`: var16[18] = anim_running().
+            YunoUtil::AnimRunning => {
+                let running = self.anim.running();
+                self.mem.set_var16(18, running as u16).ok_or_else(oob_err)?;
+                Ok("OK")
             }
             YunoUtil::BgmIsFading => {
                 self.mem.set_var32(13, 0).ok_or_else(oob_err)?;
@@ -2813,6 +2961,86 @@ mod tests {
             "STUB: animation save not ported"
         );
         assert!(vm.run_util(YunoUtil::RestoreAnimation, &p).is_ok());
+    }
+
+    /// A minimal S4 animation file at `file_data + 0x20000` with
+    /// `sysvar32[data_offset]` pointing at it: 1 stream, one COPY draw call
+    /// (op 0x14: surface 0 -> surface 0), bytecode that issues the call then
+    /// NOOPs forever (so the stream never halts, whatever the pump count).
+    fn put_anim_file(vm: &mut Vm) {
+        vm.mem.set_sys32(2, 0x20000).unwrap();
+        let base = (FILE_DATA_OFF + 0x20000) as i64;
+        vm.mem.put8(base, 1).unwrap(); // nr_streams
+        vm.mem.put16(base + 1, 40).unwrap(); // stream 0 bytecode offset
+        let mut call = [0u8; 33];
+        call[0] = 0x14; // COPY
+        call[4] = 7; // w = (7+1)*8 = 64
+        call[5] = 0x1f; // h = 31 + 1 = 32
+        call[7] = 12; // dst.x = 96
+        call[8] = 0x64; // dst.y = 100
+        vm.mem.slice_mut(base + 3, 33).unwrap().copy_from_slice(&call);
+        vm.mem.slice_mut(base + 40, 2).unwrap().copy_from_slice(&[20, 0x00]);
+    }
+
+    // SYS 3 (0, 0, 0) init_stream(slot 0, stream 0) + SYS 3 (1, 0) start.
+    // The stub is gone: the trace shows OK and the stream is running.
+    #[test]
+    fn anim_sys3_init_and_start() {
+        let code: Vec<u8> = vec![
+            0x0d, 0x03, 0xff, // SYS 3
+            0x02, 0x00, 0xff, // param: function 0 (init_stream)
+            0x02, 0x00, 0xff, // param: slot 0
+            0x02, 0x00, 0xff, // param: stream 0
+            0x00, // params end
+            0x0d, 0x03, 0xff, // SYS 3
+            0x02, 0x01, 0xff, // param: function 1 (start)
+            0x02, 0x00, 0xff, // param: slot 0
+            0x00, // params end
+            0x00, // END
+        ];
+        let mut vm = vm_with(&[("T.MES", code)]);
+        put_anim_file(&mut vm);
+        vm.run_mes("T.MES").unwrap();
+        let trace = vm.take_trace();
+        assert!(
+            !trace.iter().any(|l| l.contains("STUB: animation")),
+            "animation still stubbed: {:?}",
+            trace
+        );
+        assert!(trace.iter().any(|l| l.contains("SYS 3 (yuno_anim)")));
+        assert_eq!(
+            vm.anim.get_state(0).unwrap(),
+            crate::anim::AnimState::Running
+        );
+    }
+
+    // C `util_anim_running`/`util_anim_save_running` (`src/yuno.c`):
+    // var16[18] reports whether animation streams are running.
+    #[test]
+    fn util_anim_running_reports_stream_state() {
+        let mut vm = vm_with(&[]);
+        put_anim_file(&mut vm);
+        let init = ParamList {
+            params: vec![
+                VmParam::Expr(0),
+                VmParam::Expr(0),
+                VmParam::Expr(0),
+            ],
+        };
+        vm.run_sys(YunoSys::Anim, &init).unwrap();
+        let start = ParamList {
+            params: vec![VmParam::Expr(1), VmParam::Expr(0)],
+        };
+        vm.run_sys(YunoSys::Anim, &start).unwrap();
+        let p = ParamList { params: vec![] };
+        vm.run_util(YunoUtil::AnimRunning, &p).unwrap();
+        assert_eq!(var16(&vm, 18), 1);
+        vm.run_util(YunoUtil::AnimSaveRunning, &p).unwrap();
+        assert_eq!(var16(&vm, 18), 1);
+        let halt_all = ParamList { params: vec![VmParam::Expr(6)] };
+        vm.run_sys(YunoSys::Anim, &halt_all).unwrap();
+        vm.run_util(YunoUtil::AnimRunning, &p).unwrap();
+        assert_eq!(var16(&vm, 18), 0);
     }
 
     #[test]

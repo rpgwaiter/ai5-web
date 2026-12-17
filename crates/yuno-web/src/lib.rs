@@ -115,12 +115,19 @@ pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
     let files = WebFiles { mes_archive: archive.to_ascii_uppercase() };
     let mut vm = Vm::new(Box::new(files));
     // std::time::Instant panics on wasm32-unknown-unknown; drive the VM clock
-    // from the page clock instead (monotonic, like SDL_GetTicks).
-    vm.now_ms = Box::new(|| {
+    // from the page clock instead (monotonic, like SDL_GetTicks). The engine
+    // runs in a Web Worker, where `web_sys::window()` is `None` (the global is
+    // a WorkerGlobalScope, not a Window), so the fallback must still advance:
+    // a bare `Date::now() as u32` saturates to `u32::MAX` and freezes the
+    // clock, which hangs the real-time palette waits — on wasm32 they spin on
+    // the clock with no step budget (`vm.rs` classics_palette crossfade). Measure
+    // from `clock_base` so the fallback starts near zero and ticks in ms.
+    let clock_base = js_sys::Date::now() as u64;
+    vm.now_ms = Box::new(move || {
         web_sys::window()
             .and_then(|w| w.performance())
             .map(|p| p.now() as u32)
-            .unwrap_or_else(|| js_sys::Date::now() as u32)
+            .unwrap_or_else(|| ((js_sys::Date::now() as u64).wrapping_sub(clock_base)) as u32)
     });
     // Attach the registered font faces, if the frontend provided them.
     FONT_SMALL.with(|f| {

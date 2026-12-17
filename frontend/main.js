@@ -279,6 +279,14 @@ async function runTitleScript() {
     await registerCachedFile(variant.mes, 'MES.ARC');
     await registerCachedFile(variant.data, 'DATA.ARC');
     await registerCachedFile(variant.bg, 'BG.ARC');
+    // FLAG00 (save data) is optional. When present, the title screen shows
+    // the full menu (resume/erase/copy/rename) over the sunset backdrop;
+    // without it the game boots "fresh" (reduced menu). A missing save warns.
+    try {
+      await registerCachedFile('FLAG00');
+    } catch {
+      downloader.log('FLAG00 not cached — booting without save data');
+    }
     await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;

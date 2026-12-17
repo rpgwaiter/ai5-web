@@ -1,7 +1,13 @@
 // YU-NO Web Engine frontend entry point.
-// Loads the wasm-bindgen glue for the Rust engine, draws its framebuffer to
-// the canvas, feeds cached game files into the engine, and renders the syscall
-// trace debug window.
+//
+// The wasm engine runs in a Web Worker (engine_worker.js), not on the main
+// thread. Long runs — the title intro in particular — execute there, so the
+// page never freezes (no "unresponsive page" dialogs) and key presses are
+// relayed to the engine immediately instead of being lost while the intro hoged
+// the thread. This file draws the engine's framebuffer to the canvas, feeds
+// cached game files into the engine, and renders the syscall trace debug
+// window; all engine calls go through `callEngine` (a promise-based RPC to the
+// worker).
 
 import { GameFileDownloader } from './downloader.js';
 
@@ -15,11 +21,41 @@ const traceEl = document.getElementById('syscall-trace');
 const traceCountEl = document.getElementById('syscall-count');
 const downloader = new GameFileDownloader();
 
-// Engine exports, filled in by loadEngine().
-let engine = null;
+// ------------------------------------------------------------- engine worker
+
+let worker = null;          // the engine Worker (null until loadEngine)
+let rpcId = 0;              // increments per RPC so responses can be matched
+const pending = new Map();  // rpc id -> { resolve, reject }
+
+// Engine state mirrored on the main thread, refreshed after each run/press.
+// Gating input on `engineParked` synchronously avoids a worker round-trip per
+// key press (and lets us log *why* a press was dropped).
+let engineParked = false;
+let engineStatus = 'not started';
+let engineParkReason = null;
+
+// Call an engine function in the worker and await its result. `args` is an
+// array; `transfer` (optional) lists ArrayBuffers to move rather than copy —
+// used for the multi-megabyte game archives so the main thread doesn't stall.
+function callEngine(fn, args, transfer) {
+  return new Promise((resolve, reject) => {
+    const id = ++rpcId;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, fn, args }, transfer || []);
+  });
+}
+
+// Pull the worker's current status/park state into the mirrored variables.
+async function refreshEngineState() {
+  if (!worker) return;
+  engineStatus = await callEngine('last_run_status', []);
+  engineParked = await callEngine('is_parked', []);
+  engineParkReason = await callEngine('park_reason', []);
+}
 
 // Draw the engine framebuffer to the canvas. `pixels` is a byte array of
-// little-endian BGRA u32 values (as returned by run_script), 4 bytes per pixel.
+// little-endian BGRA u32 values (as returned by run_script/tick), 4 bytes per
+// pixel.
 function drawFramebuffer(pixels) {
   const ctx = canvas.getContext('2d');
   const image = ctx.createImageData(canvas.width, canvas.height);
@@ -53,33 +89,64 @@ const KEY_CODES = {
   Tab: 15,
 };
 
+// Engine input code names, for readable input logging. Index = ai5_core code.
+const CODE_NAMES = [
+  'ACTIVATE', 'CANCEL', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'SHIFT', 'CTRL',
+  null, 'SPACE', 'BACKSPACE', 'PAGE_UP', 'PAGE_DOWN', 'L', 'S', 'TAB',
+];
+
+function inputName(code) {
+  return CODE_NAMES[code] || `code ${code}`;
+}
+
+// Input-relay debug logging: written to the on-screen debug log *and* the
+// browser console, so the whole path (capture -> map -> gate -> relay -> tick)
+// is visible whether or not devtools are open.
+function logInput(message) {
+  downloader.log(`[input] ${message}`);
+}
+
 function updatePlayStatus() {
-  if (!engine) return;
-  const status = engine.last_run_status();
-  if (status === 'parked') {
+  if (engineStatus === 'parked') {
     gameStatus.textContent =
-      `Waiting for input (${engine.park_reason() || 'parked'}) — Enter/click=confirm, arrows=move, Esc/right-click=cancel`;
-  } else if (status === 'finished') {
+      `Waiting for input (${engineParkReason || 'parked'}) — Enter/click=confirm, arrows=move, Esc/right-click=cancel`;
+  } else if (engineStatus === 'finished') {
     gameStatus.textContent = 'Script finished — see the syscall trace below.';
-  } else if (status === 'not started') {
-    gameStatus.textContent = status;
+  } else if (engineStatus === 'not started') {
+    gameStatus.textContent = engineStatus;
   } else {
-    gameStatus.textContent = `Stopped: ${status}`;
+    gameStatus.textContent = `Stopped: ${engineStatus}`;
   }
 }
 
-// Feed one press to the parked VM, resume it, and redraw.
-function handleInput(code) {
-  if (!engine || !engine.is_parked()) return;
-  engine.push_input(code);
-  try {
-    const fb = engine.tick();
-    if (fb && fb.length) drawFramebuffer(fb);
-    updatePlayStatus();
-  } catch (err) {
-    gameStatus.textContent = `tick failed: ${err}`;
-    try { renderTrace(engine.take_syscall_trace()); } catch { /* engine absent */ }
+// Feed one press to the parked VM (in the worker), resume it, and redraw.
+function handleInput(code, keyName) {
+  const label = keyName ? `${keyName} → ${inputName(code)} (${code})`
+                        : `${inputName(code)} (${code})`;
+
+  if (!worker) {
+    logInput(`${label}: engine worker not loaded — ignored`);
+    return;
   }
+  if (!engineParked) {
+    logInput(`${label}: DROPPED — engine is not parked (last status: ${engineStatus})`);
+    return;
+  }
+  logInput(`${label}: RELAYED to engine (parked: ${engineParkReason || 'unknown'})`);
+
+  // `press` is atomic in the worker (push_input + tick), so rapid presses can't
+  // interleave a push between another press's push and tick.
+  callEngine('press', [code])
+    .then((fb) => {
+      if (fb && fb.length) drawFramebuffer(fb);
+      logInput(`${label}: engine consumed it and redrew`);
+      refreshEngineState().then(updatePlayStatus).catch(() => { /* status refresh is best-effort */ });
+    })
+    .catch((err) => {
+      logInput(`${label}: tick failed: ${err}`);
+      gameStatus.textContent = `tick failed: ${err}`;
+      callEngine('take_syscall_trace', []).then(renderTrace).catch(() => { /* engine absent */ });
+    });
 }
 
 // ------------------------------------------------------------- syscall trace
@@ -113,49 +180,56 @@ function clearTrace() {
 
 // ------------------------------------------------------------- script running
 
-// Pull a cached file from IndexedDB into the wasm file registry.
+// Pull a cached file from IndexedDB into the engine's file registry (in the
+// worker). The buffer is *transferred*, not copied: BG.ARC is ~23 MB and a
+// structured-clone copy on the main thread would stall the page.
 async function registerCachedFile(name) {
   const buffer = await downloader.getFile(name);
   if (!buffer) {
     throw new Error(`${name} is not cached yet — download files first`);
   }
-  engine.register_file(name, new Uint8Array(buffer));
-  downloader.log(`Registered ${name} (${buffer.byteLength} bytes) with the engine`);
+  const size = buffer.byteLength;
+  await callEngine('register_file', [name, new Uint8Array(buffer)], [buffer]);
+  downloader.log(`Registered ${name} (${size} bytes) with the engine`);
 }
 
 // Load a font face (OFL-licensed, served from /fonts/) into the engine.
-async function registerFont(path, register) {
+async function registerFont(path, fn) {
   const resp = await fetch(path);
   if (!resp.ok) {
     throw new Error(`${path}: HTTP ${resp.status}`);
   }
-  register(new Uint8Array(await resp.arrayBuffer()));
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  await callEngine(fn, [bytes]);
   downloader.log(`Registered font ${path}`);
 }
 
 async function runTitleScript() {
-  if (!engine) {
+  if (!worker) {
     gameStatus.textContent = 'Engine not loaded yet';
     return;
   }
   runTitleBtn.disabled = true;
   try {
+    gameStatus.textContent = 'Registering game files…';
     await registerCachedFile('MES.ARC');
     await registerCachedFile('DATA.ARC');
     await registerCachedFile('BG.ARC');
-    await registerFont('/fonts/DotGothic16-Regular.ttf', engine.register_font_small);
-    await registerFont('/fonts/Kosugi-Regular.ttf', engine.register_font_large);
-    const pixels = engine.run_script('MES.ARC', 'START.MES');
-    if (pixels && pixels.length) {
-      drawFramebuffer(pixels);
-    }
+    await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
+    await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
+    gameStatus.textContent = 'Running title script… (in the engine worker — the page stays responsive)';
+    logInput('starting title script run (START.MES) in the engine worker');
+    const pixels = await callEngine('run_script', ['MES.ARC', 'START.MES']);
+    if (pixels && pixels.length) drawFramebuffer(pixels);
+    await refreshEngineState();
     updatePlayStatus();
-    renderTrace(engine.take_syscall_trace());
+    renderTrace(await callEngine('take_syscall_trace', []));
+    logInput('title script run finished; engine state refreshed');
   } catch (err) {
     gameStatus.textContent = `run_script failed: ${err}`;
     downloader.log(`run_script error: ${err}`);
     // Still show whatever trace the VM produced before failing.
-    try { renderTrace(engine.take_syscall_trace()); } catch { /* engine absent */ }
+    try { renderTrace(await callEngine('take_syscall_trace', [])); } catch { /* engine absent */ }
   } finally {
     runTitleBtn.disabled = false;
   }
@@ -163,25 +237,42 @@ async function runTitleScript() {
 
 // ------------------------------------------------------------- engine loading
 
+// Start the engine worker and wait until it has instantiated the wasm.
 async function loadEngine() {
-  const mod = await import('/wasm/yuno_web.js');
-  await mod.default('/wasm/yuno_web_bg.wasm');
-  engine = {
-    register_file: mod.register_file,
-    unregister_file: mod.unregister_file,
-    registered_files: mod.registered_files,
-    register_font_small: mod.register_font_small,
-    register_font_large: mod.register_font_large,
-    run_script: mod.run_script,
-    take_syscall_trace: mod.take_syscall_trace,
-    // Play loop: the parked VM consumes these to accept input and resume.
-    push_input: mod.push_input,
-    is_parked: mod.is_parked,
-    park_reason: mod.park_reason,
-    tick: mod.tick,
-    last_run_status: mod.last_run_status,
+  worker = new Worker(new URL('./engine_worker.js', import.meta.url), { type: 'module' });
+
+  let readyResolve, errorReject;
+  const ready = new Promise((resolve, reject) => {
+    readyResolve = resolve;
+    errorReject = reject;
+  });
+
+  worker.onmessage = (ev) => {
+    const data = ev.data;
+    if (data.type === 'ready') {
+      readyResolve(data.framebuffer_size);
+      return;
+    }
+    if (data.type === 'error') {
+      errorReject(new Error(data.message));
+      return;
+    }
+    const p = pending.get(data.id);
+    if (!p) return; // stale or unknown response
+    pending.delete(data.id);
+    if (data.error) p.reject(new Error(data.error));
+    else p.resolve(data.result);
   };
-  downloader.log(`WASM engine loaded (framebuffer: ${mod.get_framebuffer_size()} bytes)`);
+  worker.onerror = (e) => errorReject(new Error(e.message || 'engine worker error'));
+
+  // Wait for instantiation, with a timeout so a hung load surfaces instead of
+  // blocking the page forever.
+  const framebufferSize = await Promise.race([
+    ready,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('engine worker did not become ready (timeout)')), 20000)),
+  ]);
+  downloader.log(`WASM engine loaded in worker (framebuffer: ${framebufferSize} bytes)`);
 }
 
 // Keep the primary "Download all" button in sync with aggregate download state.
@@ -210,11 +301,13 @@ async function main() {
     if (ev.repeat) return;
     const code = KEY_CODES[ev.code];
     if (code === undefined) return;
-    if (engine && engine.is_parked()) ev.preventDefault();
-    handleInput(code);
+    // Only swallow the key when the engine can actually act on it.
+    if (engineParked) ev.preventDefault();
+    handleInput(code, ev.code);
   });
   // C's mouse_event (input.c): left button -> ACTIVATE, right button -> CANCEL.
-  canvas.addEventListener('click', (ev) => handleInput(ev.button === 2 ? 1 : 0));
+  canvas.addEventListener('click', (ev) => handleInput(ev.button === 2 ? 1 : 0,
+    ev.button === 2 ? 'right-click' : 'left-click'));
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
   try {

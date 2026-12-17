@@ -1,0 +1,67 @@
+// Engine worker: runs the wasm engine off the main thread.
+//
+// The title intro (and any long script run) executes *here*, so the page's
+// main thread never blocks: no "unresponsive page" dialogs, and key presses
+// are relayed to the engine immediately instead of being lost while the intro
+// hogged the thread. The main thread talks to this worker with a tiny
+// request/response protocol (see `callEngine` in main.js):
+//
+//   main -> worker:  { id, fn, args }
+//   worker -> main:  { id, result }   or   { id, error }
+//
+// While the wasm is still loading the worker sends a control message instead
+// of an id: { type: 'ready', framebuffer_size } on success, or
+// { type: 'error', message } if instantiation fails.
+//
+// `press` is a composite op: it queues a key and resumes the VM in one atomic
+// step, so rapid key presses cannot interleave a push between another press's
+// push and its tick.
+
+import('/wasm/yuno_web.js').then(async (mod) => {
+    await mod.default('/wasm/yuno_web_bg.wasm');
+    console.log('[engine-worker] wasm engine instantiated');
+
+    // One engine call. `press` = push_input(code) + tick(), atomically.
+    const call = (fn, args) => {
+        if (fn === 'press') {
+            // Log the exact moment the engine takes a key, so the relay path
+            // is visible even apart from the main-thread logging.
+            console.log(`[engine-worker] relaying input code ${args[0]} to the VM (push_input + tick)`);
+            mod.push_input(args[0]);
+            return mod.tick();
+        }
+        switch (fn) {
+            case 'register_file':        return mod.register_file(args[0], args[1]);
+            case 'register_font_small':  return mod.register_font_small(args[0]);
+            case 'register_font_large':  return mod.register_font_large(args[0]);
+            case 'run_script':           return mod.run_script(args[0], args[1]);
+            case 'take_syscall_trace':   return mod.take_syscall_trace();
+            case 'get_framebuffer_size': return mod.get_framebuffer_size();
+            case 'push_input':           return mod.push_input(args[0]);
+            case 'is_parked':            return mod.is_parked();
+            case 'park_reason':          return mod.park_reason();
+            case 'last_run_status':      return mod.last_run_status();
+            case 'tick':                 return mod.tick();
+            default:
+                throw new Error(`unknown engine call: ${fn}`);
+        }
+    };
+
+    self.onmessage = (ev) => {
+        const { id, fn, args } = ev.data;
+        try {
+            const result = call(fn, args);
+            self.postMessage({ id, result });
+        } catch (e) {
+            // wasm-bindgen surfaces a Rust `Err` as a thrown exception; report
+            // it back so the page can show the VM's stop reason.
+            console.error(`[engine-worker] ${fn} failed: ${e}`);
+            self.postMessage({ id, error: String(e) });
+        }
+    };
+
+    self.postMessage({ type: 'ready', framebuffer_size: mod.get_framebuffer_size() });
+}).catch((e) => {
+    console.error('[engine-worker] failed to load wasm:', e);
+    self.postMessage({ type: 'error', message: String(e) });
+});

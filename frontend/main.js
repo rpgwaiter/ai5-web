@@ -19,6 +19,7 @@ const runTitleBtn = document.getElementById('run-title-btn');
 const clearTraceBtn = document.getElementById('clear-trace-btn');
 const traceEl = document.getElementById('syscall-trace');
 const traceCountEl = document.getElementById('syscall-count');
+const engineBusyEl = document.getElementById('engine-busy');
 const downloader = new GameFileDownloader();
 
 // ------------------------------------------------------------- engine worker
@@ -26,6 +27,13 @@ const downloader = new GameFileDownloader();
 let worker = null;          // the engine Worker (null until loadEngine)
 let rpcId = 0;              // increments per RPC so responses can be matched
 const pending = new Map();  // rpc id -> { resolve, reject }
+
+// Long engine operations get a pulsing "engine busy" indicator on the page:
+// input presses that resume the VM (which can take seconds when the menu
+// action crossfades palettes or runs a scene) and the title script run. Quick
+// status RPCs don't count, so the indicator doesn't flicker on every refresh.
+const SLOW_FNS = new Set(['press', 'run_script']);
+let engineBusy = 0;         // slow operations in flight
 
 // Engine state mirrored on the main thread, refreshed after each run/press.
 // Gating input on `engineParked` synchronously avoids a worker round-trip per
@@ -38,11 +46,37 @@ let engineParkReason = null;
 // array; `transfer` (optional) lists ArrayBuffers to move rather than copy —
 // used for the multi-megabyte game archives so the main thread doesn't stall.
 function callEngine(fn, args, transfer) {
+  const slow = SLOW_FNS.has(fn);
+  if (slow) {
+    engineBusy++;
+    updateBusyIndicator();
+  }
   return new Promise((resolve, reject) => {
     const id = ++rpcId;
     pending.set(id, { resolve, reject });
     worker.postMessage({ id, fn, args }, transfer || []);
+  }).finally(() => {
+    if (slow) {
+      engineBusy--;
+      updateBusyIndicator();
+    }
   });
+}
+
+// Show/hide the pulsing engine-busy indicator below the canvas. While slow
+// operations are in flight the presses pile up in the worker's queue with no
+// visible feedback; the indicator makes that period visible and disappears
+// when the worker catches up.
+function updateBusyIndicator() {
+  if (!engineBusyEl) return;
+  if (engineBusy > 0) {
+    engineBusyEl.hidden = false;
+    engineBusyEl.textContent = engineBusy > 1
+      ? `Engine busy — ${engineBusy} operations in flight…`
+      : 'Engine busy — processing…';
+  } else {
+    engineBusyEl.hidden = true;
+  }
 }
 
 // Pull the worker's current status/park state into the mirrored variables.

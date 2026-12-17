@@ -41,6 +41,8 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'is_parked':            return mod.is_parked();
             case 'park_reason':          return mod.park_reason();
             case 'last_run_status':      return mod.last_run_status();
+            case 'set_cursor_pos':       return mod.set_cursor_pos(args[0], args[1]);
+            case 'get_game_state':       return mod.get_game_state();
             case 'tick':                 return mod.tick();
             default:
                 throw new Error(`unknown engine call: ${fn}`);

@@ -20,6 +20,7 @@ const clearTraceBtn = document.getElementById('clear-trace-btn');
 const traceEl = document.getElementById('syscall-trace');
 const traceCountEl = document.getElementById('syscall-count');
 const engineBusyEl = document.getElementById('engine-busy');
+const gameHudEl = document.getElementById('game-hud');
 const downloader = new GameFileDownloader();
 
 // ------------------------------------------------------------- engine worker
@@ -85,6 +86,18 @@ async function refreshEngineState() {
   engineStatus = await callEngine('last_run_status', []);
   engineParked = await callEngine('is_parked', []);
   engineParkReason = await callEngine('park_reason', []);
+}
+
+// Pull the engine's current game state (script, ip, park/menu state, cursor,
+// registered files) into the HUD strip below the canvas. The HUD has a fixed
+// height, so updating it never reflows the page.
+async function refreshGameHud() {
+  if (!gameHudEl || !worker) return;
+  try {
+    gameHudEl.textContent = await callEngine('get_game_state', []);
+  } catch (err) {
+    gameHudEl.textContent = `game state error: ${err}`;
+  }
 }
 
 // Draw the engine framebuffer to the canvas. `pixels` is a byte array of
@@ -175,6 +188,7 @@ function handleInput(code, keyName) {
       if (fb && fb.length) drawFramebuffer(fb);
       logInput(`${label}: engine consumed it and redrew`);
       refreshEngineState().then(updatePlayStatus).catch(() => { /* status refresh is best-effort */ });
+      refreshGameHud();
     })
     .catch((err) => {
       logInput(`${label}: tick failed: ${err}`);
@@ -258,6 +272,7 @@ async function runTitleScript() {
     await refreshEngineState();
     updatePlayStatus();
     renderTrace(await callEngine('take_syscall_trace', []));
+    await refreshGameHud();
     logInput('title script run finished; engine state refreshed');
   } catch (err) {
     gameStatus.textContent = `run_script failed: ${err}`;
@@ -343,6 +358,24 @@ async function main() {
   canvas.addEventListener('click', (ev) => handleInput(ev.button === 2 ? 1 : 0,
     ev.button === 2 ? 'right-click' : 'left-click'));
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  // Feed the mouse position to the engine so mouse-driven menu logic
+  // (Util.check_cursor waits for the cursor to come to rest) sees real
+  // movement. C reads the hardware cursor; the port has none, so the browser's
+  // pointer position is relayed instead. The canvas is CSS-scaled (a 640x400
+  // buffer shown at 640x480), so map through getBoundingClientRect. Only send
+  // when the game-space position actually changes.
+  let lastCursorX = -1;
+  let lastCursorY = -1;
+  canvas.addEventListener('mousemove', (ev) => {
+    if (!worker) return;
+    const rect = canvas.getBoundingClientRect();
+    const gx = Math.floor((ev.clientX - rect.left) * canvas.width / rect.width);
+    const gy = Math.floor((ev.clientY - rect.top) * canvas.height / rect.height);
+    if (gx === lastCursorX && gy === lastCursorY) return;
+    lastCursorX = gx;
+    lastCursorY = gy;
+    callEngine('set_cursor_pos', [gx, gy]);
+  });
 
   try {
     await downloader.init();

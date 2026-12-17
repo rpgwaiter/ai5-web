@@ -70,6 +70,36 @@ pub fn registered_files() -> Vec<String> {
     FILES.with(|files| files.borrow().keys().cloned().collect())
 }
 
+/// Feed the mouse-cursor position (game coordinates) from a browser mouse
+/// event. C reads the hardware cursor instead; the port has none, so the host
+/// supplies it. No-op until a VM exists (before the first `run_script`).
+#[wasm_bindgen]
+pub fn set_cursor_pos(x: u32, y: u32) {
+    LAST_VM.with(|slot| {
+        if let Some(vm) = slot.borrow_mut().as_mut() {
+            vm.set_cursor_pos(x, y);
+        }
+    });
+}
+
+/// A snapshot of the current game state for the frontend HUD: instruction
+/// pointer, step/clock counts, park reason, call stack (which script is
+/// running), menu state, and mouse-cursor position — plus the registered
+/// game files.
+#[wasm_bindgen]
+pub fn get_game_state() -> String {
+    let files = registered_files();
+    LAST_VM.with(|slot| match slot.borrow().as_ref() {
+        Some(vm) => {
+            let mut state = vm.debug_state();
+            state.push_str("\nfiles: ");
+            state.push_str(&files.join(", "));
+            state
+        }
+        None => "no game state yet — run the title script first".to_string(),
+    })
+}
+
 /// Read one entry from a registered archive, if both exist and parse.
 fn read_archive_entry(archive: &str, entry: &str, compression: Compression) -> Option<Vec<u8>> {
     let bytes = FILES.with(|files| files.borrow().get(&archive.to_ascii_uppercase()).cloned())?;

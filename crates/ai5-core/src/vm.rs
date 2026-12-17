@@ -1409,11 +1409,15 @@ impl Vm {
     /// The `menu_exec` input loop: one queued press consumed per iteration.
     /// Ends (Ok) when FLAG_MENU_RETURN or FLAG_RETURN is set; clears the
     /// in-loop guard there, since the trampoline can complete the loop without
-    /// re-entering `menu_exec`.
+    /// re-entering `menu_exec`. C also clears `menu_initialized` here
+    /// (`menu.c:121`) so the next `menu_define` restarts with a zeroed entry
+    /// table — without it, entries from a previous menu linger and the next
+    /// menu farcalls stale (now-overwritten) script addresses.
     fn menu_exec_body(&mut self) -> R<()> {
         loop {
             if self.flag_on(flag::MENU_RETURN) || self.flag_on(flag::RETURN) {
                 self.menu.in_loop = false;
+                self.menu.initialized = false;
                 return Ok(());
             }
             let Some(evt) = self.input.take_any() else {
@@ -2499,6 +2503,74 @@ mod tests {
         vm.push_input(crate::input::CANCEL);
         vm.tick().unwrap();
         assert!(vm.is_parked());
+    }
+
+    // Two menus in one script. C clears `menu_initialized` when the menu loop
+    // ends (`menu.c:121`), so the next `menu_define` restarts from a zeroed
+    // entry table. Without that reset, menu A's entries linger and the next
+    // menu farcalls a stale (overwritten) script address.
+    #[test]
+    fn menu_entries_do_not_linger_across_menus() {
+        let mut code = Vec::new();
+        let mut headers = Vec::new();
+        for p in 32u8..40 {
+            headers.push(code.len());
+            code.push(0x14); // DEF_PROC
+            code.push(p);
+            code.push(0xFF);
+            code.extend([0u8; 4]); // skip address, patched below
+            if p == 32 {
+                code.extend_from_slice(BODY32_SETS_MENU_RETURN);
+            } else if p == 38 {
+                code.extend_from_slice(BODY38_CLEARS_MENU_RETURN);
+            } else {
+                code.push(0x00); // END
+            }
+        }
+        let menu_start = code.len();
+        for (i, &h) in headers.iter().enumerate() {
+            let target: u32 = if i + 1 < headers.len() {
+                headers[i + 1] as u32
+            } else {
+                menu_start as u32
+            };
+            code[h + 3..h + 7].copy_from_slice(&target.to_le_bytes());
+        }
+
+        // menu A: defmenu 0, jump to its menu_exec
+        code.push(0x10); // DEF_MENU
+        code.push(0x02); // param: expression
+        code.push(0xf1);
+        code.push(0x00);
+        code.push(0x00); // menu_no = 0
+        code.push(0xff); // expression terminator
+        code.push(0x00); // param-list terminator
+        let menu_exec_a = code.len() + 4; // addr dword, then the 0x15
+        code.extend_from_slice(&(menu_exec_a as u32).to_le_bytes());
+        code.push(0x15); // MenuExec
+        code.extend([0x04, 0x00, 0xf1, 0x07, 0x00, 0xff, 0x00]); // SET_VAR16 0 = 7
+
+        // menu B: defmenu 1, jump to END (table only; no menu_exec needed)
+        code.push(0x10);
+        code.push(0x02);
+        code.push(0xf1);
+        code.push(0x01);
+        code.push(0x00); // menu_no = 1
+        code.push(0xff);
+        code.push(0x00);
+        let end_off = code.len() + 4; // addr dword, then END
+        code.extend_from_slice(&(end_off as u32).to_le_bytes());
+        code.push(0x00); // END
+
+        let mut vm = vm_with(&[("T.MES", code)]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked, "menu A must wait");
+        vm.push_input(crate::input::ACTIVATE);
+        vm.tick().unwrap();
+
+        // Menu B's defmenu reset the table: only its own entry survives.
+        assert_eq!(vm.mem.get32((MENU_ADDR_OFF + 4) as i64).unwrap(), 0);
+        assert_ne!(vm.mem.get32(MENU_ADDR_OFF as i64).unwrap(), 0);
+        assert_eq!(vm.mem.get32(MENU_NUM_OFF as i64).unwrap(), 1);
     }
 
     #[test]

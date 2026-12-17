@@ -1387,8 +1387,8 @@ impl Vm {
     /// Divergence: C spins here with `vm_delay(16)` until input arrives; the
     /// port parks on an empty input queue instead (the host resumes with
     /// `tick`). `input_wait_until_up` after each dispatch is a no-op.
-    /// Procedure 39 is required but never called; C calls it every iteration
-    /// (`menu.c:96`) — see docs/mes-format.md section 7.
+    /// Procedure 39 ("update menu") runs once per loop pass; C calls it every
+    /// frame including the idle `vm_delay` branch (`menu.c:96`).
     fn menu_exec(&mut self) -> R<()> {
         for i in 32u32..40 {
             if self.procedures[i as usize].is_none() {
@@ -1420,6 +1420,10 @@ impl Vm {
                 self.menu.initialized = false;
                 return Ok(());
             }
+            // C: vm_call_procedure(39) ("update menu") at the top of every
+            // iteration (`menu.c:96`). The park model has no idle frames, so
+            // this runs once per loop pass instead of once per frame.
+            self.menu_call_procedure(39)?;
             let Some(evt) = self.input.take_any() else {
                 self.park(ParkReason::Menu);
                 return park_err(ParkReason::Menu);
@@ -2417,6 +2421,11 @@ mod tests {
     /// so the loop waits instead of exiting at once; the rest are empty.
     /// After the menu: SET_VAR16 0 = 7, END.
     fn menu_script(body32: &[u8]) -> Vec<u8> {
+        menu_script_with(body32, &[0x00]) // proc 39: END
+    }
+
+    /// Like [`menu_script`], but proc 39 ("update menu") gets `body39`.
+    fn menu_script_with(body32: &[u8], body39: &[u8]) -> Vec<u8> {
         let mut code = Vec::new();
         let mut headers = Vec::new();
         for p in 32u8..40 {
@@ -2429,6 +2438,8 @@ mod tests {
                 code.extend_from_slice(body32);
             } else if p == 38 {
                 code.extend_from_slice(BODY38_CLEARS_MENU_RETURN);
+            } else if p == 39 {
+                code.extend_from_slice(body39);
             } else {
                 code.push(0x00); // END
             }
@@ -2474,6 +2485,18 @@ mod tests {
         assert!(e.parked, "got: {}", e.message);
         assert_eq!(vm.park_reason(), Some(ParkReason::Menu));
         assert!(vm.is_parked());
+    }
+
+    // Proc 39 ("update menu") sets var16[5] = 42. C calls it at the top of
+    // every menu_exec loop iteration (`menu.c:96`), before the input check —
+    // so it must have run by the time the loop first parks for input.
+    #[test]
+    fn menu_update_procedure_39_runs() {
+        // SET_VAR16 5 = 42; END
+        let body39: &[u8] = &[0x04, 0x05, 0xf1, 0x2a, 0x00, 0xff, 0x00, 0x00];
+        let mut vm = vm_with(&[("T.MES", menu_script_with(BODY32_SETS_MENU_RETURN, body39))]);
+        assert!(vm.run_mes("T.MES").unwrap_err().parked);
+        assert_eq!(var16(&vm, 5), 42, "proc 39 did not run before the first park");
     }
 
     #[test]

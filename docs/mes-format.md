@@ -22,7 +22,7 @@ disagree, the C wins and this document should be fixed.
 | Real START.MES | Runs palette, graphics, cursor, `def.mes` load, farcall, savedata read; reaches the menu and parks for input |
 | Rendering | Text cursor math is exact. Glyphs not drawn. CG blit is opaque and unverified |
 | Input | Ported: edge-triggered press queue; the VM parks at blocking points and resumes via `tick` (section 7) |
-| Menus | Ported: `menu_exec` (0x15) runs the loop, parks/resumes on the press queue |
+| Menus | Ported: `menu_exec` (0x15) runs the loop, parks/resumes on the press queue; proc 39 ("update menu") runs once per loop pass (`menu.c:96`) |
 | Audio, animation | Not ported. Stubbed or stopped (section 8) |
 | Parser (`mes.rs`) | Kept as an analysis tool only. Not used at runtime |
 
@@ -347,7 +347,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 9 | Opaque CG blit: index 0 is drawn, not treated as transparent | Transparency rule in `gfx_draw_cg` not checked yet |
 | 10 | Input is an edge-triggered press queue, not C's level-triggered `input_down`: each press is consumed by exactly one action; holding a key does not auto-repeat | The web host delivers discrete key-down events |
 | 11 | `menu_exec` dispatches presses in arrival order (FIFO); C re-checks ACTIVATE, then CANCEL, then the directions every frame | The queue has no frame priority |
-| 12 | Procedure 39 ("update menu") is required by `menu_exec` but never called. C calls `vm_call_procedure(39)` every loop iteration (`menu.c:96`), including the no-input `vm_delay` branch | The park model has no idle frames to drive updates; calling it only on presses would change game-script timing unverified. Revisit when menus are drawn |
+| 12 | Procedure 39 ("update menu") runs once per `menu_exec` loop pass (before each input check and after each dispatch). C calls `vm_call_procedure(39)` every loop iteration (`menu.c:96`), including the no-input `vm_delay` branch | The park model has no idle frames, so the periodic `vm_delay`-branch updates C gets while a key is held do not happen; one pass runs per host `tick` instead |
 | 13 | The virtual clock is synced to real time every statement (`exec_statement`: `clock_ms = max(clock_ms, elapsed)`) | C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `input.c`); spin loops like `util_check_cursor` must terminate |
 | 14 | Palette crossfade (SYS 9 fns 1/2) blocks in real time like C's `SDL_Delay` loop, but applies the target palette once at the end | No mid-fade frames: the wasm host renders per tick, not per engine frame |
 | 15 | Display hide/unhide (SYS 9 fns 3/4) render the framebuffer as opaque black while hidden | C clears the renderer and blocks updates (`gfx_display_hide`); the port has no renderer state |

@@ -313,6 +313,24 @@ pub struct Vm {
     /// `Util.check_cursor` timer state (start tick and wait length).
     check_cursor_start: u32,
     check_cursor_wait: u32,
+    /// Cursor position recorded when `Util.check_cursor` starts/restarts its
+    /// timer; the wait completes only while the cursor rests at this spot.
+    check_cursor_base_x: u16,
+    check_cursor_base_y: u16,
+    /// Current mouse-cursor position in game coordinates. C reads the hardware
+    /// cursor (`cursor_get_pos`); the port has none, so the host feeds it in
+    /// via [`Vm::set_cursor_pos`] from browser mouse events.
+    cursor_x: u16,
+    cursor_y: u16,
+    /// Position stashed by `System.Cursor.function[2]` (`sys_cursor_save_pos`).
+    cursor_saved_x: u16,
+    cursor_saved_y: u16,
+    /// `System.Cursor` loaded/visible state. C draws the cursor bitmap from the
+    /// engine executable's PE resources (`cursor.c`); the port has no executable,
+    /// so the state is tracked but nothing is drawn — the browser shows its own
+    /// pointer over the canvas.
+    cursor_loaded: bool,
+    cursor_visible: bool,
     /// Real-time clock source in ms (`SDL_GetTicks` in C). Injected because
     /// `std::time::Instant` panics on wasm32-unknown-unknown; the wasm host
     /// replaces it with `performance.now()`.
@@ -365,6 +383,14 @@ impl Vm {
             saved_anim: false,
             check_cursor_start: 0,
             check_cursor_wait: 0,
+            check_cursor_base_x: 0,
+            check_cursor_base_y: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_saved_x: 0,
+            cursor_saved_y: 0,
+            cursor_loaded: false,
+            cursor_visible: false,
             now_ms: default_now_ms(),
             rng_state: 1,
             clock_ms: 0,
@@ -467,6 +493,20 @@ impl Vm {
     /// reason, call stack, menu/input state and the text cursor. Used by the
     /// `debug_run` example; can also be surfaced to the frontend debug window
     /// over wasm.
+    /// Set the mouse-cursor position in game coordinates. The host feeds this
+    /// from browser mouse events; C reads the hardware cursor instead
+    /// (`cursor_get_pos` in `src/cursor.c`). Clamped to the active surface.
+    pub fn set_cursor_pos(&mut self, x: u32, y: u32) {
+        let (w, h) = self
+            .graphics
+            .surfaces
+            .get(self.graphics.screen)
+            .map(|s| (s.width as u32, s.height as u32))
+            .unwrap_or((640, 400));
+        self.cursor_x = x.min(w.saturating_sub(1)) as u16;
+        self.cursor_y = y.min(h.saturating_sub(1)) as u16;
+    }
+
     pub fn debug_state(&self) -> String {
         let park = match &self.park {
             Some(p) => format!("{:?} at code=0x{:x} ptr=0x{:x}", p.reason, p.ip.code, p.ip.ptr),
@@ -490,7 +530,8 @@ impl Vm {
              call_stack ({}): {}\n\
              menu: in_loop={} index={} initialized={}\n\
              input_queue: {}\n\
-             text cursor: ({}, {})",
+             text cursor: ({}, {})\n\
+             mouse cursor: ({}, {}) loaded={} visible={}",
             self.ip.code, self.ip.ptr,
             self.steps, self.clock_ms,
             park,
@@ -498,6 +539,7 @@ impl Vm {
             self.menu.in_loop, self.menu.index, self.menu.initialized,
             self.input.len(),
             self.sv16(sys16::TEXT_CURSOR_X), self.sv16(sys16::TEXT_CURSOR_Y),
+            self.cursor_x, self.cursor_y, self.cursor_loaded, self.cursor_visible,
         )
     }
 
@@ -1530,8 +1572,45 @@ impl Vm {
                 Ok("OK")
             }
             YunoSys::DisplayNumber => Ok("STUB: number drawing not ported"),
+            // `classics_cursor` (`src/classics.c`): 0 reload, 1 unload, 2
+            // save_pos, 3 set_pos, 4 load, 5 show, 6 hide. The cursor bitmap
+            // lives in the engine executable's PE resources (`cursor.c` reads
+            // ai5.exe); the port has no executable, so loaded/visible state is
+            // tracked but nothing is drawn (the browser shows its own pointer).
+            // Position comes from the host via [`Vm::set_cursor_pos`].
             YunoSys::Cursor => match self.expr_param(p, 0)? {
-                0..=6 => Ok("STUB: cursor not wired to host input"),
+                0 => {
+                    self.cursor_loaded = true;
+                    Ok("OK (cursor reloaded)")
+                }
+                1 => {
+                    self.cursor_loaded = false;
+                    Ok("OK (cursor unloaded)")
+                }
+                2 => {
+                    self.cursor_saved_x = self.cursor_x;
+                    self.cursor_saved_y = self.cursor_y;
+                    Ok("OK (position saved)")
+                }
+                3 => {
+                    let x = self.expr_param(p, 1)?;
+                    let y = self.expr_param(p, 2)?;
+                    self.set_cursor_pos(x, y);
+                    Ok("OK (position set)")
+                }
+                // C: cursor_load(param * 2, 2, NULL) — two animated frames.
+                4 => {
+                    self.cursor_loaded = true;
+                    Ok("OK (cursor loaded)")
+                }
+                5 => {
+                    self.cursor_visible = true;
+                    Ok("OK (cursor shown)")
+                }
+                6 => {
+                    self.cursor_visible = false;
+                    Ok("OK (cursor hidden)")
+                }
                 f => err(format!("System.Cursor.function[{}] not implemented", f)),
             },
             YunoSys::Anim => match self.expr_param(p, 0)? {
@@ -2171,21 +2250,35 @@ impl Vm {
                 Ok("STUB: animation save not ported")
             }
             YunoUtil::CheckCursor => {
-                // C `util_check_cursor`: waits until the mouse cursor rests
-                // for `wait_t` ticks, setting var16[18] to 1 when it does.
-                // The port has no mouse; the cursor position is constant, so
-                // once the wait elapses it trivially counts as "not moved".
+                // C `util_check_cursor` (`src/yuno.c`): waits until the mouse
+                // cursor rests for `wait_t` ticks. On start it records the
+                // cursor position; once the timer elapses var16[18] is set to 1
+                // only if the cursor has not moved since — otherwise the timer
+                // restarts. The host feeds the position in (set_cursor_pos);
+                // C reads the hardware cursor (cursor_get_pos).
                 if self.expr_param(p, 1)? == 0 {
                     self.check_cursor_start = self.clock_ms;
                     self.check_cursor_wait = self.expr_param(p, 2)?;
+                    self.check_cursor_base_x = self.cursor_x;
+                    self.check_cursor_base_y = self.cursor_y;
                     return Ok("OK (timer started)");
                 }
                 self.mem.set_var16(18, 0).ok_or_else(oob_err)?;
                 if self.clock_ms < self.check_cursor_start.wrapping_add(self.check_cursor_wait) {
                     return Ok("OK (waiting)");
                 }
-                self.mem.set_var16(18, 1).ok_or_else(oob_err)?;
-                Ok("OK")
+                // Timer elapsed: did the cursor rest at the recorded spot?
+                if self.cursor_x == self.check_cursor_base_x
+                    && self.cursor_y == self.check_cursor_base_y
+                {
+                    self.mem.set_var16(18, 1).ok_or_else(oob_err)?;
+                    return Ok("OK");
+                }
+                // Moved: restart the timer from the new position.
+                self.check_cursor_start = self.clock_ms;
+                self.check_cursor_base_x = self.cursor_x;
+                self.check_cursor_base_y = self.cursor_y;
+                Ok("OK (moved, timer restarted)")
             }
             YunoUtil::RestoreAnimation => {
                 // C `util_restore_animation` VM_ERRORs when nothing was
@@ -2742,6 +2835,48 @@ mod tests {
         vm.clock_ms = 150;
         assert_eq!(vm.run_util(YunoUtil::CheckCursor, &p).unwrap(), "OK");
         assert_eq!(vm.mem.var16(18), Some(1));
+    }
+
+    #[test]
+    fn check_cursor_restarts_when_cursor_moves() {
+        // C util_check_cursor: a cursor that moves during the wait restarts
+        // the timer (var16[18] stays 0); only a cursor resting at the recorded
+        // position sets var16[18] = 1 once the wait elapses.
+        let mut vm = vm_with(&[]);
+        vm.set_cursor_pos(10, 20);
+        let start = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Expr(0), VmParam::Expr(100)],
+        };
+        assert_eq!(vm.run_util(YunoUtil::CheckCursor, &start).unwrap(), "OK (timer started)");
+        // Move the cursor mid-wait, past the wait length.
+        vm.set_cursor_pos(50, 60);
+        vm.clock_ms = 150;
+        let poll = ParamList { params: vec![VmParam::Expr(0), VmParam::Expr(1)] };
+        assert_eq!(vm.run_util(YunoUtil::CheckCursor, &poll).unwrap(), "OK (moved, timer restarted)");
+        assert_eq!(vm.mem.var16(18), Some(0));
+        // Resting at the new spot now counts: 150 (restart) + 100 (wait) < 300.
+        vm.clock_ms = 300;
+        assert_eq!(vm.run_util(YunoUtil::CheckCursor, &poll).unwrap(), "OK");
+        assert_eq!(vm.mem.var16(18), Some(1));
+    }
+
+    #[test]
+    fn cursor_sys_saves_and_sets_position() {
+        // C classics_cursor: fn 2 stashes the current position, fn 3 sets it;
+        // set_cursor_pos clamps to the 640x400 surface.
+        let mut vm = vm_with(&[]);
+        vm.set_cursor_pos(100, 50);
+        let save = ParamList { params: vec![VmParam::Expr(2)] };
+        assert_eq!(vm.run_sys(YunoSys::Cursor, &save).unwrap(), "OK (position saved)");
+        let set = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Expr(200), VmParam::Expr(300)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Cursor, &set).unwrap(), "OK (position set)");
+        assert_eq!(vm.cursor_saved_x, 100);
+        assert_eq!(vm.cursor_saved_y, 50);
+        vm.set_cursor_pos(9999, 9999);
+        assert_eq!(vm.cursor_x, 639);
+        assert_eq!(vm.cursor_y, 399);
     }
 
     #[test]

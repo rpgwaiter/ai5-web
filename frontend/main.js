@@ -47,10 +47,11 @@ let engineBusy = 0;         // slow operations in flight
 let engineParked = false;
 let engineStatus = 'not started';
 let engineParkReason = null;
-// True while a key-press resume is streaming chunk-by-chunk (the intro).
-// Further presses are dropped until it finishes so they can't interleave
-// with the in-flight run_chunk loop in the worker.
-let resumeStreaming = false;
+// True while the engine is streaming chunk-by-chunk (the intro cutscene or a
+// menu-action scene). Presses that arrive mid-stream are queued into the
+// engine (push_input) so the running script's check_input polls consume them
+// — that is how a cutscene is interrupted — instead of being dropped.
+let streamingActive = false;
 
 // Call an engine function in the worker and await its result. `args` is an
 // array; `transfer` (optional) lists ArrayBuffers to move rather than copy —
@@ -187,33 +188,41 @@ function handleInput(code, keyName) {
     logInput(`${label}: engine worker not loaded — ignored`);
     return;
   }
-  if (!engineParked) {
-    logInput(`${label}: DROPPED — engine is not parked (last status: ${engineStatus})`);
+  // Mid-stream (a cutscene or scene is playing): queue the press into the
+  // engine so the running script's check_input polls consume it. That is how
+  // the cutscene is interrupted; starting a second chunk loop here would
+  // interleave two run_chunk streams in the worker.
+  if (streamingActive) {
+    logInput(`${label}: QUEUED for interrupt (a run is streaming)`);
+    callEngine('push_input', [code])
+      .then(() => logInput(`${label}: queued in the engine`))
+      .catch((err) => logInput(`${label}: queue failed: ${err}`));
     return;
   }
-  if (resumeStreaming) {
-    logInput(`${label}: DROPPED — a resume is already streaming`);
+  if (!engineParked) {
+    logInput(`${label}: DROPPED — engine is not parked (last status: ${engineStatus})`);
     return;
   }
   logInput(`${label}: RELAYED to engine (parked: ${engineParkReason || 'unknown'})`);
 
   // `press` queues the key and resumes one bounded chunk atomically in the
   // worker; `streamParkedChunks` then pulls the remaining chunks so the whole
-  // resume renders. `resumeStreaming` blocks further presses until it ends.
-  resumeStreaming = true;
+  // resume renders. `streamingActive` makes further presses queue instead
+  // (interrupts — see above) until this stream ends.
+  streamingActive = true;
   callEngine('press', [code, CHUNK_MS])
     .then((fb) => {
       if (fb && fb.length) drawFramebuffer(fb);
       return streamParkedChunks(callEngine, drawFramebuffer);
     })
     .then(() => {
-      resumeStreaming = false;
+      streamingActive = false;
       logInput(`${label}: engine consumed it and redrew`);
       refreshEngineState().then(updatePlayStatus).catch(() => { /* status refresh is best-effort */ });
       refreshGameHud();
     })
     .catch((err) => {
-      resumeStreaming = false;
+      streamingActive = false;
       logInput(`${label}: tick failed: ${err}`);
       gameStatus.textContent = `tick failed: ${err}`;
       callEngine('take_syscall_trace', []).then(renderTrace).catch(() => { /* engine absent */ });
@@ -315,7 +324,10 @@ async function runTitleScript() {
     logInput('starting title script run (START.MES) in the engine worker');
     // Stream the intro in chunked runs (streaming.js): each chunk renders one
     // frame, so the cutscene plays visibly like a video instead of appearing
-    // all at once when the title menu parks.
+    // all at once when the title menu parks. `streamingActive` lets presses
+    // mid-stream queue as interrupts, so the cutscene can be skipped with a
+    // key or click (as in C).
+    streamingActive = true;
     await streamScript(callEngine, drawFramebuffer, 'MES.ARC', 'START.MES');
     logInput('title script streamed to the menu park');
     await refreshEngineState();
@@ -330,6 +342,7 @@ async function runTitleScript() {
     try { renderTrace(await callEngine('take_syscall_trace', [])); } catch { /* engine absent */ }
   } finally {
     runTitleBtn.disabled = false;
+    streamingActive = false;
   }
 }
 
@@ -403,9 +416,13 @@ async function main() {
     if (engineParked) ev.preventDefault();
     handleInput(code, ev.code);
   });
-  // C's mouse_event (input.c): left button -> ACTIVATE, right button -> CANCEL.
-  canvas.addEventListener('click', (ev) => handleInput(ev.button === 2 ? 1 : 0,
-    ev.button === 2 ? 'right-click' : 'left-click'));
+  // C's mouse_event (input.c): left button DOWN -> ACTIVATE, right button
+  // DOWN -> CANCEL; other buttons are ignored. mousedown (not click) fires
+  // for the right button in every browser and matches C's MOUSEBUTTONDOWN.
+  canvas.addEventListener('mousedown', (ev) => {
+    if (ev.button === 0) handleInput(0, 'left-click');
+    else if (ev.button === 2) handleInput(1, 'right-click');
+  });
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   // Feed the mouse position to the engine so mouse-driven menu logic
   // (Util.check_cursor waits for the cursor to come to rest) sees real
@@ -435,6 +452,10 @@ async function main() {
   try {
     await loadEngine();
     gameStatus.textContent = 'Engine loaded. Cache files, then press "Run title script".';
+    // Keep the HUD (mouse-cursor position, animation frame counts, menu state)
+    // live: the engine state changes between key presses (idle menu updates,
+    // cutscene frames), so refresh it periodically instead of only after runs.
+    setInterval(() => { refreshGameHud().catch(() => {}); }, 250);
   } catch (err) {
     gameStatus.textContent = `WASM load failed: ${err}`;
     downloader.log(`WASM load error: ${err}`);

@@ -5,7 +5,7 @@
 - [x] skip-able cutscenes
 - [x] working audio
 - [/] save game management
-- [ ] toggle-able voice lines — RE in progress: ai5-sdl2 has engine-level voice (`audio_voice_play`, voice archives, libai5 `System.Voice`) but YU-NO's `mes_sys_classics` table has no Voice node; the fan pack injects `oggjack.dll`, which hooks CreateFileA and serves decoded `VOICE_A/B/C/NNNN.ogg` as WAV. Scanning all zMES entries for voice triggers
+- [?] toggle-able voice lines — RE done, see `docs/voice-lines.md`: ai5-sdl2 has full voice support but YU-NO's scripts never call it (all 904 zMES entries scanned); the fan pack injects `oggjack.dll` (CreateFileA hook + in-memory OGG decode). Missing: the engine-internal trigger and the clip mapping. Options: deep RE of AI5WIN.EXE (+ wine API logging to capture the mapping), decorative approximation, or defer
 - [/] save states
 - [/] fix font rendering. characters look bad — ENG face switched Thin→Kosugi (Thin hairlines vanish at browser sizes); needs a browser check
 

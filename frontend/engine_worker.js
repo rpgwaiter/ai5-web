@@ -62,6 +62,12 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'get_game_state':       return mod.get_game_state();
             case 'tick':                 return mod.tick();
             case 'audio_set_duration':   return mod.audio_set_duration(args[0], args[1]);
+            case 'unregister_file':      return mod.unregister_file(args[0]);
+            case 'read_save':            return mod.read_save(args[0]);
+            case 'forget_save':          return mod.forget_save(args[0]);
+            case 'list_saves':           return mod.list_saves();
+            case 'save_state':            return mod.save_state();
+            case 'load_state':            return mod.load_state(args[0]);
             default:
                 throw new Error(`unknown engine call: ${fn}`);
         }

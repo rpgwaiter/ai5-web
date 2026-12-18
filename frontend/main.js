@@ -11,7 +11,8 @@
 
 import { GameFileDownloader } from './downloader.js';
 import { AudioPlayer } from './audio.js';
-import { SaveStore } from './saves.js';
+import { SaveStore, base64ToBytes } from './saves.js';
+import { StateStore } from './states.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
 
 const canvas = document.getElementById('game-canvas');
@@ -25,6 +26,8 @@ const traceCountEl = document.getElementById('syscall-count');
 const engineBusyEl = document.getElementById('engine-busy');
 const gameHudEl = document.getElementById('game-hud');
 const variantSelect = document.getElementById('variant-select');
+const fxInvertBox = document.getElementById('fx-invert');
+const fxShotBtn = document.getElementById('fx-shot-btn');
 const downloader = new GameFileDownloader();
 // BGM/SE playback lives on the main thread (Web Audio); the worker drains
 // the engine's audio events and pushes them here.
@@ -214,7 +217,12 @@ function updateCursor() {
 
 // Draw the engine framebuffer to the canvas. `pixels` is a byte array of
 // little-endian BGRA u32 values (as returned by run_script/tick), 4 bytes per
-// pixel.
+// pixel. The FX toggle inverts the colors at display time — the same effect
+// the engine's SYS 10 fn 6 applies to surfaces — so screenshots can capture
+// either variant.
+let lastFramebuffer = null;
+let fxInvert = localStorage.getItem('fx-invert') === '1';
+
 function drawFramebuffer(pixels) {
   const ctx = canvas.getContext('2d');
   const image = ctx.createImageData(canvas.width, canvas.height);
@@ -222,12 +230,16 @@ function drawFramebuffer(pixels) {
   const count = Math.min(pixels.length / 4, canvas.width * canvas.height);
 
   for (let i = 0; i < count; i++) {
-    data[i * 4 + 0] = pixels[i * 4 + 2]; // R
-    data[i * 4 + 1] = pixels[i * 4 + 1]; // G
-    data[i * 4 + 2] = pixels[i * 4 + 0]; // B
-    data[i * 4 + 3] = 0xff;              // A (always opaque)
+    const r = pixels[i * 4 + 2]; // R
+    const g = pixels[i * 4 + 1]; // G
+    const b = pixels[i * 4 + 0]; // B
+    data[i * 4 + 0] = fxInvert ? 255 - r : r;
+    data[i * 4 + 1] = fxInvert ? 255 - g : g;
+    data[i * 4 + 2] = fxInvert ? 255 - b : b;
+    data[i * 4 + 3] = 0xff;      // A (always opaque)
   }
   ctx.putImageData(image, 0, 0);
+  lastFramebuffer = pixels;
 }
 
 // ------------------------------------------------------------- play loop
@@ -471,6 +483,7 @@ async function runTitleScript() {
     // Save games from earlier sessions (IndexedDB) land on top of the
     // shipped files, so the player resumes where they left off (docs §7).
     await saveStore.registerAll();
+    await refreshSaves();
     await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;
@@ -526,7 +539,7 @@ async function loadEngine() {
       return;
     }
     if (data.type === 'save') {
-      saveStore.handleWrites(data.writes);
+      saveStore.handleWrites(data.writes).then(() => refreshSaves());
       return;
     }
     const p = pending.get(data.id);
@@ -559,6 +572,247 @@ function wireDebugToggle() {
   debugModeBtn.addEventListener('change', () => {
     document.body.classList.toggle('debug-mode', debugModeBtn.checked);
   });
+}
+
+wireFxToolbar();
+function wireFxToolbar() {
+  fxInvertBox.checked = fxInvert;
+  fxInvertBox.addEventListener('change', () => {
+    fxInvert = fxInvertBox.checked;
+    localStorage.setItem('fx-invert', fxInvert ? '1' : '0');
+    if (lastFramebuffer) drawFramebuffer(lastFramebuffer);
+  });
+  fxShotBtn.addEventListener('click', () => {
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `yuno-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }, 'image/png');
+  });
+}
+
+// ------------------------------------------------------------- save manager
+
+const saveListEl = document.getElementById('save-list');
+const saveRefreshBtn = document.getElementById('save-refresh-btn');
+const saveImportBtn = document.getElementById('save-import-btn');
+const saveImportFile = document.getElementById('save-import-file');
+const saveDlAllBtn = document.getElementById('save-dl-all-btn');
+const saveClearBtn = document.getElementById('save-clear-btn');
+
+// Save slots the engine can see, unioned with the browser's saved copies.
+async function saveSlotNames() {
+  const engine = JSON.parse(await callEngine('list_saves'));
+  const browser = await saveStore.list();
+  const names = new Set();
+  for (const n of engine) names.add(n.toUpperCase());
+  for (const e of browser) names.add(e.name.toUpperCase());
+  return [...names].sort();
+}
+
+function saveRowMeta(name, entry) {
+  if (!entry) return 'game files';
+  const kb = Math.max(1, Math.round(entry.bytes.length / 1024));
+  const when = entry.updated ? new Date(entry.updated).toLocaleString() : '—';
+  return `browser · ${kb} KB · ${when}`;
+}
+
+// List every save slot: name, where it lives, size and last write.
+async function refreshSaves() {
+  const browser = await saveStore.list();
+  const byName = new Map();
+  for (const e of browser) byName.set(e.name.toUpperCase(), e);
+  const names = await saveSlotNames();
+  saveListEl.textContent = '';
+  if (!names.length) {
+    saveListEl.textContent = 'No saves yet — save in game, or import a file.';
+    return;
+  }
+  for (const name of names) {
+    const row = document.createElement('div');
+    row.className = 'save-row';
+    const nm = document.createElement('span');
+    nm.className = 'save-name';
+    nm.textContent = name;
+    const meta = document.createElement('span');
+    meta.className = 'save-meta';
+    meta.textContent = saveRowMeta(name, byName.get(name));
+    const dl = document.createElement('button');
+    dl.textContent = '⬇';
+    dl.title = `Download ${name}`;
+    dl.dataset.name = name;
+    dl.dataset.act = 'dl';
+    const del = document.createElement('button');
+    del.textContent = '🗑';
+    del.title = `Delete ${name} from the browser`;
+    del.dataset.name = name;
+    del.dataset.act = 'del';
+    row.append(nm, meta, dl, del);
+    saveListEl.append(row);
+  }
+}
+
+// Download one slot through the engine's own view (this run's overlay wins
+// over the shipped file), so what lands on disk is exactly what the game
+// reads. Save files carry no extension in C; keep the slot name as-is.
+async function downloadSave(name) {
+  const b64 = await callEngine('read_save', [name]);
+  if (!b64) {
+    downloader.log(`save ${name} missing — nothing to download`);
+    return;
+  }
+  const bytes = base64ToBytes(b64);
+  const url = URL.createObjectURL(new Blob([bytes]));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function downloadAllSaves() {
+  for (const name of await saveSlotNames()) {
+    await downloadSave(name);
+  }
+}
+
+// Delete from every browser store: the save database, the game-file cache
+// (shipped saves live there), and the engine's overlay and registry.
+async function deleteSave(name) {
+  await saveStore.remove(name);
+  await downloader.deleteFile(name);
+  await refreshSaves();
+}
+
+async function clearBrowserSaves() {
+  if (!confirm('Delete every browser-side save?')) return;
+  await saveStore.clearAll();
+  await refreshSaves();
+}
+
+wireSavePanel();
+function wireSavePanel() {
+  saveRefreshBtn.addEventListener('click', refreshSaves);
+  saveDlAllBtn.addEventListener('click', downloadAllSaves);
+  saveClearBtn.addEventListener('click', clearBrowserSaves);
+  saveImportBtn.addEventListener('click', () => saveImportFile.click());
+  saveImportFile.addEventListener('change', async () => {
+    const file = saveImportFile.files[0];
+    if (!file) return;
+    const name = file.name.replace(/\.[^.]+$/, '').toUpperCase();
+    await saveStore.persist(name, new Uint8Array(await file.arrayBuffer()));
+    saveImportFile.value = '';
+    await refreshSaves();
+  });
+  saveListEl.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.act === 'dl') await downloadSave(btn.dataset.name);
+    else if (btn.dataset.act === 'del') await deleteSave(btn.dataset.name);
+  });
+  refreshSaves();
+}
+
+// ------------------------------------------------------------- save states
+
+const stateListEl = document.getElementById('state-list');
+const stateCaptureBtn = document.getElementById('state-capture-btn');
+const stateLoadBtn = document.getElementById('state-load-btn');
+const stateLoadFile = document.getElementById('state-load-file');
+const stateClearBtn = document.getElementById('state-clear-btn');
+const stateStore = new StateStore(callEngine);
+
+// Emulator-style whole-VM snapshots (docs §7; port-only debug feature).
+// Capture keeps the snapshot in IndexedDB; Load restores it into the
+// running engine; the buttons export snapshots as plain files.
+
+async function refreshStates() {
+  const recs = await stateStore.list();
+  stateListEl.textContent = '';
+  if (!recs.length) {
+    stateListEl.textContent = 'No snapshots yet — capture one while the game runs.';
+    return;
+  }
+  for (const rec of recs) {
+    const row = document.createElement('div');
+    row.className = 'save-row';
+    const nm = document.createElement('span');
+    nm.className = 'save-name';
+    nm.textContent = rec.name;
+    const meta = document.createElement('span');
+    meta.className = 'save-meta';
+    const kb = Math.max(1, Math.round(rec.bytes.length / 1024));
+    meta.textContent = `${kb} KB · ${new Date(rec.updated).toLocaleString()}`;
+    const load = document.createElement('button');
+    load.textContent = 'Load';
+    load.title = `Restore ${rec.name} into the running engine`;
+    load.dataset.name = rec.name;
+    load.dataset.act = 'load';
+    const dl = document.createElement('button');
+    dl.textContent = '⬇';
+    dl.title = `Download ${rec.name}`;
+    dl.dataset.name = rec.name;
+    dl.dataset.act = 'dl';
+    const del = document.createElement('button');
+    del.textContent = '🗑';
+    del.title = `Delete ${rec.name}`;
+    del.dataset.name = rec.name;
+    del.dataset.act = 'del';
+    row.append(nm, meta, load, dl, del);
+    stateListEl.append(row);
+  }
+}
+
+async function downloadState(rec) {
+  const url = URL.createObjectURL(new Blob([rec.bytes]));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${rec.name}.state`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+wireStatePanel();
+function wireStatePanel() {
+  stateCaptureBtn.addEventListener('click', async () => {
+    const rec = await stateStore.capture();
+    if (rec) await refreshStates();
+  });
+  stateLoadBtn.addEventListener('click', () => stateLoadFile.click());
+  stateLoadFile.addEventListener('change', async () => {
+    const file = stateLoadFile.files[0];
+    if (!file) return;
+    const status = await stateStore.load(new Uint8Array(await file.arrayBuffer()));
+    downloader.log(`state file load: ${status}`);
+    stateLoadFile.value = '';
+    await refreshStates();
+  });
+  stateClearBtn.addEventListener('click', async () => {
+    if (!confirm('Delete every stored save state?')) return;
+    await stateStore.clearAll();
+    await refreshStates();
+  });
+  stateListEl.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+    const rec = (await stateStore.list()).find((r) => r.name === btn.dataset.name);
+    if (!rec) return;
+    if (btn.dataset.act === 'load') {
+      const status = await stateStore.load(rec.bytes);
+      downloader.log(`state load: ${status}`);
+      await refreshStates();
+    } else if (btn.dataset.act === 'dl') {
+      await downloadState(rec);
+    } else if (btn.dataset.act === 'del') {
+      await stateStore.remove(rec.name);
+      await refreshStates();
+    }
+  });
+  refreshStates();
 }
 
 async function main() {

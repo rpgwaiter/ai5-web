@@ -124,6 +124,26 @@ export class GameFileDownloader {
     });
   }
 
+  // Delete a cached file (the save manager removes shipped saves this way).
+  deleteFile(name) {
+    if (!this.db) return Promise.resolve(false);
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(STORE, 'readwrite');
+      const req = tx.objectStore(STORE).get(name);
+      req.onsuccess = () => {
+        const record = req.result;
+        if (!record) { resolve(false); return; }
+        tx.objectStore(STORE).delete(name);
+        this.cached.delete(name);
+        this.cacheCount--;
+        this.cacheBytes -= record.size;
+        this.renderCacheStats();
+        tx.oncomplete = () => resolve(true);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   // Read a cached file back as an ArrayBuffer (used to feed the wasm engine).
   getFile(name) {
     if (!this.db) return Promise.resolve(null);

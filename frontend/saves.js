@@ -9,7 +9,7 @@
 // files are registered on top of the shipped ones (main.js runTitleScript),
 // so the player resumes where they left off.
 
-function base64ToBytes(b64) {
+export function base64ToBytes(b64) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -37,12 +37,13 @@ export class SaveStore {
     this.chain = Promise.resolve();
   }
 
-  // Persist one save file and re-register it with the engine.
+  // Persist one save file and re-register it with the engine. The timestamp
+  // feeds the save manager's "last saved" column.
   async persist(name, bytes) {
     const db = await openDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction('saves', 'readwrite');
-      tx.objectStore('saves').put({ name, bytes });
+      tx.objectStore('saves').put({ name, bytes, updated: Date.now() });
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -79,6 +80,52 @@ export class SaveStore {
     if (entries.length) {
       console.log(`[saves] restored ${entries.length} save file(s) from IndexedDB`);
     }
+    return entries.length;
+  }
+
+  // Every browser-saved file with its bytes and last-write time, for the
+  // save manager's list.
+  async list() {
+    const db = await openDb();
+    const entries = await new Promise((resolve, reject) => {
+      const tx = db.transaction('saves', 'readonly');
+      const req = tx.objectStore('saves').getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return entries.map((e) => ({ name: e.name, bytes: e.bytes, updated: e.updated || null }));
+  }
+
+  // Delete one browser save: the IndexedDB entry plus the engine-side
+  // overlay and registry copy, so the game sees the slot as missing.
+  async remove(name) {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('saves', 'readwrite');
+      tx.objectStore('saves').delete(name);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    await this.callEngine('forget_save', [name]);
+    await this.callEngine('unregister_file', [name]);
+  }
+
+  // Delete every browser save. Returns how many were removed.
+  async clearAll() {
+    const db = await openDb();
+    const entries = await new Promise((resolve, reject) => {
+      const tx = db.transaction('saves', 'readonly');
+      const req = tx.objectStore('saves').getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    for (const e of entries) {
+      await this.remove(e.name);
+    }
+    console.log(`[saves] cleared ${entries.length} browser save(s)`);
     return entries.length;
   }
 }

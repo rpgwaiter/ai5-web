@@ -110,6 +110,100 @@ async function refreshGameHud() {
   }
 }
 
+// ------------------------------------------------------------- game cursor
+//
+// The game's cursor images are pre-extracted from AI5WIN.EXE by the
+// `cursor_extract` example into frontend/cursors/ (git-ignored: game assets
+// never get committed). C hands these bitmaps to the OS as hardware cursors
+// (`cursor.c`: cursor_load/show/hide); the browser equivalent is a CSS
+// `cursor: url(...)` on the canvas, switched when the game changes the active
+// image via System.Cursor.function[4] (cursor_load(param * 2, 2, NULL)).
+// The PNGs are plain static files, so page elements outside the canvas can
+// reuse them too.
+
+let cursorImages = null;    // image index -> { file, hotspot_x, hotspot_y }
+let cursorState = null;     // last parsed get_cursor_state
+let cursorFrame = 0;        // animation frame while animating
+let cursorAnimTimer = null;
+let lastCursorCss = null;
+
+async function loadCursorImages() {
+  try {
+    const res = await fetch('cursors/manifest.json');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const manifest = await res.json();
+    cursorImages = {};
+    for (const c of manifest.cursors) cursorImages[c.index] = c;
+    downloader.log(`loaded ${manifest.cursors.length} cursor image(s) from ${manifest.source}`);
+    updateCursor();
+  } catch (err) {
+    cursorImages = null;
+    downloader.log(`cursor images unavailable (${err}); canvas keeps the system pointer`);
+  }
+}
+
+// "loaded=true visible=true current=6 frames=2 animating=false" -> object
+// with typed fields.
+function parseCursorState(s) {
+  const out = {};
+  for (const part of String(s).split(' ')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) out[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  out.loaded = out.loaded === 'true';
+  out.visible = out.visible === 'true';
+  out.animating = out.animating === 'true';
+  out.current = parseInt(out.current || '0', 10);
+  out.frames = parseInt(out.frames || '2', 10);
+  return out;
+}
+
+function cursorCss(index) {
+  const c = cursorImages && cursorImages[index];
+  if (!c) return null;
+  return `url("cursors/${c.file}") ${c.hotspot_x} ${c.hotspot_y}, auto`;
+}
+
+// Apply the game's cursor to the canvas. C's rules (cursor.c): hidden -> no
+// cursor at all; unloaded -> the system arrow; loaded -> cursors[current +
+// frame], alternating frames while animating (anim_cb fires every
+// frame_time ms; YU-NO's pairs default to 500 ms).
+function renderCursor() {
+  if (!cursorState) return;
+  let css = 'auto';
+  if (!cursorState.visible) css = 'none';
+  else if (cursorState.loaded && cursorImages) {
+    const idx = cursorState.current +
+      (cursorState.animating && cursorState.frames > 1 ? cursorFrame : 0);
+    css = cursorCss(idx) || 'auto';
+  }
+  if (css !== lastCursorCss) {
+    canvas.style.cursor = css;
+    lastCursorCss = css;
+  }
+}
+
+// Poll the engine's cursor state and keep the canvas CSS cursor in sync.
+function updateCursor() {
+  if (!worker) return;
+  callEngine('get_cursor_state', []).then((s) => {
+    cursorState = parseCursorState(s);
+    const animatable = cursorState.loaded && cursorState.animating &&
+      cursorState.frames > 1 && cursorImages && cursorImages[cursorState.current + 1];
+    if (animatable && !cursorAnimTimer) {
+      cursorAnimTimer = setInterval(() => {
+        cursorFrame ^= 1;
+        renderCursor();
+      }, 500);
+    } else if (!animatable && cursorAnimTimer) {
+      clearInterval(cursorAnimTimer);
+      cursorAnimTimer = null;
+      cursorFrame = 0;
+    }
+    renderCursor();
+  }).catch(() => {});
+}
+
 // Draw the engine framebuffer to the canvas. `pixels` is a byte array of
 // little-endian BGRA u32 values (as returned by run_script/tick), 4 bytes per
 // pixel.
@@ -452,10 +546,13 @@ async function main() {
   try {
     await loadEngine();
     gameStatus.textContent = 'Engine loaded. Cache files, then press "Run title script".';
+    // Game cursor: pre-extracted PNGs (cursor_extract example); the canvas
+    // CSS cursor follows the engine's active image (get_cursor_state).
+    loadCursorImages();
     // Keep the HUD (mouse-cursor position, animation frame counts, menu state)
     // live: the engine state changes between key presses (idle menu updates,
     // cutscene frames), so refresh it periodically instead of only after runs.
-    setInterval(() => { refreshGameHud().catch(() => {}); }, 250);
+    setInterval(() => { refreshGameHud().catch(() => {}); updateCursor(); }, 250);
   } catch (err) {
     gameStatus.textContent = `WASM load failed: ${err}`;
     downloader.log(`WASM load error: ${err}`);

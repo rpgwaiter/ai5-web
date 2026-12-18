@@ -27,7 +27,7 @@ thread_local! {
     static FONT_SMALL: RefCell<Option<Vec<u8>>> = RefCell::new(None);
     /// Raw bytes of the large font face, Kosugi.
     static FONT_LARGE: RefCell<Option<Vec<u8>>> = RefCell::new(None);
-    /// Raw bytes of the English face, NotoSansJP-Thin (`FONT_ENG`).
+    /// Raw bytes of the English face (`FONT_ENG`; Kosugi on this page).
     static FONT_ENG: RefCell<Option<Vec<u8>>> = RefCell::new(None);
     /// `yuno_eng` (main.c): English TLWiki build — ENG face + ENG text path.
     static YUNO_ENG: Cell<bool> = Cell::new(false);
@@ -49,8 +49,8 @@ pub fn register_font_large(data: &[u8]) {
     FONT_LARGE.with(|f| *f.borrow_mut() = Some(data.to_vec()));
 }
 
-/// Register the English face (NotoSansJP-Thin, OFL 1.1) raw bytes. C's
-/// `FONT_ENG`, used at every size while `yuno_eng` is set.
+/// Register the English face raw bytes. C's `FONT_ENG`, used at every
+/// size while `yuno_eng` is set.
 #[wasm_bindgen]
 pub fn register_font_eng(data: &[u8]) {
     FONT_ENG.with(|f| *f.borrow_mut() = Some(data.to_vec()));

@@ -60,8 +60,10 @@ struct SizedFont {
 /// sizes up to 18 use the "small" face (DotGothic16), larger sizes the
 /// "large" face (Kosugi), matching `gfx_text_set_size`'s `size <= 18 ?
 /// FONT_SMALL : FONT_LARGE`. With `yuno_eng` set (the English TLWiki
-/// build) every size uses the "eng" face (NotoSansJP-Thin), matching
-/// C's `yuno_eng ? FONT_ENG : ...`.
+/// build) every size uses the "eng" face, matching C's `yuno_eng ?
+/// FONT_ENG : ...`. ai5-sdl2 pairs FONT_ENG with NotoSansJP-Thin, but its
+/// hairline strokes vanish at browser raster sizes; the page serves
+/// Kosugi-Regular (regular weight) instead — see docs §7.
 #[derive(Default)]
 pub struct FontLibrary {
     small: Option<Rc<Font>>,
@@ -129,8 +131,8 @@ impl FontLibrary {
         Ok(())
     }
 
-    /// Register the English face (NotoSansJP-Thin, `FONT_ENG` in `text.c`),
-    /// used at every size when `yuno_eng` is set.
+    /// Register the English face (`FONT_ENG` in `text.c`), used at every
+    /// size when `yuno_eng` is set.
     pub fn set_eng_font(&mut self, bytes: &[u8]) -> Result<(), String> {
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|e| format!("eng font: {}", e))?;
@@ -325,7 +327,7 @@ mod tests {
     use super::*;
 
     const FONT_BYTES: &[u8] = include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf");
-    const ENG_BYTES: &[u8] = include_bytes!("../../../frontend/fonts/NotoSansJP-Thin.ttf");
+    const ENG_BYTES: &[u8] = include_bytes!("../../../frontend/fonts/Kosugi-Regular.ttf");
 
     fn library() -> FontLibrary {
         let mut fl = FontLibrary::new();
@@ -363,7 +365,7 @@ mod tests {
     fn eng_face_used_at_every_size() {
         // C's gfx_text_set_size: yuno_eng -> FONT_ENG regardless of size.
         let mut fl = library();
-        fl.set_eng_font(ENG_BYTES).expect("Noto parses");
+        fl.set_eng_font(ENG_BYTES).expect("eng font parses");
         assert!(fl.set_size(16, true));
         assert!(fl.set_size(32, true));
         // char_width answers at the current face's size.

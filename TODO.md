@@ -5,9 +5,9 @@
 - [x] skip-able cutscenes
 - [x] working audio
 - [/] save game management
-- [?] toggle-able voice lines
+- [ ] toggle-able voice lines — RE in progress: ai5-sdl2 has engine-level voice (`audio_voice_play`, voice archives, libai5 `System.Voice`) but YU-NO's `mes_sys_classics` table has no Voice node; the fan pack injects `oggjack.dll`, which hooks CreateFileA and serves decoded `VOICE_A/B/C/NNNN.ogg` as WAV. Scanning all zMES entries for voice triggers
 - [/] save states
-- [?] fix font rendering. characters look bad
+- [/] fix font rendering. characters look bad — ENG face switched Thin→Kosugi (Thin hairlines vanish at browser sizes); needs a browser check
 
 
 
@@ -56,4 +56,4 @@
 - [x] palette swap bug with menu transparency
 - [/] text wraps incorrectly onto extra lines (noticed on english patch) — root cause: port was missing C's `yuno_eng_draw_text` path; now ported, needs a browser check
 - [/] when text wraps to a third line, the text on that line persists until reboot — same root cause; needs a browser check
-- [?] sometimes launching the game gets stuck on "registering english game files"
+- [?] sometimes launching the game gets stuck on "registering english game files" — user will trace if it happens again

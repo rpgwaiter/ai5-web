@@ -280,8 +280,10 @@ call, and the trace shows the results.
   stores x as a multiple of 8, but AI5ENG.EXE continues from the precise
   pixel — `eng_x_last`/`eng_x_col_last`/`eng_y_last` (C's function-scope
   statics) carry the exact position between calls. Font selection switches
-  with the same flag: every size uses the ENG face (NotoSansJP-Thin) instead
-  of the `size <= 18` small/large rule.
+  with the same flag: every size uses the ENG face (Kosugi-Regular on this
+  page — ai5-sdl2 pairs FONT_ENG with NotoSansJP-Thin, whose hairline
+  strokes vanish at browser raster sizes; see §7) instead of the
+  `size <= 18` small/large rule.
 
 ### 4.9 MES calls and FARCALL
 
@@ -366,6 +368,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 12 | Procedure 39 ("update menu") runs once per `menu_exec` loop pass (before each input check and after each dispatch). C calls `vm_call_procedure(39)` every loop iteration (`menu.c:96`), including the no-input `vm_delay` branch | The park model has no idle frames of its own; the web host approximates C's idle branch by resuming a parked menu loop on an interval (`frontend/main.js` idle ticker: one `run_chunk` per ~33 ms while `park_reason` is `Menu`), so hover/mouse updates still run between presses |
 | 13 | The virtual clock is synced to real time every statement (`exec_statement`: `clock_ms = max(clock_ms, elapsed)`) | C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `input.c`); spin loops like `util_check_cursor` must terminate |
 | 14 | Glyph advance widths come from fontdue, not SDL_ttf: fractional advances round to whole pixels | Only visible on the English path (`en_char_size` at sizes other than 16, and non-ASCII at 16); the size-16 ASCII widths are C's hand-tuned table and face-independent |
+| 15 | The English face is Kosugi-Regular, not ai5-sdl2's NotoSansJP-Thin | Thin's hairline strokes vanish at browser raster sizes and made English text near-unreadable; the original exe uses MS PGothic (regular weight), so a regular-weight face is both the faithful and the readable choice |
 | 14 | Palette crossfade (SYS 9 fns 1/2) interpolates the display palette toward the target in 16 ms slices via `wait_real` (budget-parkable; fade state stashed in `pending_fade` across parks), then snaps to the target — matching C's `_gfx_palette_crossfade_colors` frame loop, which pumps `vm_peek` per `FADE_FRAME_TIME` frame | C blocks in real time; the port spin-waits in parkable slices so the wasm host renders intermediate palettes mid-fade. The earlier end-snap version popped colours when the transparent menu faded in over the game window |
 | 15 | Display hide/unhide (SYS 9 fns 3/4) render the framebuffer as opaque black while hidden | C clears the renderer and blocks updates (`gfx_display_hide`); the port has no renderer state |
 | 16 | SYS 14 bounds-checks `(x, y)` against the current screen surface and leaves var16[18] untouched out of view | C checks `gfx_view` (fixed 640x400, `sys.c`); the port tracks the active surface instead |
@@ -448,8 +451,9 @@ input. START.MES reaches it and waits.
 
 1. **English text path.** Resolved: `yuno_eng` is set by the host per run
    (`set_yuno_english`), and `yuno_eng_draw_text` / `en_char_size` are ported
-   in `vm.rs` (see §4.8). One gap remains: C uses MS PGothic for the ENG face
-   on Windows builds; the page ships NotoSansJP-Thin instead.
+   in `vm.rs` (see §4.8). Face gap: C uses MS PGothic on Windows builds and
+   ai5-sdl2 falls back to NotoSansJP-Thin; the page serves Kosugi-Regular,
+   because Thin is illegible at browser raster sizes (§7 row 15).
 2. **Glyph rendering.** The font lives in the executable or a data file. Find
    the source (`src/text.c`, `gfx_text_draw_glyph`).
 3. **Graphics operations** (SYS 10, UTIL 5-21, 200). Port `gfx.c` copy, mask,

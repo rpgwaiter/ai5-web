@@ -348,11 +348,20 @@ pub struct Vm {
     cursor_saved_x: u16,
     cursor_saved_y: u16,
     /// `System.Cursor` loaded/visible state. C draws the cursor bitmap from the
-    /// engine executable's PE resources (`cursor.c`); the port has no executable,
-    /// so the state is tracked but nothing is drawn — the browser shows its own
-    /// pointer over the canvas.
+    /// engine executable's PE resources (`cursor.c`); the port pre-extracts them
+    /// with the `cursor_extract` example and the frontend shows them as CSS
+    /// cursors driven by [`Vm::cursor_state`].
     cursor_loaded: bool,
     cursor_visible: bool,
+    /// Active cursor image index (`current_cursor` in `cursor.c`). YU-NO sets
+    /// it via `System.Cursor.function[4]` (`cursor_load(param * 2, 2, NULL)`).
+    cursor_current: u16,
+    /// Animation frames of the active cursor (`cursor_nr_frames` in `cursor.c`;
+    /// YU-NO always loads two).
+    cursor_nr_frames: u32,
+    /// Whether the cursor image animates (`cursor_animating` in `cursor.c`);
+    /// while true, C alternates frames every `frame_time` ms.
+    cursor_animating: bool,
     /// Real-time clock source in ms (`SDL_GetTicks` in C). Injected because
     /// `std::time::Instant` panics on wasm32-unknown-unknown; the wasm host
     /// replaces it with `performance.now()`.
@@ -425,7 +434,12 @@ impl Vm {
             cursor_saved_x: 0,
             cursor_saved_y: 0,
             cursor_loaded: false,
-            cursor_visible: false,
+            // C: the SDL window starts with the system arrow visible; the game
+            // hides it via System.Cursor.function[6].
+            cursor_visible: true,
+            cursor_current: 0,
+            cursor_nr_frames: 2, // C: `atomic_uint cursor_nr_frames = 2`
+            cursor_animating: false,
             now_ms: default_now_ms(),
             rng_state: 1,
             clock_ms: 0,
@@ -585,6 +599,18 @@ impl Vm {
             .unwrap_or((640, 400));
         self.cursor_x = x.min(w.saturating_sub(1)) as u16;
         self.cursor_y = y.min(h.saturating_sub(1)) as u16;
+    }
+
+    /// Cursor state line for the host: `loaded= visible= current= frames=
+    /// animating=`. The frontend turns this into a CSS cursor over the canvas
+    /// using the pre-extracted images (`cursor_extract` example); C hands the
+    /// bitmap to the OS instead (`cursor.c`: cursor_load/cursor_show/hide).
+    pub fn cursor_state(&self) -> String {
+        format!(
+            "loaded={} visible={} current={} frames={} animating={}",
+            self.cursor_loaded, self.cursor_visible, self.cursor_current,
+            self.cursor_nr_frames, self.cursor_animating
+        )
     }
 
     pub fn debug_state(&self) -> String {
@@ -1731,18 +1757,22 @@ impl Vm {
             }
             YunoSys::DisplayNumber => Ok("STUB: number drawing not ported"),
             // `classics_cursor` (`src/classics.c`): 0 reload, 1 unload, 2
-            // save_pos, 3 set_pos, 4 load, 5 show, 6 hide. The cursor bitmap
-            // lives in the engine executable's PE resources (`cursor.c` reads
-            // ai5.exe); the port has no executable, so loaded/visible state is
-            // tracked but nothing is drawn (the browser shows its own pointer).
+            // save_pos, 3 set_pos, 4 load, 5 show, 6 hide. The bitmap lives in
+            // the engine executable's PE resources (`cursor.c`); the port
+            // pre-extracts them with the `cursor_extract` example and the
+            // frontend renders them as CSS cursors from [`Vm::cursor_state`].
             // Position comes from the host via [`Vm::set_cursor_pos`].
             YunoSys::Cursor => match self.expr_param(p, 0)? {
                 0 => {
-                    self.cursor_loaded = true;
+                    // C `cursor_reload`: re-load the current cursor, animating
+                    // again (`cursor.c`: cursor_load(current_cursor, ...)).
+                    self.cursor_animating = true;
                     Ok("OK (cursor reloaded)")
                 }
                 1 => {
+                    // C `cursor_unload`: back to the system arrow.
                     self.cursor_loaded = false;
+                    self.cursor_animating = false;
                     Ok("OK (cursor unloaded)")
                 }
                 2 => {
@@ -1756,16 +1786,31 @@ impl Vm {
                     self.set_cursor_pos(x, y);
                     Ok("OK (position set)")
                 }
-                // C: cursor_load(param * 2, 2, NULL) — two animated frames.
+                // C: cursor_load(param * 2, 2, NULL) — two animated frames,
+                // frame 0 shown after the load (`cursor.c`: cursor_load sets
+                // cursor_frame = nr_frames - 1, then cursor_swap advances it).
+                // C validates against nr_cursors from the executable; the port
+                // has no exe, so the frontend falls back for unknown indices.
                 4 => {
+                    let no = self.expr_param(p, 1)?;
+                    self.cursor_current = no.wrapping_mul(2) as u16;
+                    self.cursor_nr_frames = 2;
+                    self.cursor_animating = true;
                     self.cursor_loaded = true;
                     Ok("OK (cursor loaded)")
                 }
                 5 => {
+                    // C `cursor_show`: SDL_ShowCursor(ENABLE); animation only
+                    // resumes when a cursor is loaded.
+                    if self.cursor_loaded {
+                        self.cursor_animating = true;
+                    }
                     self.cursor_visible = true;
                     Ok("OK (cursor shown)")
                 }
                 6 => {
+                    // C `cursor_hide`: SDL_ShowCursor(DISABLE).
+                    self.cursor_animating = false;
                     self.cursor_visible = false;
                     Ok("OK (cursor hidden)")
                 }
@@ -3338,6 +3383,45 @@ mod tests {
         vm.set_cursor_pos(9999, 9999);
         assert_eq!(vm.cursor_x, 639);
         assert_eq!(vm.cursor_y, 399);
+    }
+
+    #[test]
+    fn cursor_load_tracks_current_index() {
+        // C classics_cursor fn 4: cursor_load(param * 2, 2, NULL) sets
+        // current_cursor (`cursor.c`: current_cursor = no) and re-arms the
+        // two-frame animation. The frontend maps the index onto the
+        // pre-extracted AI5WIN.EXE images.
+        let mut vm = vm_with(&[]);
+        let load = ParamList { params: vec![VmParam::Expr(4), VmParam::Expr(3)] };
+        assert_eq!(vm.run_sys(YunoSys::Cursor, &load).unwrap(), "OK (cursor loaded)");
+        assert_eq!(vm.cursor_current, 6);
+        assert_eq!(vm.cursor_nr_frames, 2);
+        assert!(vm.cursor_loaded);
+        assert!(vm.cursor_animating);
+    }
+
+    #[test]
+    fn cursor_show_hide_and_unload_state() {
+        // C: the window starts with the system arrow visible; hide disables
+        // it and stops animating, show re-enables (animating only when a
+        // cursor is loaded), unload falls back to the system arrow.
+        let mut vm = vm_with(&[]);
+        assert!(vm.cursor_visible, "C starts with the system arrow visible");
+        let hide = ParamList { params: vec![VmParam::Expr(6)] };
+        assert_eq!(vm.run_sys(YunoSys::Cursor, &hide).unwrap(), "OK (cursor hidden)");
+        assert!(!vm.cursor_visible);
+        let load = ParamList { params: vec![VmParam::Expr(4), VmParam::Expr(0)] };
+        vm.run_sys(YunoSys::Cursor, &load).unwrap();
+        assert!(vm.cursor_animating);
+        let show = ParamList { params: vec![VmParam::Expr(5)] };
+        assert_eq!(vm.run_sys(YunoSys::Cursor, &show).unwrap(), "OK (cursor shown)");
+        assert!(vm.cursor_visible);
+        let unload = ParamList { params: vec![VmParam::Expr(1)] };
+        assert_eq!(vm.run_sys(YunoSys::Cursor, &unload).unwrap(), "OK (cursor unloaded)");
+        assert!(!vm.cursor_loaded);
+        assert!(!vm.cursor_animating);
+        // cursor_state is what the host renders as a CSS cursor.
+        assert_eq!(vm.cursor_state(), "loaded=false visible=true current=0 frames=2 animating=false");
     }
 
     #[test]

@@ -82,6 +82,20 @@ pub fn set_cursor_pos(x: u32, y: u32) {
     });
 }
 
+/// Cursor state line (`loaded= visible= current= frames= animating=`) for the
+/// frontend's CSS cursor: `current` indexes the pre-extracted AI5WIN.EXE
+/// cursor images (see the `cursor_extract` example and `frontend/cursors/`).
+/// C hands the bitmap to the OS as a hardware cursor (`cursor.c`); the browser
+/// equivalent is swapping `cursor: url(...)`. Before the first run the game
+/// has no cursor of its own, so report the idle state.
+#[wasm_bindgen]
+pub fn get_cursor_state() -> String {
+    LAST_VM.with(|slot| match slot.borrow().as_ref() {
+        Some(vm) => vm.cursor_state(),
+        None => "loaded=false visible=true current=0 frames=2 animating=false".to_string(),
+    })
+}
+
 /// A snapshot of the current game state for the frontend HUD: instruction
 /// pointer, step/clock counts, park reason, call stack (which script is
 /// running), menu state, and mouse-cursor position — plus the registered

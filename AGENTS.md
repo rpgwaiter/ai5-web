@@ -28,6 +28,7 @@ nix develop --command cargo test --workspace                       # all synthet
 YUNO_GAME_DIR="$PWD/Games/YUNO" nix develop --command cargo test --workspace   # plus real-file tests
 nix develop --command wasm-pack build crates/yuno-web --target web --out-dir ../../wasm
 YUNO_GAME_DIR="$PWD/Games/YUNO" nix develop --command cargo run -q -p ai5-core --example run_script -- START.MES
+nix develop --command cargo run -q -p ai5-core --example cursor_extract -- Games/YUNO/AI5WIN.EXE frontend/cursors   # game-cursor PNGs (git-ignored)
 ```
 
 Shell output is sometimes garbled or missing. Redirect long output to a file

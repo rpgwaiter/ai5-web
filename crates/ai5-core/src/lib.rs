@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod arc;
 pub mod config;
+pub mod cursor;
 pub mod font;
 pub mod gp8;
 pub mod graphics;

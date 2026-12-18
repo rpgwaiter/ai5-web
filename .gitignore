@@ -12,3 +12,5 @@ Games/
 result
 
 **node_modules/
+# Pre-extracted game cursor images (cursor_extract example output)
+/frontend/cursors/

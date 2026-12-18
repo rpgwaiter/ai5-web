@@ -2463,12 +2463,13 @@ impl Vm {
                 Ok("OK (waited)")
             }
             // C (`util_wait_until`, `src/yuno.c`) is a do-while against a
-            // real-time timer: it runs `vm_peek` once even when the stop time
-            // has passed, then `vm_timer_tick`s 16 ms at a time until `stop`.
-            // The port pumps the animation once, then waits out the remaining
-            // real time via `wait_real`. C also fires procedure 110 (ACTIVATE)
-            // or 111 (CANCEL) when input arrives during the wait; the port
-            // does not (docs §7).
+            // real-time timer: it pumps `vm_peek`, checks ACTIVATE then
+            // CANCEL, and `vm_timer_tick`s 16 ms at a time until `stop` —
+            // running the body once even when the stop time has passed. A
+            // press fires procedure 110 (ACTIVATE) or 111 (CANCEL) and ends
+            // the wait early; that is how cutscenes are skipped. The port
+            // checks its edge-triggered queue between 16 ms wait slices.
+            // `util_wait_until2` ignores input in C too.
             YunoUtil::WaitUntil | YunoUtil::WaitUntil2 => {
                 if util == YunoUtil::WaitUntil
                     && (self.procedures[110].is_none() || self.procedures[111].is_none())
@@ -2476,10 +2477,25 @@ impl Vm {
                     return err("procedures 110-111 not defined in Util.wait_until");
                 }
                 let stop = self.expr_param(p, 1)?;
-                self.anim_execute();
-                let now = (self.now_ms)();
-                if (stop.wrapping_sub(now) as i32) > 0 {
-                    self.wait_real(stop.wrapping_sub(now))?;
+                loop {
+                    self.anim_execute();
+                    if util == YunoUtil::WaitUntil {
+                        // C re-checks ACTIVATE before CANCEL every tick.
+                        if self.input.take(crate::input::ACTIVATE) {
+                            self.call_procedure(110)?;
+                            return Ok("OK (skipped on activate)");
+                        }
+                        if self.input.take(crate::input::CANCEL) {
+                            self.call_procedure(111)?;
+                            return Ok("OK (skipped on cancel)");
+                        }
+                    }
+                    let now = (self.now_ms)();
+                    let remaining = stop.wrapping_sub(now) as i32;
+                    if remaining <= 0 {
+                        break;
+                    }
+                    self.wait_real((remaining as u32).min(16))?;
                 }
                 Ok("OK (waited)")
             }
@@ -2796,6 +2812,100 @@ mod tests {
         vm.push_input(crate::input::DOWN);
         vm.run_mes("T.MES").unwrap();
         assert_eq!(vm.mem.var32(18), Some(0));
+    }
+
+    // ---- wait_until skip (src/yuno.c: util_wait_until) ----
+
+    /// A script defining procedures 110/111, the `Util.wait_until` skip
+    /// handlers: 110 sets var16[20] = 110, 111 sets var16[21] = 111. Layout:
+    /// DEF_PROC 110 (skip -> 14), body, DEF_PROC 111 (skip -> 28), body, END.
+    fn skip_proc_script() -> Vec<u8> {
+        let mut code = Vec::new();
+        code.extend([0x14, 0x6e, 0xff]); // DEF_PROC 110
+        code.extend(14u32.to_le_bytes()); // skip -> DEF_PROC 111
+        code.extend([0x04, 0x14, 0xf1, 0x6e, 0x00, 0xff, 0x00]); // var16[20] = 110
+        code.extend([0x14, 0x6f, 0xff]); // DEF_PROC 111
+        code.extend(28u32.to_le_bytes()); // skip -> END
+        code.extend([0x04, 0x15, 0xf1, 0x6f, 0x00, 0xff, 0x00]); // var16[21] = 111
+        code.push(0x00); // END
+        code
+    }
+
+    /// A VM that has run [`skip_proc_script`], so procedures 110/111 are live.
+    fn skip_proc_vm() -> Vm {
+        let mut vm = vm_with(&[("T.MES", skip_proc_script())]);
+        vm.run_mes("T.MES").unwrap();
+        vm
+    }
+
+    // C `util_wait_until` (`src/yuno.c`): ACTIVATE fires procedure 110 and
+    // CANCEL procedure 111 during the wait, ending it early — the engine-side
+    // cutscene skip. The port consumes the matching press from its queue.
+    #[test]
+    fn wait_until_fires_skip_procedures() {
+        let mut vm = skip_proc_vm();
+        let stop = (vm.now_ms)() + 10_000;
+        let poll = ParamList { params: vec![VmParam::Expr(0), VmParam::Expr(stop)] };
+        vm.push_input(crate::input::ACTIVATE);
+        assert_eq!(
+            vm.run_util(YunoUtil::WaitUntil, &poll).unwrap(),
+            "OK (skipped on activate)"
+        );
+        assert_eq!(var16(&vm, 20), 110); // procedure 110 ran
+        assert!(vm.input.is_empty()); // the press was consumed
+        vm.push_input(crate::input::CANCEL);
+        assert_eq!(
+            vm.run_util(YunoUtil::WaitUntil, &poll).unwrap(),
+            "OK (skipped on cancel)"
+        );
+        assert_eq!(var16(&vm, 21), 111); // procedure 111 ran
+    }
+
+    // C checks only ACTIVATE/CANCEL in the wait loop; other presses stay
+    // queued for the script's next poll and the wait runs to completion.
+    #[test]
+    fn wait_until_ignores_other_presses() {
+        let mut vm = skip_proc_vm();
+        let stop = (vm.now_ms)() + 40;
+        let poll = ParamList { params: vec![VmParam::Expr(0), VmParam::Expr(stop)] };
+        vm.push_input(crate::input::UP);
+        assert_eq!(vm.run_util(YunoUtil::WaitUntil, &poll).unwrap(), "OK (waited)");
+        assert_eq!(vm.input.len(), 1); // UP still queued
+        assert_eq!(var16(&vm, 20), 0); // neither skip proc ran
+    }
+
+    // C's `util_wait_until2` never checks input — no skip handlers there.
+    #[test]
+    fn wait_until2_ignores_presses() {
+        let mut vm = skip_proc_vm();
+        let stop = (vm.now_ms)() + 40;
+        let poll = ParamList { params: vec![VmParam::Expr(0), VmParam::Expr(stop)] };
+        vm.push_input(crate::input::ACTIVATE);
+        assert_eq!(vm.run_util(YunoUtil::WaitUntil2, &poll).unwrap(), "OK (waited)");
+        assert_eq!(vm.input.len(), 1);
+    }
+
+    // The browser flow: a long wait budget-parks mid-flight; a press queued
+    // while parked is detected when the wait re-dispatches, skipping the
+    // scene.
+    #[test]
+    fn wait_until_skips_press_queued_during_budget_park() {
+        let mut vm = skip_proc_vm();
+        let stop = (vm.now_ms)() + 5_000;
+        let poll = ParamList { params: vec![VmParam::Expr(0), VmParam::Expr(stop)] };
+        // A 1 ms budget: the wait parks almost immediately.
+        vm.budget_deadline = Some((vm.now_ms)() + 1);
+        let e = vm.run_util(YunoUtil::WaitUntil, &poll).unwrap_err();
+        assert!(e.parked);
+        // A press arrives while the host is between chunks.
+        vm.push_input(crate::input::ACTIVATE);
+        vm.budget_deadline = None;
+        // The re-dispatched wait detects it and fires the skip handler.
+        assert_eq!(
+            vm.run_util(YunoUtil::WaitUntil, &poll).unwrap(),
+            "OK (skipped on activate)"
+        );
+        assert_eq!(var16(&vm, 20), 110);
     }
 
     // ---- menu (src/menu.c) ----

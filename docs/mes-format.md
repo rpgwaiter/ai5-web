@@ -417,7 +417,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 201 | util_bgm_play | STUB |
 | 202, 203 | bgm / se is_playing | OK (0) |
 | 210 | util_get_ticks | OK (virtual clock) |
-| 211, 212 | wait_until | OK (waited; real-time to the stop tick). 211 needs procedures 110 and 111; C's ACTIVATE/CANCEL skip (procs 110/111) is not ported |
+| 211, 212 | wait_until | OK (waited; real-time to the stop tick). 211 needs procedures 110 and 111; ACTIVATE fires 110, CANCEL fires 111, and the wait ends early — C's cutscene skip. The port checks its edge-triggered press queue between 16 ms wait slices instead of polling C's level-triggered keyboard |
 | 214 | util_bgm_is_fading | OK (0) |
 
 MENUEXEC (statement `0x15`) is ported: it runs the menu loop and parks for

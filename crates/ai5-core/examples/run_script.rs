@@ -68,6 +68,9 @@ fn main() {
     while vm.is_parked() {
         println!("-- parked ({:?}); keys: enter=activate q=cancel wasd=directions",
             vm.park_reason());
+        // Engine state snapshot (ip, steps, call stack, menu, cursor, animation)
+        // so a parked menu is diagnosable from the run output alone.
+        println!("{}", vm.debug_state());
         let Some(evt) = read_key() else { break };
         vm.push_input(evt);
         result = vm.tick();

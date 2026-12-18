@@ -611,7 +611,8 @@ impl Vm {
              menu: in_loop={} index={} initialized={}\n\
              input_queue: {}\n\
              text cursor: ({}, {})\n\
-             mouse cursor: ({}, {}) loaded={} visible={}",
+             mouse cursor: ({}, {}) loaded={} visible={}\n\
+             animation: frames={} active_streams={}",
             self.ip.code, self.ip.ptr,
             self.steps, self.clock_ms,
             park,
@@ -620,6 +621,7 @@ impl Vm {
             self.input.len(),
             self.sv16(sys16::TEXT_CURSOR_X), self.sv16(sys16::TEXT_CURSOR_Y),
             self.cursor_x, self.cursor_y, self.cursor_loaded, self.cursor_visible,
+            self.anim.frames_advanced, self.anim.active_streams(),
         )
     }
 

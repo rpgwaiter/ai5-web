@@ -601,6 +601,8 @@ pub struct AnimEngine {
     pub anim_frame_t: u32,
     /// Last frame stamp (`anim_prev_frame_t`, static in `anim_execute`).
     prev_frame_t: u32,
+    /// Animation frames pumped since engine start, for the debug HUD.
+    pub frames_advanced: u64,
 }
 
 impl Default for AnimEngine {
@@ -619,6 +621,7 @@ impl AnimEngine {
             anim_draw_call_size: 33,
             anim_frame_t: ANIM_FRAME_T,
             prev_frame_t: 0,
+            frames_advanced: 0,
         }
     }
 
@@ -934,6 +937,7 @@ impl AnimEngine {
             return;
         }
         self.prev_frame_t = clock_ms;
+        self.frames_advanced += 1;
         let anim_type = self.anim_type;
         let size = self.anim_draw_call_size;
         let mut frame = AnimFrame::new(mem, gfx, anim_type, size, SRC_I_YUNO);
@@ -943,6 +947,14 @@ impl AnimEngine {
             }
             self.streams[i].execute(&mut frame);
         }
+    }
+
+    /// Streams that are running (not halted or paused), for the debug HUD.
+    pub fn active_streams(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|s| !matches!(s.state, AnimState::Halted | AnimState::Paused))
+            .count()
     }
 }
 

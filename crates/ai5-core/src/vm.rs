@@ -1737,13 +1737,125 @@ impl Vm {
     }
 
 
-    /// Advance for one glyph on the English path. C's `en_char_size`
-    /// (`yuno.c`) consults the `char_size_p` table at size 16 and
-    /// special-cases full-width `:`/space, but every one of those widths is
-    /// MS PGothic's metric. This page ships substitute faces, so each
-    /// character advances by the face's own glyph advance — C's fallback
-    /// (`gfx_text_size_char`) — at every size; see docs §7 row 16.
+    /// `char_size_p` (`yuno.c`): MS PGothic's pixel advances at size 16,
+    /// used verbatim by [`Self::en_char_size`].
+    const CHAR_SIZE_P: [u8; 128] = {
+        let mut t = [0u8; 128];
+        t[b' ' as usize] = 6;
+        t[b'!' as usize] = 5;
+        t[b'"' as usize] = 9;
+        t[b'#' as usize] = 9;
+        t[b'$' as usize] = 9;
+        t[b'%' as usize] = 9;
+        t[b'&' as usize] = 11;
+        t[b'\'' as usize] = 4;
+        t[b'(' as usize] = 6;
+        t[b')' as usize] = 6;
+        t[b'*' as usize] = 9;
+        t[b'+' as usize] = 9;
+        t[b',' as usize] = 4;
+        t[b'-' as usize] = 9;
+        t[b'.' as usize] = 4;
+        t[b'/' as usize] = 9;
+        t[b'0' as usize] = 9;
+        t[b'1' as usize] = 9;
+        t[b'2' as usize] = 9;
+        t[b'3' as usize] = 9;
+        t[b'4' as usize] = 9;
+        t[b'5' as usize] = 9;
+        t[b'6' as usize] = 9;
+        t[b'7' as usize] = 9;
+        t[b'8' as usize] = 9;
+        t[b'9' as usize] = 9;
+        t[b':' as usize] = 4;
+        t[b';' as usize] = 4;
+        t[b'<' as usize] = 9;
+        t[b'=' as usize] = 9;
+        t[b'>' as usize] = 9;
+        t[b'?' as usize] = 8;
+        t[b'@' as usize] = 12;
+        t[b'A' as usize] = 11;
+        t[b'B' as usize] = 11;
+        t[b'C' as usize] = 12;
+        t[b'D' as usize] = 11;
+        t[b'E' as usize] = 10;
+        t[b'F' as usize] = 10;
+        t[b'G' as usize] = 12;
+        t[b'H' as usize] = 11;
+        t[b'I' as usize] = 5;
+        t[b'J' as usize] = 10;
+        t[b'K' as usize] = 11;
+        t[b'L' as usize] = 10;
+        t[b'M' as usize] = 13;
+        t[b'N' as usize] = 11;
+        t[b'O' as usize] = 12;
+        t[b'P' as usize] = 11;
+        t[b'Q' as usize] = 12;
+        t[b'R' as usize] = 11;
+        t[b'S' as usize] = 11;
+        t[b'T' as usize] = 10;
+        t[b'U' as usize] = 11;
+        t[b'V' as usize] = 11;
+        t[b'W' as usize] = 13;
+        t[b'X' as usize] = 11;
+        t[b'Y' as usize] = 10;
+        t[b'Z' as usize] = 10;
+        t[b'[' as usize] = 6;
+        t[b'\\' as usize] = 9;
+        t[b']' as usize] = 6;
+        t[b'^' as usize] = 8;
+        t[b'_' as usize] = 6;
+        t[b'`' as usize] = 8;
+        t[b'a' as usize] = 9;
+        t[b'b' as usize] = 9;
+        t[b'c' as usize] = 9;
+        t[b'd' as usize] = 9;
+        t[b'e' as usize] = 9;
+        t[b'f' as usize] = 6;
+        t[b'g' as usize] = 8;
+        t[b'h' as usize] = 9;
+        t[b'i' as usize] = 4;
+        t[b'j' as usize] = 5;
+        t[b'k' as usize] = 8;
+        t[b'l' as usize] = 4;
+        t[b'm' as usize] = 13;
+        t[b'n' as usize] = 9;
+        t[b'o' as usize] = 9;
+        t[b'p' as usize] = 9;
+        t[b'q' as usize] = 9;
+        t[b'r' as usize] = 7;
+        t[b's' as usize] = 8;
+        t[b't' as usize] = 7;
+        t[b'u' as usize] = 9;
+        t[b'v' as usize] = 9;
+        t[b'w' as usize] = 11;
+        t[b'x' as usize] = 8;
+        t[b'y' as usize] = 9;
+        t[b'z' as usize] = 8;
+        t[b'{' as usize] = 5;
+        t[b'|' as usize] = 5;
+        t[b'}' as usize] = 5;
+        t[b'~' as usize] = 8;
+        t
+    };
+
+    /// Advance for one glyph on the English path. Port of `en_char_size`
+    /// (`yuno.c`): at size 16 the static `char_size_p` table wins (with
+    /// full-width `:`/space special-cased); any other size uses the face's
+    /// own advance (`gfx_text_size_char`). With the msgothic ENG face the
+    /// table and the face's metrics agree.
     fn en_char_size(&self, ch: u32) -> u32 {
+        if self.fonts.current_size() == Some(16) {
+            if ch < 128 && Self::CHAR_SIZE_P[ch as usize] != 0 {
+                return Self::CHAR_SIZE_P[ch as usize] as u32;
+            }
+            if ch == 0xff1a {
+                return 9; // full-width ':'
+            }
+            if ch == 0x3000 {
+                return 12; // full-width space
+            }
+        }
         self.fonts.char_width(char::from_u32(ch).unwrap_or('\u{FFFD}'))
     }
 
@@ -4745,19 +4857,24 @@ mod tests {
     }
 
     #[test]
-    fn en_char_size_uses_face_advances() {
-        // Substitute faces ship instead of MS PGothic, so the English path
-        // advances by the face's own metrics at every size (docs §7 row 16).
+    fn en_char_size_uses_char_size_p_at_16() {
+        // `en_char_size` (yuno.c): at size 16 the char_size_p table wins
+        // for ASCII, with full-width `:`/space special-cased; every other
+        // size (and non-ASCII at 16) uses the face advance (docs §7).
         let mut vm = vm_with(&[]);
         vm.fonts
             .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
             .expect("font parses");
         assert!(vm.fonts.set_size(16, false));
+        assert_eq!(vm.en_char_size(b'A' as u32), 11);
+        assert_eq!(vm.en_char_size(b' ' as u32), 6);
+        assert_eq!(vm.en_char_size(0xff1a), 9); // full-width ':'
+        assert_eq!(vm.en_char_size(0x3000), 12); // full-width space
+        // Non-ASCII at 16 falls back to the face advance.
+        assert_eq!(vm.en_char_size(0x30C2), vm.fonts.char_width('タ'));
+        // Other sizes use the face advance too.
+        assert!(vm.fonts.set_size(18, false));
         assert_eq!(vm.en_char_size(b'A' as u32), vm.fonts.char_width('A'));
-        assert_eq!(vm.en_char_size(b' ' as u32), vm.fonts.char_width(' '));
-        // Full-width characters use the face advance too (no C special cases).
-        assert_eq!(vm.en_char_size(0xff1a), vm.fonts.char_width('：'));
-        assert_eq!(vm.en_char_size(0x3000), vm.fonts.char_width('　'));
     }
 
     #[test]
@@ -4778,7 +4895,7 @@ mod tests {
         let wc = vm.en_char_size(b'C' as u32);
         let wd = vm.en_char_size(b'D' as u32);
         vm.draw_text(b"AB").unwrap();
-        // x = 2*8 = 16, then the face's advances for A and B.
+        // x = 2*8 = 16, then the ENG advances for A and B.
         let x1 = 16 + wa + wb;
         assert_eq!(u32::from(vm.eng_x_last), x1);
         assert_eq!(u32::from(vm.sv16(sys16::TEXT_CURSOR_X)), ((x1 + 7) & !7) / 8);

@@ -8,7 +8,8 @@
 //!
 //! Divergences from C (also recorded in `docs/mes-format.md` section 7):
 //! - Solid rendering is approximated by thresholding fontdue's antialiased
-//!   coverage at 128 (SDL_ttf renders mono/1-bit in Solid mode).
+//!   coverage (SDL_ttf renders mono/1-bit in Solid mode; FreeType's mono
+//!   paints partial strokes a half-coverage threshold would drop).
 //! - `TTF_STYLE_BOLD` (the `weight` argument of SYS 0) has no fontdue
 //!   equivalent and is ignored.
 //! - Kerning is not applied: the Japanese layout advances a fixed `char_space`
@@ -23,6 +24,14 @@ use fontdue::{Font, FontSettings};
 
 use crate::graphics::GraphicsState;
 use crate::s2u;
+
+/// Coverage at which a Solid-rendered (mono) glyph pixel counts as on.
+/// fontdue only produces antialiased coverage; C's indexed blit paints
+/// mono glyphs at full strength (`text_antialias = false`), so the port
+/// approximates the mono raster by thresholding. FreeType's mono renderer
+/// paints partial strokes that half-coverage would drop, so the threshold
+/// sits lower.
+const MONO_COVERAGE: u8 = 64;
 
 
 
@@ -60,9 +69,10 @@ struct SizedFont {
 /// "large" face (Kosugi), matching `gfx_text_set_size`'s `size <= 18 ?
 /// FONT_SMALL : FONT_LARGE`. With `yuno_eng` set (the English TLWiki
 /// build) every size uses the "eng" face, matching C's `yuno_eng ?
-/// FONT_ENG : ...`. ai5-sdl2 pairs FONT_ENG with NotoSansJP-Thin, but its
-/// hairline strokes vanish at browser raster sizes; the page serves
-/// Kosugi-Regular (regular weight) instead — see docs §7.
+/// FONT_ENG : ...`. C pairs the ENG build with `msgothic.ttc` face 1
+/// (MS PGothic, `gfx_text_init` in text.c); the host supplies that
+/// collection when present and [`FontLibrary::set_eng_font`] extracts the
+/// face. Without it the page falls back to Kosugi — see docs §7.
 #[derive(Default)]
 pub struct FontLibrary {
     small: Option<Rc<Font>>,
@@ -131,8 +141,18 @@ impl FontLibrary {
     }
 
     /// Register the English face (`FONT_ENG` in `text.c`), used at every
-    /// size when `yuno_eng` is set.
+    /// size when `yuno_eng` is set. Accepts a bare font or a TrueType
+    /// collection: C's `gfx_text_init` pairs `msgothic.ttc` with face 1
+    /// (MS PGothic) for the ENG build, so a `ttcf` is extracted to that
+    /// face before rasterizing.
     pub fn set_eng_font(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let extracted;
+        let bytes: &[u8] = if bytes.starts_with(b"ttcf") {
+            extracted = extract_ttc_face(bytes, 1).map_err(|e| format!("eng font: {}", e))?;
+            &extracted
+        } else {
+            bytes
+        };
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|e| format!("eng font: {}", e))?;
         self.eng = Some(Rc::new(font));
@@ -286,16 +306,74 @@ impl FontLibrary {
                     break;
                 }
                 // C's indexed blit paints any non-zero coverage
-                // (`glyph_blit_indexed`: `if (*src_p != 0)`) and renders
-                // solid glyphs (`text_antialias = false`), so edge pixels
-                // get the foreground index — no blending, no dropped
-                // partial coverage.
-                if g.coverage[sy * g.width + sx] != 0 {
+                // (`glyph_blit_indexed`: `if (*src_p != 0)`) because
+                // Solid-rendered glyphs are mono and carry no partial
+                // coverage. fontdue's antialiased coverage approximates
+                // the mono raster by thresholding at [`MONO_COVERAGE`].
+                if g.coverage[sy * g.width + sx] >= MONO_COVERAGE {
                     gs.set_index(i, bx + gx as i32 + col, by + gy as i32 + row, fg);
                 }
             }
         }
     }
+}
+
+fn be16(bytes: &[u8], off: usize) -> Result<u16, String> {
+    bytes
+        .get(off..off + 2)
+        .map(|s| u16::from_be_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| format!("ttc: truncated read at {:#x}", off))
+}
+
+fn be32(bytes: &[u8], off: usize) -> Result<u32, String> {
+    bytes
+        .get(off..off + 4)
+        .map(|s| u32::from_be_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| format!("ttc: truncated read at {:#x}", off))
+}
+
+/// Extract one face of a TrueType Collection (`ttcf`) as a standalone
+/// font.
+///
+/// C reads collections through FreeType; `fontdue` cannot, so the port
+/// extracts the face itself. Table offsets inside a `ttcf` are absolute
+/// file offsets: the face's sfnt header and table directory are copied
+/// verbatim (checksums stay valid) and each table's bytes are re-laid-out
+/// after the directory with the record offset rewritten.
+pub fn extract_ttc_face(bytes: &[u8], index: u32) -> Result<Vec<u8>, String> {
+    let err = |m: String| format!("ttc: {}", m);
+    if !bytes.starts_with(b"ttcf") {
+        return Err(err("not a ttcf collection".to_string()));
+    }
+    let num = be32(bytes, 8).map_err(err)?;
+    let index = index as usize;
+    if index >= num as usize {
+        return Err(err(format!("face {} of {}", index, num)));
+    }
+    let face = be32(bytes, 12 + 4 * index).map_err(err)? as usize;
+    let nt = be16(bytes, face + 4).map_err(err)? as usize;
+    let dir_end = face
+        .checked_add(12 + 16 * nt)
+        .ok_or_else(|| err("face overflows file".to_string()))?;
+    if dir_end > bytes.len() {
+        return Err(err("truncated face directory".to_string()));
+    }
+    let mut out = Vec::with_capacity(dir_end + 64);
+    out.extend_from_slice(&bytes[face..dir_end]);
+    let mut pos = (12 + 16 * nt) as u32;
+    for j in 0..nt {
+        let r = face + 12 + 16 * j;
+        let off = be32(bytes, r + 8).map_err(err)? as usize;
+        let len = be32(bytes, r + 12).map_err(err)? as usize;
+        let end = off.checked_add(len).ok_or_else(|| err("table overflows file".to_string()))?;
+        let src = bytes
+            .get(off..end)
+            .ok_or_else(|| err(format!("table {} out of range", j)))?;
+        out.extend_from_slice(src);
+        out[12 + 16 * j + 8..][..4].copy_from_slice(&pos.to_be_bytes());
+        pos += len as u32;
+    }
+    Ok(out)
 }
 
 /// `sjis_char2unicode` in `nulib/src/utfsjis.c`: decode one Shift-JIS
@@ -409,5 +487,60 @@ mod tests {
         let a = fl.glyph(0x30C2).unwrap();
         let b = fl.glyph(0x30C2).unwrap();
         assert!(Rc::ptr_eq(&a, &b));
+    }
+
+    /// A valid `ttcf` wrapping the given faces: each face is a copy of a
+    /// single-face font with its table offsets rebased to the face's
+    /// position in the collection (offsets inside a `ttcf` are absolute).
+    fn synthetic_ttc(faces: &[&[u8]]) -> Vec<u8> {
+        let n = faces.len();
+        let mut offs = Vec::with_capacity(n);
+        let mut cursor = 12 + 4 * n;
+        for f in faces {
+            offs.push(cursor);
+            cursor += f.len();
+        }
+        let mut out = b"ttcf".to_vec();
+        out.extend_from_slice(&0u32.to_be_bytes()); // version 1.0
+        out.extend_from_slice(&(n as u32).to_be_bytes());
+        for o in &offs {
+            out.extend_from_slice(&(*o as u32).to_be_bytes());
+        }
+        for (k, f) in faces.iter().enumerate() {
+            let nt = u16::from_be_bytes(f[4..6].try_into().unwrap()) as usize;
+            let mut copy = f.to_vec();
+            for j in 0..nt {
+                let r = 12 + 16 * j;
+                let off = u32::from_be_bytes(copy[r + 8..r + 12].try_into().unwrap());
+                copy[r + 8..r + 12].copy_from_slice(&(off + offs[k] as u32).to_be_bytes());
+            }
+            out.extend_from_slice(&copy);
+        }
+        out
+    }
+
+    #[test]
+    fn ttc_extraction_matches_single_face_parse() {
+        let ttc = synthetic_ttc(&[FONT_BYTES]);
+        let face = extract_ttc_face(&ttc, 0).expect("extract");
+        assert!(extract_ttc_face(&ttc, 1).is_err(), "face 1 of a 1-face ttc");
+        let a = Font::from_bytes(face, FontSettings::default()).expect("parse extracted");
+        let b = Font::from_bytes(FONT_BYTES, FontSettings::default()).expect("parse original");
+        let (m1, c1) = a.rasterize('A', 16.0);
+        let (m2, c2) = b.rasterize('A', 16.0);
+        assert_eq!(m1.xmin, m2.xmin);
+        assert_eq!(m1.width, m2.width);
+        assert_eq!(c1, c2);
+    }
+
+    #[test]
+    fn eng_font_accepts_ttc_collection() {
+        // set_eng_font extracts face 1 of a collection (C's msgothic.ttc
+        // pairing) instead of rejecting the bytes.
+        let mut fl = library();
+        let ttc = synthetic_ttc(&[FONT_BYTES, FONT_BYTES]);
+        assert!(fl.set_eng_font(&ttc).is_ok());
+        assert!(fl.set_size(16, true));
+        assert!(fl.char_width('A') > 0);
     }
 }

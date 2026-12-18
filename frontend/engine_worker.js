@@ -21,14 +21,17 @@ import('/wasm/yuno_web.js').then(async (mod) => {
     await mod.default('/wasm/yuno_web_bg.wasm');
     console.log('[engine-worker] wasm engine instantiated');
 
-    // One engine call. `press` = push_input(code) + tick(), atomically.
+    // One engine call. `press` = push_input(code) + run_chunk(chunk_ms), atomically.
     const call = (fn, args) => {
         if (fn === 'press') {
             // Log the exact moment the engine takes a key, so the relay path
-            // is visible even apart from the main-thread logging.
-            console.log(`[engine-worker] relaying input code ${args[0]} to the VM (push_input + tick)`);
+            // is visible even apart from the main-thread logging. The resume
+            // is one bounded chunk (run_chunk); the caller streams the rest
+            // so a long resume like the intro renders frame-by-frame instead
+            // of freezing the screen in a single blocking tick.
+            console.log(`[engine-worker] relaying input code ${args[0]} to the VM (push_input + run_chunk)`);
             mod.push_input(args[0]);
-            return mod.tick();
+            return mod.run_chunk(args[1]);
         }
         switch (fn) {
             case 'register_file':        return mod.register_file(args[0], args[1]);

@@ -1,11 +1,14 @@
-// Chunked streaming loop for long script runs (the title intro).
+// Chunked streaming loop for long engine runs (the title intro) and for
+// key-press resumes.
 //
-// The intro animates inside the engine over a few seconds. `run_script`
-// returns only the final framebuffer, so the page used to show the menu pop
-// in after the intro had already played offscreen. Instead the VM runs in
-// real-time-bounded chunks (`run_script_bounded` / `run_chunk`): each chunk
-// renders one frame, and the loop repeats until the VM truly parks (menu
-// input) or the run finishes/errors (`stream_done`).
+// The intro animates inside the engine over many seconds and runs tens of
+// millions of VM steps. A single unbounded `tick` (or `run_script`) returns
+// only the final framebuffer, so the page would either show the menu pop in
+// after the intro had already played offscreen — or, worse, freeze while all
+// those steps run in one blocking call. Instead the VM runs in real-time
+// bounded chunks (`run_chunk`): each chunk renders one frame, and the loop
+// repeats until the VM truly parks (menu input) or the run finishes/errors
+// (`stream_done`).
 //
 // Split out of main.js so the loop is unit-testable without a browser (see
 // streaming.test.mjs): main.js supplies `callEngine` (the worker RPC) and
@@ -22,23 +25,18 @@ export const CHUNK_MS = 33;
 // this bounds a pathological "parks but never advances" script.
 export const MAX_CHUNKS = 20_000;
 
-// Run `archive`/`entry` in the worker in streaming mode.
-//
-// `callEngine(fn, args)` is the promise-based worker RPC; `drawFrame(pixels)`
-// renders one BGRA framebuffer (byte array). Resolves with the number of
-// frames rendered; throws if the engine errors.
-export async function streamScript(callEngine, drawFrame, archive, entry) {
+// Pull bounded chunks from the parked/streaming VM until it stops, rendering
+// one frame per chunk. Used to finish a script run and to stream a resume
+// after a key press, so a long resume (the intro cutscene) plays visibly
+// instead of freezing the screen in one blocking tick. `callEngine(fn, args)`
+// is the promise-based worker RPC; `drawFrame(pixels)` renders one BGRA
+// framebuffer (byte array). Resolves with the number of frames rendered;
+// throws if the engine errors or the chunk cap is hit.
+export async function streamParkedChunks(callEngine, drawFrame) {
   let frames = 0;
-  let pixels = await callEngine('run_script_bounded', [archive, entry, CHUNK_MS]);
-  if (pixels && pixels.length) {
-    drawFrame(pixels);
-    frames++;
-  }
-  // Keep pulling chunks while the VM is parked mid-stream on its budget.
-  // A real input park or a finished/errored run stops the loop.
   let done = await callEngine('stream_done', []);
   for (let i = 0; !done && i < MAX_CHUNKS; i++) {
-    pixels = await callEngine('run_chunk', [CHUNK_MS]);
+    const pixels = await callEngine('run_chunk', [CHUNK_MS]);
     if (pixels && pixels.length) {
       drawFrame(pixels);
       frames++;
@@ -48,5 +46,20 @@ export async function streamScript(callEngine, drawFrame, archive, entry) {
   if (!done) {
     throw new Error(`streaming hit the chunk cap (${MAX_CHUNKS}) without the VM parking`);
   }
+  return frames;
+}
+
+// Run `archive`/`entry` in the worker in streaming mode: the first bounded
+// chunk (`run_script_bounded`) starts the script and renders a frame, then
+// `streamParkedChunks` pulls the rest until the VM parks. Resolves with the
+// number of frames rendered; throws if the engine errors.
+export async function streamScript(callEngine, drawFrame, archive, entry) {
+  const pixels = await callEngine('run_script_bounded', [archive, entry, CHUNK_MS]);
+  let frames = 0;
+  if (pixels && pixels.length) {
+    drawFrame(pixels);
+    frames++;
+  }
+  frames += await streamParkedChunks(callEngine, drawFrame);
   return frames;
 }

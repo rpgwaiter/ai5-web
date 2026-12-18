@@ -10,7 +10,7 @@
 // worker).
 
 import { GameFileDownloader } from './downloader.js';
-import { streamScript } from './streaming.js';
+import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
 
 const canvas = document.getElementById('game-canvas');
 const gameStatus = document.getElementById('game-status');
@@ -47,6 +47,10 @@ let engineBusy = 0;         // slow operations in flight
 let engineParked = false;
 let engineStatus = 'not started';
 let engineParkReason = null;
+// True while a key-press resume is streaming chunk-by-chunk (the intro).
+// Further presses are dropped until it finishes so they can't interleave
+// with the in-flight run_chunk loop in the worker.
+let resumeStreaming = false;
 
 // Call an engine function in the worker and await its result. `args` is an
 // array; `transfer` (optional) lists ArrayBuffers to move rather than copy —
@@ -172,6 +176,9 @@ function updatePlayStatus() {
 }
 
 // Feed one press to the parked VM (in the worker), resume it, and redraw.
+// The resume is streamed chunk-by-chunk (streamParkedChunks), so a long
+// resume like the title intro plays frame-by-frame instead of freezing the
+// screen while one blocking tick runs millions of VM steps.
 function handleInput(code, keyName) {
   const label = keyName ? `${keyName} → ${inputName(code)} (${code})`
                         : `${inputName(code)} (${code})`;
@@ -184,18 +191,29 @@ function handleInput(code, keyName) {
     logInput(`${label}: DROPPED — engine is not parked (last status: ${engineStatus})`);
     return;
   }
+  if (resumeStreaming) {
+    logInput(`${label}: DROPPED — a resume is already streaming`);
+    return;
+  }
   logInput(`${label}: RELAYED to engine (parked: ${engineParkReason || 'unknown'})`);
 
-  // `press` is atomic in the worker (push_input + tick), so rapid presses can't
-  // interleave a push between another press's push and tick.
-  callEngine('press', [code])
+  // `press` queues the key and resumes one bounded chunk atomically in the
+  // worker; `streamParkedChunks` then pulls the remaining chunks so the whole
+  // resume renders. `resumeStreaming` blocks further presses until it ends.
+  resumeStreaming = true;
+  callEngine('press', [code, CHUNK_MS])
     .then((fb) => {
       if (fb && fb.length) drawFramebuffer(fb);
+      return streamParkedChunks(callEngine, drawFramebuffer);
+    })
+    .then(() => {
+      resumeStreaming = false;
       logInput(`${label}: engine consumed it and redrew`);
       refreshEngineState().then(updatePlayStatus).catch(() => { /* status refresh is best-effort */ });
       refreshGameHud();
     })
     .catch((err) => {
+      resumeStreaming = false;
       logInput(`${label}: tick failed: ${err}`);
       gameStatus.textContent = `tick failed: ${err}`;
       callEngine('take_syscall_trace', []).then(renderTrace).catch(() => { /* engine absent */ });

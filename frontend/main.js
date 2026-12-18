@@ -10,6 +10,7 @@
 // worker).
 
 import { GameFileDownloader } from './downloader.js';
+import { AudioPlayer } from './audio.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
 
 const canvas = document.getElementById('game-canvas');
@@ -24,6 +25,9 @@ const engineBusyEl = document.getElementById('engine-busy');
 const gameHudEl = document.getElementById('game-hud');
 const variantSelect = document.getElementById('variant-select');
 const downloader = new GameFileDownloader();
+// BGM/SE playback lives on the main thread (Web Audio); the worker drains
+// the engine's audio events and pushes them here.
+const audioPlayer = new AudioPlayer(callEngine);
 
 // ------------------------------------------------------------- engine worker
 
@@ -498,6 +502,10 @@ async function loadEngine() {
     }
     if (data.type === 'error') {
       errorReject(new Error(data.message));
+      return;
+    }
+    if (data.type === 'audio') {
+      audioPlayer.handleEvents(data.events);
       return;
     }
     const p = pending.get(data.id);

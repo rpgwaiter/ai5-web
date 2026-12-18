@@ -13,6 +13,11 @@
 // of an id: { type: 'ready', framebuffer_size } on success, or
 // { type: 'error', message } if instantiation fails.
 //
+// Audio: the worker has no audio access, so after every run-type call it
+// drains the VM's audio events and pushes them to the main thread, which
+// plays them with Web Audio: { type: 'audio', events }. The main thread
+// reports decoded track lengths back with audio_set_duration.
+//
 // `press` is a composite op: it queues a key and resumes the VM in one atomic
 // step, so rapid key presses cannot interleave a push between another press's
 // push and its tick.
@@ -51,16 +56,28 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'get_cursor_state':     return mod.get_cursor_state();
             case 'get_game_state':       return mod.get_game_state();
             case 'tick':                 return mod.tick();
+            case 'audio_set_duration':   return mod.audio_set_duration(args[0], args[1]);
             default:
                 throw new Error(`unknown engine call: ${fn}`);
         }
     };
+
+    // Engine calls that advance the VM can produce audio events.
+    const RUN_FNS = new Set(['run_script', 'run_script_bounded', 'run_chunk', 'press', 'tick']);
 
     self.onmessage = (ev) => {
         const { id, fn, args } = ev.data;
         try {
             const result = call(fn, args);
             self.postMessage({ id, result });
+            if (RUN_FNS.has(fn)) {
+                // The VM hands over audio events as JSON (wasm-bindgen cannot
+                // marshal non-Copy structs); the main thread plays them.
+                const events = JSON.parse(mod.take_audio_events());
+                if (events.length) {
+                    self.postMessage({ type: 'audio', events });
+                }
+            }
         } catch (e) {
             // wasm-bindgen surfaces a Rust `Err` as a thrown exception; report
             // it back so the page can show the VM's stop reason.

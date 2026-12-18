@@ -386,6 +386,70 @@ pub fn stream_done() -> bool {
     })
 }
 
+/// Audio events the VM produced since the last call, as a JSON array:
+/// `{channel, kind, name, gain, ms, stop}` per event (`kind` is "play"/
+/// "stop"/"volume"/"fade"). The worker drains these after each run and
+/// forwards them to the main-thread Web Audio player; the VM tracks channel
+/// state (so scripts can query playback) but never plays audio itself
+/// (divergence, docs §7).
+#[wasm_bindgen]
+pub fn take_audio_events() -> String {
+    let events = LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.take_audio_events(),
+        None => Vec::new(),
+    });
+    let mut out = String::from("[");
+    for (i, e) in events.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let kind = match e.kind {
+            ai5_core::audio::AudioEventKind::Play => "play",
+            ai5_core::audio::AudioEventKind::Stop => "stop",
+            ai5_core::audio::AudioEventKind::SetVolume => "volume",
+            ai5_core::audio::AudioEventKind::Fade => "fade",
+        };
+        out.push_str(&format!(
+            "{{\"channel\":{},\"kind\":\"{}\",\"name\":\"{}\",\"gain\":{},\"ms\":{},\"stop\":{}}}",
+            e.channel,
+            kind,
+            json_escape(&e.name),
+            e.gain,
+            e.ms,
+            e.stop
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// Escape a string for JSON (track names are ASCII archive entries, but be
+/// safe).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The main thread reports a decoded track's length (ms) so one-shot SE
+/// playback can end — C's mixer knows when a chunk finishes on its own. The
+/// BGM repeats and ignores it.
+#[wasm_bindgen]
+pub fn audio_set_duration(channel: u8, ms: u32) {
+    LAST_VM.with(|slot| {
+        if let Some(vm) = slot.borrow_mut().as_mut() {
+            vm.audio_set_duration(channel as usize, ms);
+        }
+    });
+}
+
 /// The current framebuffer of the stored VM as little-endian BGRA bytes.
 fn framebuffer_bytes() -> Vec<u8> {
     LAST_VM.with(|slot| match slot.borrow().as_ref() {

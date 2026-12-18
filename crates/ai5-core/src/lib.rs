@@ -5,6 +5,7 @@
 
 pub mod anim;
 pub mod arc;
+pub mod audio;
 pub mod config;
 pub mod cursor;
 pub mod font;

@@ -367,6 +367,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 26 | Animation pumping (`anim_execute`) is gated on the **real** clock, not `clock_ms` | C gates on `vm_get_ticks()` = `SDL_GetTicks()` (real time). `clock_ms` is VM-managed and can drift from real time; a virtual-clock gate freezes the pumps while the script busy-waits on `util_anim_running` — the streams never reach HALTED and the run dies on the step cap. With the real-clock gate the streams complete and the waits end, as in C |
 | 27 | Bounded runs: `run_bounded`/`run_mes_bounded` arm a real-time budget (`now_ms` clock); a statement that reads past the deadline parks with `ParkReason::TimeBudget` at its own start, so resume re-runs it exactly once. The wasm host streams the intro in ~33 ms chunks and renders each chunk's framebuffer (`run_script_bounded`/`run_chunk`/`stream_done` in `yuno-web`; loop in `frontend/streaming.js`) | C renders inside its own frame loop and never hands control back mid-run. Port innovation for browser frame streaming (row 22): without it the intro plays offscreen and only the final title menu is visible. Internal waits (`wait_real`) check the budget and park mid-wait — the absolute target is stashed in `pending_wait` and the re-dispatched syscall resumes there — so a chunk never overshoots a wait |
 | 28 | Game-cursor bitmaps are pre-extracted from AI5WIN.EXE's PE resources (`cursor.rs`, a port of `cursor_init`/`read_cursors`/`read_cursor` in `src/cursor.c`) by the `cursor_extract` example into `frontend/cursors/` (git-ignored) and shown as a CSS `cursor: url(...)` on the canvas, driven by `get_cursor_state` (`loaded/visible/current/frames/animating`). The VM tracks the active image index (`cursor_current`, set by `System.Cursor.function[4]`); the frontend alternates the two animation frames every 500 ms while animating | C hands bitmaps to the OS as hardware cursors (`SDL_CreateColorCursor`/`SDL_CreateCursor`) and alternates frames on an SDL timer (`anim_cb`, `cursor.c`). The browser has no in-page hardware cursor, so the CSS cursor is the equivalent. `cursor_load`'s `nr_cursors` bounds check is not reproducible at runtime (no exe in wasm); unknown indices fall back to the system pointer. Palette indices past `colors_used` read as black instead of C's uninitialized stack |
+| 29 | Audio playback is host-driven: the VM tracks channel state (game volume 0-31, fades, `is_playing`/`is_fading`) and records play/stop/volume/fade events (`audio.rs`, port of `channel_*` in `src/audio_sdl_mixer.c` + `classics_audio`'s volume helpers); the worker drains them after each run and forwards them to the main-thread Web Audio player (`frontend/audio.js`), which fetches pre-extracted track WAVs (`audio_extract` on MUSIC.ARC/EFFECT.ARC into `audio/`, git-ignored) and decodes them with `decodeAudioData`. One-shot SE lengths go back to the engine via `audio_set_duration` so playback can end. C's two fade flavours (`channel_fade` ramps the chunk volume, `channel_mixer_fade` the channel volume) collapse into one gain ramp | C plays through SDL_mixer inside the engine; Web Audio needs the main thread and the 1.8 GB MUSIC.ARC must never enter the page. The entries are plain PCM WAV (C opens the archives `ARCHIVE_RAW` — asset.c — and hands them to `Mix_LoadWAV_RW`), so the browser decodes them natively; C's `pack_wav`/AWD-PCM path only applies to `.awd` archives, which YU-NO has none of. A track that fails to fetch leaves the engine thinking it still plays (logged, not fatal). C's `audio_update` fade throttle uses a `prev_fade_t` that is never assigned after init, so it never actually skips; the port runs the fade checks every call (same behaviour, no dead static) |
 
 ---
 
@@ -383,7 +384,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 2 | classics_cursor | OK (functions 0-6: reload/unload/save_pos/set_pos/load/show/hide). Tracks the active image index (`cursor_current`) for the host-side CSS cursor; bitmaps pre-extracted by `cursor_extract` (§7 row 28); position fed by host via set_cursor_pos |
 | 3 | yuno_anim | OK (functions 0-3, 5, 6, 20 ported from `yuno_anim` in `src/yuno.c` onto `anim.rs`; S4 only, which is what YU-NO uses). Function 4 only warns in C; kept as a stub trace |
 | 4 | yuno_savedata | OK for function 4 (read FLAG slot into var4). Others ERROR |
-| 5 | classics_audio | STUB (all listed functions) |
+| 5 | classics_audio | OK (functions 0/2/3/4/5/7/9/10/12/18 ported from `classics_audio` in `src/classics.c` onto the `audio.rs` channel state; playback is host-driven, §7 row 29). Sync fades (4/9) wait for the fade to finish, like C's `channel_fade_wait` |
 | 7 | sys_file | OK for function 0 (DATA.ARC into file_data). Function 1 ERROR |
 | 8 | yuno_load_image | OK in code (CG copy, GP8 decode, opaque blit, palette). Not yet exercised by START.MES |
 | 9 | classics_palette | OK (0-4: set, crossfade, hide, unhide) |
@@ -414,11 +415,11 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 19, 22 | anim_save_running, anim_running | OK (var16[18] reflects the animation engine; the save-side per-stream flag array is not stored) |
 | 26 | util_yume | ERROR (not ported) |
 | 200 | util_copy | STUB |
-| 201 | util_bgm_play | STUB |
-| 202, 203 | bgm / se is_playing | OK (0) |
+| 201 | util_bgm_play | OK (bgm play). MUSICMODE.MES forces the BGM to full volume first, like C |
+| 202, 203 | bgm / se is_playing | OK — var16[18] from the VM's channel state; one-shot SE playback ends when the host reports the track length |
 | 210 | util_get_ticks | OK (virtual clock) |
 | 211, 212 | wait_until | OK (waited; real-time to the stop tick). 211 needs procedures 110 and 111; ACTIVATE fires 110, CANCEL fires 111, and the wait ends early — C's cutscene skip. The port checks its edge-triggered press queue between 16 ms wait slices instead of polling C's level-triggered keyboard |
-| 214 | util_bgm_is_fading | OK (0) |
+| 214 | util_bgm_is_fading | OK — var32[13] from the VM's fade state |
 
 MENUEXEC (statement `0x15`) is ported: it runs the menu loop and parks for
 input. START.MES reaches it and waits.

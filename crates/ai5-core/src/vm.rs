@@ -13,6 +13,7 @@
 //! error and stop the run. The trace is the record of which is which.
 
 use crate::anim::{AnimEngine, AnimError};
+use crate::audio::{AudioEvent, AudioState, fade_time, volume_db, CH_BGM, CH_SE0};
 use crate::font::{sjis_char2unicode, FontLibrary};
 use crate::gp8;
 use crate::graphics::GraphicsState;
@@ -314,6 +315,8 @@ pub struct Vm {
     /// file-scope globals; the VM owns them and pumps them from its statement
     /// loop and wait paths.
     pub anim: AnimEngine,
+    /// Audio channel state + event queue (see `audio.rs`).
+    pub audio: AudioState,
     ip: Pointer,
     stack: Vec<u32>,
     scope: u32,
@@ -403,6 +406,7 @@ impl Vm {
             graphics: GraphicsState::default(),
             fonts: FontLibrary::new(),
             anim: AnimEngine::new(),
+            audio: AudioState::new(),
             ip: Pointer::default(),
             stack: Vec::with_capacity(VM_STACK_SIZE),
             scope: 0,
@@ -532,6 +536,19 @@ impl Vm {
         };
         self.ip = park.ip;
         self.run_trampolined()
+    }
+
+    /// Take the pending audio events for the host (play/stop/volume/fade).
+    /// The host plays the tracks; the VM only tracks state and notifies.
+    pub fn take_audio_events(&mut self) -> Vec<AudioEvent> {
+        self.audio.take_events()
+    }
+
+    /// The host reports a decoded track's length (ms) so one-shot SE playback
+    /// can end — C's mixer knows when a chunk finishes on its own. The BGM
+    /// repeats and ignores it.
+    pub fn audio_set_duration(&mut self, channel: usize, ms: u32) {
+        self.audio.set_duration(channel, ms);
     }
 
     /// Drive resumed execution: run the current code stream, and when it ends,
@@ -713,6 +730,70 @@ impl Vm {
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::yield_now();
         }
+    }
+
+    // ---- audio: classics volume/fade helpers (src/classics.c) ----
+
+    /// C `classics_audio_fade`: fade to game volume `vol`. A fade *up* never
+    /// stops; equal volume is a no-op; the fade runs on the mixer channel and
+    /// `audio_vol` tracks the game-volume scale. With `sync`, wait for the
+    /// fade to finish, like C's `channel_fade_wait`.
+    fn classics_fade(&mut self, ch: usize, vol: u8, mut stop: bool, sync: bool) -> R<()> {
+        let cur = self.audio.channel_vol(ch);
+        if vol > cur {
+            stop = false;
+        } else if vol == cur {
+            return Ok(());
+        }
+        let ms = fade_time(cur, vol);
+        self.audio.mixer_fade(ch, volume_db(vol), ms, stop, (self.now_ms)());
+        self.audio.set_channel_vol(ch, vol);
+        if sync {
+            self.wait_real(ms)?;
+        }
+        Ok(())
+    }
+
+    /// C `classics_audio_fade_out`: fade to `vol` with stop=true; if the game
+    /// volume already is `vol`, that is just a stop.
+    fn classics_fade_out(&mut self, ch: usize, vol: u8, sync: bool) -> R<()> {
+        let cur = self.audio.channel_vol(ch);
+        if vol == cur {
+            self.audio.stop(ch);
+            return Ok(());
+        }
+        let ms = fade_time(cur, vol);
+        self.audio.mixer_fade(ch, volume_db(vol), ms, true, (self.now_ms)());
+        self.audio.set_channel_vol(ch, vol);
+        if sync {
+            self.wait_real(ms)?;
+        }
+        Ok(())
+    }
+
+    /// C `classics_audio_set_volume`: jump straight to `vol`.
+    fn classics_set_volume(&mut self, ch: usize, vol: u8) -> R<()> {
+        self.audio.set_channel_vol(ch, vol);
+        self.audio.set_volume(ch, volume_db(vol), (self.now_ms)());
+        Ok(())
+    }
+
+    /// C `classics_audio_restore_volume`: fade back to full volume (31).
+    /// Nothing playing is a no-op; already full means stop.
+    fn classics_restore_volume(&mut self, ch: usize) -> R<()> {
+        let now = (self.now_ms)();
+        if !self.audio.is_playing(ch, now) {
+            return Ok(());
+        }
+        let cur = self.audio.channel_vol(ch);
+        if cur == 31 {
+            self.audio.stop(ch);
+            return Ok(());
+        }
+        let ms = fade_time(cur, 31);
+        self.audio.mixer_fade(ch, volume_db(31), ms, false, now);
+        self.audio.set_channel_vol(ch, 31);
+        Ok(())
     }
 
     // ---- file loading (vm.c: vm_load_file, vm_load_data_file, vm_load_mes) ----
@@ -1074,9 +1155,10 @@ impl Vm {
             if !self.exec_statement()? {
                 break;
             }
-            // C: `vm_exec` calls `vm_peek()` (which runs `anim_execute`)
-            // after every statement (`src/vm.c`).
+            // C: `vm_exec` calls `vm_peek()` (which runs `anim_execute` and
+            // `audio_update`) after every statement (`src/vm.c`).
             self.anim_execute();
+            self.audio.update((self.now_ms)());
         }
         Ok(())
     }
@@ -1886,8 +1968,60 @@ impl Vm {
                 7 => self.savedata_load_var4_slice(p),
                 f => err(format!("System.savedata.function[{}] not implemented", f)),
             },
+            // C `classics_audio` (`src/classics.c`). Volume is the game's
+            // 0-31 scale; fades run on the mixer channel and `audio_vol`
+            // tracks the game volume per channel. Sync fades wait for the
+            // fade to finish, like C's `channel_fade_wait`.
             YunoSys::Audio => match self.expr_param(p, 0)? {
-                0 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 12 | 18 => Ok("STUB: audio not ported"),
+                0 => {
+                    let name = self.str_param(p, 1)?;
+                    self.audio.play(CH_BGM, &name, true, (self.now_ms)());
+                    Ok("OK (bgm play)")
+                }
+                2 => {
+                    self.audio.stop(CH_BGM);
+                    Ok("OK (bgm stop)")
+                }
+                3 => {
+                    let name = self.str_param(p, 1)?;
+                    self.audio.play(CH_SE0, &name, false, (self.now_ms)());
+                    Ok("OK (se play)")
+                }
+                4 => {
+                    let vol = self.expr_param(p, 2)? as u8;
+                    let stop = self.expr_param(p, 3)? != 0;
+                    self.classics_fade(CH_BGM, vol, stop, true)?;
+                    Ok("OK (bgm fade)")
+                }
+                5 => {
+                    let vol = self.expr_param(p, 1)? as u8;
+                    self.classics_set_volume(CH_BGM, vol)?;
+                    Ok("OK (bgm volume)")
+                }
+                7 => {
+                    let vol = self.expr_param(p, 2)? as u8;
+                    let stop = self.expr_param(p, 3)? != 0;
+                    self.classics_fade(CH_BGM, vol, stop, false)?;
+                    Ok("OK (bgm fade)")
+                }
+                9 => {
+                    let vol = self.expr_param(p, 1)? as u8;
+                    self.classics_fade_out(CH_BGM, vol, true)?;
+                    Ok("OK (bgm fade out)")
+                }
+                10 => {
+                    let vol = self.expr_param(p, 2)? as u8;
+                    self.classics_fade_out(CH_BGM, vol, false)?;
+                    Ok("OK (bgm fade out)")
+                }
+                12 => {
+                    self.audio.stop(CH_SE0);
+                    Ok("OK (se stop)")
+                }
+                18 => {
+                    self.classics_restore_volume(CH_BGM)?;
+                    Ok("OK (bgm restore)")
+                }
                 f => err(format!("System.Audio.function[{}] not implemented", f)),
             },
             YunoSys::File => match self.expr_param(p, 0)? {
@@ -2508,9 +2642,18 @@ impl Vm {
                 self.stashed_mes_name = Some(name);
                 Ok("OK")
             }
-            YunoUtil::BgmIsPlaying | YunoUtil::SeIsPlaying => {
-                self.mem.set_var16(18, 0).ok_or_else(oob_err)?;
-                Ok("OK (nothing playing)")
+            // C `util_bgm_is_playing` (`src/yuno.c`): var16[18] =
+            // audio_is_playing(BGM).
+            YunoUtil::BgmIsPlaying => {
+                let playing = self.audio.is_playing(CH_BGM, (self.now_ms)());
+                self.mem.set_var16(18, playing as u16).ok_or_else(oob_err)?;
+                Ok("OK")
+            }
+            // C `util_se_is_playing`: var16[18] = audio_is_playing(SE0).
+            YunoUtil::SeIsPlaying => {
+                let playing = self.audio.is_playing(CH_SE0, (self.now_ms)());
+                self.mem.set_var16(18, playing as u16).ok_or_else(oob_err)?;
+                Ok("OK")
             }
             // C `util_anim_save_running` (`src/yuno.c`): reports whether
             // streams 0-9 are running in var16[18]; the per-stream flags it
@@ -2526,9 +2669,12 @@ impl Vm {
                 self.mem.set_var16(18, running as u16).ok_or_else(oob_err)?;
                 Ok("OK")
             }
+            // C `util_bgm_is_fading` (`src/yuno.c`): var32[13] =
+            // audio_is_fading(BGM).
             YunoUtil::BgmIsFading => {
-                self.mem.set_var32(13, 0).ok_or_else(oob_err)?;
-                Ok("OK (nothing fading)")
+                let fading = self.audio.is_fading(CH_BGM, (self.now_ms)());
+                self.mem.set_var32(13, fading as u32).ok_or_else(oob_err)?;
+                Ok("OK")
             }
             YunoUtil::GetTextColors => Ok("STUB: text colors not tracked"),
             // C `util_warn_unimplemented` (src/sys.c) warns and returns; the
@@ -2542,7 +2688,18 @@ impl Vm {
             | YunoUtil::CopyProgressive
             | YunoUtil::FadeProgressive
             | YunoUtil::Copy => Ok("STUB: image effect not ported"),
-            YunoUtil::BgmPlay => Ok("STUB: audio not ported"),
+            // C `util_bgm_play` (`src/yuno.c`): MUSICMODE.MES forces the BGM
+            // to full volume first — a previous fade-out can leave the music
+            // room silent — then plays without the same-file check.
+            // `audio_vol` is left alone, like C (it only tracks fades).
+            YunoUtil::BgmPlay => {
+                if self.mem.mes_name() == "MUSICMODE.MES" {
+                    self.audio.set_volume(CH_BGM, 0, (self.now_ms)());
+                }
+                let name = self.str_param(p, 1)?;
+                self.audio.play(CH_BGM, &name, false, (self.now_ms)());
+                Ok("OK (bgm play)")
+            }
             YunoUtil::SaveAnimation => {
                 // C `util_save_animation` stashes the running animation's CG
                 // and data names; the port has no animation streams, so the
@@ -2634,6 +2791,7 @@ fn binop(op: u8, a: u32, b: u32) -> R<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::linear_gain;
     use crate::memory::{SYSVAR16_OFF as SV16, VAR16_OFF as V16};
     use std::collections::HashMap;
 
@@ -3683,5 +3841,195 @@ mod tests {
     fn var16_base_constants_match_c_layout() {
         assert_eq!(V16, 0x1084);
         assert_eq!(SV16, 0x10b8);
+    }
+
+    #[test]
+    fn audio_sys_bgm_play_stop_emit_events() {
+        // C classics_audio fn 0/2: bgm play (check_playing=true) / stop.
+        let mut vm = vm_with(&[]);
+        let play = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Str(b"YUNO152.WAV".to_vec())],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &play).unwrap(), "OK (bgm play)");
+        let evs = vm.take_audio_events();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].channel, CH_BGM);
+        assert_eq!(evs[0].kind, crate::audio::AudioEventKind::Play);
+        assert_eq!(evs[0].name, "YUNO152.WAV");
+        assert!(vm.audio.is_playing(CH_BGM, 0)); // BGM repeats
+        let stop = ParamList { params: vec![VmParam::Expr(2)] };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &stop).unwrap(), "OK (bgm stop)");
+        assert_eq!(
+            vm.take_audio_events()[0].kind,
+            crate::audio::AudioEventKind::Stop
+        );
+        assert!(!vm.audio.is_playing(CH_BGM, 0));
+    }
+
+    #[test]
+    fn audio_sys_se_play_stop() {
+        let mut vm = vm_with(&[]);
+        let play = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Str(b"SE16.WAV".to_vec())],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &play).unwrap(), "OK (se play)");
+        let evs = vm.take_audio_events();
+        assert_eq!(evs[0].channel, CH_SE0);
+        assert_eq!(evs[0].name, "SE16.WAV");
+        let stop = ParamList { params: vec![VmParam::Expr(12)] };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &stop).unwrap(), "OK (se stop)");
+        assert_eq!(
+            vm.take_audio_events()[0].kind,
+            crate::audio::AudioEventKind::Stop
+        );
+    }
+
+    #[test]
+    fn audio_sys_volume_fade_restore() {
+        // fn 5: game volume 20 -> gain linear_gain(volume_db(20)).
+        let mut vm = vm_with(&[]);
+        let set = ParamList { params: vec![VmParam::Expr(5), VmParam::Expr(20)] };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &set).unwrap(), "OK (bgm volume)");
+        assert_eq!(vm.audio.channel_vol(CH_BGM), 20);
+        let evs = vm.take_audio_events();
+        assert_eq!(evs[0].kind, crate::audio::AudioEventKind::SetVolume);
+        assert!((evs[0].gain - linear_gain(volume_db(20))).abs() < 1e-6);
+        // fn 7: async fade to 30 (stop = p[3] = 0).
+        vm.run_sys(
+            YunoSys::Audio,
+            &ParamList {
+                params: vec![VmParam::Expr(0), VmParam::Str(b"YUNO152.WAV".to_vec())],
+            },
+        )
+        .unwrap();
+        vm.take_audio_events();
+        // C fn 7 reads vol = params[2], stop = params[3]; params[1] unused.
+        let fade = ParamList {
+            params: vec![VmParam::Expr(7), VmParam::Expr(0), VmParam::Expr(30), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &fade).unwrap(), "OK (bgm fade)");
+        assert!(vm.audio.is_fading(CH_BGM, (vm.now_ms)()));
+        assert_eq!(vm.audio.channel_vol(CH_BGM), 30);
+        // fn 18: restore volume fades back to 31 without waiting.
+        let restore = ParamList { params: vec![VmParam::Expr(18)] };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &restore).unwrap(), "OK (bgm restore)");
+        assert_eq!(vm.audio.channel_vol(CH_BGM), 31);
+    }
+
+    #[test]
+    fn audio_sys_sync_fade_waits() {
+        // fn 4: classics_audio_fade(BGM, vol, stop=p[3], sync=true) — C waits
+        // for the fade (channel_fade_wait). 31 -> 30 is 150 ms.
+        let mut vm = vm_with(&[]);
+        vm.run_sys(
+            YunoSys::Audio,
+            &ParamList {
+                params: vec![VmParam::Expr(0), VmParam::Str(b"YUNO152.WAV".to_vec())],
+            },
+        )
+        .unwrap();
+        vm.take_audio_events();
+        // C fn 4 reads vol = params[2], stop = params[3]; params[1] unused.
+        let fade = ParamList {
+            params: vec![VmParam::Expr(4), VmParam::Expr(0), VmParam::Expr(30), VmParam::Expr(0)],
+        };
+        let t0 = std::time::Instant::now();
+        assert_eq!(vm.run_sys(YunoSys::Audio, &fade).unwrap(), "OK (bgm fade)");
+        assert!(t0.elapsed().as_millis() >= 100); // waited ~150 ms
+        assert!(!vm.audio.is_fading(CH_BGM, (vm.now_ms)())); // fade finished
+    }
+
+    #[test]
+    fn audio_sys_fade_out_same_volume_stops() {
+        // classics_audio_fade_out: same game volume -> plain stop.
+        let mut vm = vm_with(&[]);
+        vm.run_sys(
+            YunoSys::Audio,
+            &ParamList {
+                params: vec![VmParam::Expr(0), VmParam::Str(b"YUNO152.WAV".to_vec())],
+            },
+        )
+        .unwrap();
+        vm.take_audio_events();
+        let out = ParamList { params: vec![VmParam::Expr(9), VmParam::Expr(31)] };
+        assert_eq!(vm.run_sys(YunoSys::Audio, &out).unwrap(), "OK (bgm fade out)");
+        assert_eq!(
+            vm.take_audio_events()[0].kind,
+            crate::audio::AudioEventKind::Stop
+        );
+        assert!(!vm.audio.is_playing(CH_BGM, 0));
+    }
+
+    #[test]
+    fn audio_util_bgm_play_musichmode_forces_full_volume() {
+        // C util_bgm_play: MUSICMODE.MES resets the BGM volume to 0 dB
+        // first (a previous fade-out can leave the music room silent).
+        let mut vm = vm_with(&[]);
+        vm.mem.set_mes_name("MUSICMODE.MES");
+        let poll = ParamList {
+            params: vec![VmParam::Expr(201), VmParam::Str(b"YUNO152.WAV".to_vec())],
+        };
+        assert_eq!(vm.run_util(YunoUtil::BgmPlay, &poll).unwrap(), "OK (bgm play)");
+        let evs = vm.take_audio_events();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].kind, crate::audio::AudioEventKind::SetVolume);
+        assert_eq!(evs[0].gain, 1.0); // 0 hundredths-of-dB = full
+        assert_eq!(evs[1].kind, crate::audio::AudioEventKind::Play);
+        // audio_vol untouched, like C.
+        assert_eq!(vm.audio.channel_vol(CH_BGM), 31);
+        // Outside MUSICMODE.MES: just the play.
+        let mut vm2 = vm_with(&[]);
+        assert_eq!(vm2.run_util(YunoUtil::BgmPlay, &poll).unwrap(), "OK (bgm play)");
+        assert_eq!(
+            vm2.take_audio_events()[0].kind,
+            crate::audio::AudioEventKind::Play
+        );
+    }
+
+    #[test]
+    fn audio_util_is_playing_and_fading_track_state() {
+        // util 202/214 report audio_is_playing / audio_is_fading (BGM).
+        let mut vm = vm_with(&[]);
+        let poll = ParamList { params: vec![VmParam::Expr(202)] };
+        vm.run_util(YunoUtil::BgmIsPlaying, &poll).unwrap();
+        assert_eq!(var16(&vm, 18), 0); // nothing playing
+        let play = ParamList {
+            params: vec![VmParam::Expr(201), VmParam::Str(b"YUNO152.WAV".to_vec())],
+        };
+        vm.run_util(YunoUtil::BgmPlay, &play).unwrap();
+        vm.run_util(YunoUtil::BgmIsPlaying, &poll).unwrap();
+        assert_eq!(var16(&vm, 18), 1);
+        // fn 7 fade (async): util 214 reports fading in var32[13].
+        // C fn 7 reads vol = params[2], stop = params[3]; params[1] unused.
+        let fade = ParamList {
+            params: vec![VmParam::Expr(7), VmParam::Expr(0), VmParam::Expr(20), VmParam::Expr(0)],
+        };
+        vm.run_sys(YunoSys::Audio, &fade).unwrap();
+        let fading = ParamList { params: vec![VmParam::Expr(214)] };
+        vm.run_util(YunoUtil::BgmIsFading, &fading).unwrap();
+        assert_eq!(vm.mem.var32(13).unwrap(), 1);
+        // Stop ends the fade too.
+        vm.run_sys(YunoSys::Audio, &ParamList { params: vec![VmParam::Expr(2)] }).unwrap();
+        vm.run_util(YunoUtil::BgmIsFading, &fading).unwrap();
+        assert_eq!(vm.mem.var32(13).unwrap(), 0);
+    }
+
+    #[test]
+    fn audio_se_duration_ends_playback() {
+        // The host reports the decoded SE length; once it elapses, playback
+        // ends (C's mixer knows this on its own).
+        let mut vm = vm_with(&[]);
+        let play = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Str(b"SE16.WAV".to_vec())],
+        };
+        vm.run_sys(YunoSys::Audio, &play).unwrap();
+        vm.audio_set_duration(CH_SE0, 100);
+        let now = (vm.now_ms)();
+        vm.audio.update(now + 200);
+        assert!(!vm.audio.is_playing(CH_SE0, now + 200));
+        // util 203 (se_is_playing) reports 0.
+        let poll = ParamList { params: vec![VmParam::Expr(203)] };
+        vm.run_util(YunoUtil::SeIsPlaying, &poll).unwrap();
+        assert_eq!(var16(&vm, 18), 0);
     }
 }

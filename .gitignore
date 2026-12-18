@@ -14,3 +14,5 @@ result
 **node_modules/
 # Pre-extracted game cursor images (cursor_extract example output)
 /frontend/cursors/
+# Pre-extracted BGM/SE tracks (audio_extract example output)
+audio/

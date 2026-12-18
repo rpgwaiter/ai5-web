@@ -40,6 +40,9 @@ const app = express();
 app.use(express.static(__dirname));
 // WASM build output (flat dir, see LAYOUT.md)
 app.use('/wasm', express.static(join(__dirname, '..', 'wasm')));
+// Pre-extracted BGM/SE tracks (audio_extract); the frontend fetches one
+// track at a time, so the 1.8 GB MUSIC.ARC never enters the page.
+app.use('/audio', express.static(join(__dirname, '..', 'audio')));
 
 app.listen(PORT, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);

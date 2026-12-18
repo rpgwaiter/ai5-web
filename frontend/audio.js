@@ -1,0 +1,155 @@
+// Audio player: Web Audio playback of BGM/SE tracks.
+//
+// The engine (in the worker) only tracks channel state and emits events
+// (ai5-core `audio.rs`). Web Audio must run on the main thread, so this
+// module handles the `{ type: 'audio', events }` messages the worker pushes:
+// on a Play event it fetches the track WAV from the pre-extracted `audio/`
+// directory (`audio_extract` on MUSIC.ARC / EFFECT.ARC — the 1.8 GB archive
+// itself never enters the page), decodes it with `decodeAudioData`, and
+// plays it through a per-channel gain node.
+//
+// Volume and fade gains are already linearised by the engine (0.0-1.0, the
+// same curve as C's `get_linear_volume`). BGM loops forever (C:
+// `Mix_PlayChannel(ch, chunk, -1)`); SE plays once. After decoding, the
+// track length goes back to the engine (`audio_set_duration`) so one-shot
+// SE playback can end — C's mixer knows that on its own.
+
+// Channel -> extraction directory (`include/audio.h`: BGM, SE0-2, VOICE0-1).
+// Voice channels are not wired yet (the VOICE_A/B/C dirs hold loose WAVs).
+const CHANNEL_DIRS = ['music', 'effects', 'effects', 'effects'];
+
+// Decoded tracks are 15-65 MB each; keep the cache small.
+const MAX_CACHED = 2;
+
+export class AudioPlayer {
+  constructor(callEngine) {
+    this.callEngine = callEngine;
+    this.ctx = null;          // AudioContext, created on first event
+    this.gains = [];          // per-channel GainNode
+    this.sources = [];        // per-channel AudioBufferSourceNode (null idle)
+    this.generations = new Array(6).fill(0); // play generations, cancels stale fetches
+    this.cache = new Map();   // url -> AudioBuffer
+  }
+
+  handleEvents(events) {
+    for (const ev of events) this.handleEvent(ev);
+  }
+
+  handleEvent(ev) {
+    // Lazy AudioContext; resume when the browser suspended it (autoplay
+    // policy — the page's first click is the user gesture).
+    if (!this.ctx) this.ctx = new AudioContext();
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+
+    switch (ev.kind) {
+      case 'play':   this.play(ev); break;
+      case 'stop':   this.stop(ev.channel); break;
+      case 'volume': this.setVolume(ev.channel, ev.gain); break;
+      case 'fade':   this.fade(ev.channel, ev.gain, ev.ms, ev.stop); break;
+      default: console.warn(`[audio] unknown event kind: ${ev.kind}`);
+    }
+  }
+
+  urlFor(ev) {
+    const dir = CHANNEL_DIRS[ev.channel];
+    if (!dir) {
+      console.warn(`[audio] channel ${ev.channel} has no track source (voice not wired yet)`);
+      return null;
+    }
+    // Engine names match the archive entries; the extractor wrote them
+    // upper-case, and C's archive lookup upper-cases too.
+    return `/audio/${dir}/${ev.name.toUpperCase()}`;
+  }
+
+  play(ev) {
+    const url = this.urlFor(ev);
+    if (!url) return;
+    const ch = ev.channel;
+    // C `channel_play` stops the channel first; bump the generation so an
+    // in-flight fetch for the old track is discarded when it lands.
+    this.stopSource(ch);
+    const gen = ++this.generations[ch];
+    this.loadAndStart(ch, url, gen, ch === 0 /* BGM loops */);
+  }
+
+  async loadAndStart(ch, url, gen, loop) {
+    let buf = this.cache.get(url);
+    if (!buf) {
+      const res = await fetch(url);
+      if (!res.ok) {
+        // The engine still thinks the track is playing (docs §7 divergence).
+        console.warn(`[audio] fetch ${url} failed: ${res.status}`);
+        return;
+      }
+      const bytes = await res.arrayBuffer();
+      buf = await this.ctx.decodeAudioData(bytes);
+      this.cacheSet(url, buf);
+    }
+    if (this.generations[ch] !== gen) return; // a newer play replaced this one
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = loop;
+    src.connect(this.gainFor(ch));
+    src.start();
+    this.sources[ch] = src;
+    // Tell the engine the track length so one-shot SE playback can end.
+    this.callEngine('audio_set_duration', [ch, Math.round(buf.duration * 1000)]).catch(() => {});
+  }
+
+  stop(ch) {
+    this.stopSource(ch);
+    this.generations[ch]++; // discard any pending fetch
+  }
+
+  stopSource(ch) {
+    const src = this.sources[ch];
+    if (src) {
+      try {
+        src.stop();
+      } catch {
+        /* already ended */
+      }
+      this.sources[ch] = null;
+    }
+  }
+
+  gainFor(ch) {
+    if (!this.gains[ch]) {
+      const g = this.ctx.createGain();
+      g.connect(this.ctx.destination);
+      this.gains[ch] = g;
+    }
+    return this.gains[ch];
+  }
+
+  setVolume(ch, gain) {
+    const g = this.gainFor(ch);
+    const now = this.ctx.currentTime;
+    g.gain.cancelScheduledValues(now);
+    g.gain.setValueAtTime(gain, now);
+  }
+
+  fade(ch, gain, ms, stop) {
+    const g = this.gainFor(ch);
+    const now = this.ctx.currentTime;
+    g.gain.cancelScheduledValues(now);
+    g.gain.setValueAtTime(g.gain.value, now);
+    g.gain.linearRampToValueAtTime(gain, now + ms / 1000);
+    if (stop) {
+      // C: the fade ending stops the channel. Guard against a newer play
+      // starting inside the fade window.
+      const gen = this.generations[ch];
+      setTimeout(() => {
+        if (this.generations[ch] === gen) this.stopSource(ch);
+      }, ms);
+    }
+  }
+
+  cacheSet(url, buf) {
+    if (this.cache.size >= MAX_CACHED) {
+      const oldest = this.cache.keys().next().value;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(url, buf);
+  }
+}

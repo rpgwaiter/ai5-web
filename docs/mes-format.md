@@ -390,7 +390,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 7 | sys_file | OK for function 0 (DATA.ARC into file_data). Function 1 ERROR |
 | 8 | yuno_load_image | OK in code (CG copy, GP8 decode, opaque blit, palette). Not yet exercised by START.MES |
 | 9 | classics_palette | OK (0-4: set, crossfade, hide, unhide) |
-| 10 | yuno_graphics | STUB (all listed functions) |
+| 10 | yuno_graphics | OK (0-6, 20: copy, copy_masked, fill_bg, copy_swap, swap_bg_fg, compose, invert_colors — the complete C table; fn 20 copies immediately, §7 row 19) |
 | 11 | sys_wait | OK (parks for a queued press; `tick` resumes). OK (waited) for timed wait — real-time, budget-parkable |
 | 12 | sys_set_text_colors_indexed | STUB |
 | 13 | sys_farcall | OK |
@@ -408,9 +408,10 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | --- | --- | --- |
 | 1 | classics_get_text_colors | STUB |
 | 3 | util_noop | OK |
-| 5, 6, 8, 10, 12, 20, 21 | blink, scale, invert, fade, pixelate, copy_progressive, fade_progressive | STUB |
+| 5, 6, 10, 12, 20, 21 | blink, scale, fade, pixelate, copy_progressive, fade_progressive | STUB |
+| 8 | util_invert_colors | OK (XOR 0xF on surface 0 with raw pixel params — the same `gfx_invert_colors` as SYS 10 fn 6) |
 | 11 | util_savedata_stash_name | OK |
-| 14 | util_get_time | ERROR (not ported) |
+| 14 | util_get_time | OK (stopwatch: param 0 records the start tick, later calls write elapsed hours/minutes/seconds to var16[7]/[12]/[18]) |
 | 15 | util_check_cursor | OK (movement detected; cursor position fed by host via set_cursor_pos) |
 | 17, 18 | save/restore animation | STUB (state-tracked no-op; restore cannot consume real per-stream flags yet) |
 | 16 | util_delay | OK (waited; real-time wait pumping `anim_execute` each pass, like C's `vm_timer_tick` loop) |

@@ -346,6 +346,8 @@ pub struct Vm {
     /// `Util.check_cursor` timer state (start tick and wait length).
     check_cursor_start: u32,
     check_cursor_wait: u32,
+    /// `Util.get_time` stopwatch start (`util_get_time`'s static `start_t`).
+    get_time_start: u32,
     /// Cursor position recorded when `Util.check_cursor` starts/restarts its
     /// timer; the wait completes only while the cursor rests at this spot.
     check_cursor_base_x: u16,
@@ -438,6 +440,7 @@ impl Vm {
             saved_anim: false,
             check_cursor_start: 0,
             check_cursor_wait: 0,
+            get_time_start: 0,
             check_cursor_base_x: 0,
             check_cursor_base_y: 0,
             cursor_x: 0,
@@ -2941,9 +2944,18 @@ impl Vm {
             // C `util_warn_unimplemented` (src/sys.c) warns and returns; the
             // run must continue, not fail.
             YunoUtil::WarnUnimplemented => Ok("STUB: C only warns (not implemented)"),
+            // Ported from `util_invert_colors` in `src/yuno.c`: the same
+            // `gfx_invert_colors` as SYS 10 function 6, on surface 0. The
+            // params are raw pixels here — unlike SYS 10, C does not scale
+            // them by 8.
+            YunoUtil::InvertColors => {
+                let (x, y, w, h) = self.graphics_corner_params(p, 1)?;
+                let dst = self.gfx_surface(0);
+                let ok = self.graphics.invert_colors(dst, x, y, w, h);
+                Ok(if ok { "OK (colors inverted)" } else { "OK (clipped away)" })
+            }
             YunoUtil::BlinkFade
             | YunoUtil::ScaleH
-            | YunoUtil::InvertColors
             | YunoUtil::Fade
             | YunoUtil::Pixelate
             | YunoUtil::CopyProgressive
@@ -3008,7 +3020,22 @@ impl Vm {
                 }
                 Ok("STUB: animation restore not ported")
             }
-            YunoUtil::Yume | YunoUtil::GetTime => {
+            // Ported from `util_get_time` in `src/yuno.c`: a stopwatch.
+            // Param 1 == 0 records the start tick; otherwise the elapsed
+            // seconds go to var16[7] (hours), var16[12] (minutes) and
+            // var16[18] (seconds). C's `uint32_t` subtraction wraps.
+            YunoUtil::GetTime => {
+                if self.expr_param(p, 1)? == 0 {
+                    self.get_time_start = self.clock_ms;
+                    return Ok("OK (start recorded)");
+                }
+                let elapsed = self.clock_ms.wrapping_sub(self.get_time_start) / 1000;
+                self.mem.set_var16(7, (elapsed / 3600) as u16).ok_or_else(oob_err)?;
+                self.mem.set_var16(12, ((elapsed % 3600) / 60) as u16).ok_or_else(oob_err)?;
+                self.mem.set_var16(18, (elapsed % 60) as u16).ok_or_else(oob_err)?;
+                Ok("OK")
+            }
+            YunoUtil::Yume => {
                 err(format!("Util {} is not ported yet", util.c_name()))
             }
         }
@@ -4178,6 +4205,45 @@ mod tests {
         };
         assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK");
         assert_eq!(vm.mem.slice(VAR4_OFF as i64 + 1, 1).unwrap()[0], 0x33);
+    }
+
+    #[test]
+    fn util_get_time_stopwatch() {
+        // C `util_get_time`: param 1 == 0 records the start tick; a later
+        // call writes elapsed hours/minutes/seconds to var16[7]/[12]/[18].
+        let mut vm = vm_with(&[]);
+        let p0 = ParamList {
+            params: vec![VmParam::Expr(14), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_util(YunoUtil::GetTime, &p0).unwrap(), "OK (start recorded)");
+        vm.clock_ms = 65_000; // 65 s after the recorded start
+        let p1 = ParamList {
+            params: vec![VmParam::Expr(14), VmParam::Expr(1)],
+        };
+        assert_eq!(vm.run_util(YunoUtil::GetTime, &p1).unwrap(), "OK");
+        assert_eq!(vm.mem.var16(7).unwrap(), 0); // hours
+        assert_eq!(vm.mem.var16(12).unwrap(), 1); // minutes
+        assert_eq!(vm.mem.var16(18).unwrap(), 5); // seconds
+    }
+
+    #[test]
+    fn util_invert_colors_xors_surface0() {
+        // C `util_invert_colors` (UTIL 8): gfx_invert_colors on surface 0
+        // with raw pixel params — the same XOR-0xF as SYS 10 function 6.
+        let mut vm = vm_with(&[]);
+        vm.graphics.fill(0, 4, 4, 2, 2, 0b0011_0011);
+        let p = ParamList {
+            params: vec![
+                VmParam::Expr(8),
+                VmParam::Expr(4), // x
+                VmParam::Expr(4), // y
+                VmParam::Expr(5), // br_x
+                VmParam::Expr(5), // br_y
+            ],
+        };
+        assert_eq!(vm.run_util(YunoUtil::InvertColors, &p).unwrap(), "OK (colors inverted)");
+        assert_eq!(vm.graphics.surfaces[0].pixels[4 * 640 + 4], 0b0011_0011 ^ 0xf);
+        assert_eq!(vm.graphics.surfaces[0].pixels[5 * 640 + 5], 0b0011_0011 ^ 0xf);
     }
 
     #[test]

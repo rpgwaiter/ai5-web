@@ -42,7 +42,7 @@
 - [ ] touch screen support
 - [ ] Progressive web app
 - [-] actual color fx from the bug i had (i took a screenshot)
-- [ ] see how [this eve burst error web port](https://tss.asenheim.org/eve-burst-error.html) works, make a report on it. might give us some ideas.
+- [/] see how [this eve burst error web port](https://tss.asenheim.org/eve-burst-error.html) works, make a report on it. might give us some ideas. — report in `docs/eve-burst-web-port.md`
 
 
 ## someday

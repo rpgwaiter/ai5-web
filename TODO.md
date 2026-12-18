@@ -22,7 +22,7 @@
 - [-] deploying to a live site
 - [-] open sourcing the code, writing the final readme myself
 - [x] collapsable dev tool sections — syscall trace, downloads, game files, saves, save states and debug log are `<details open>` panels; summary carries the old h2 styling
-- [ ] start version-ing our project (semver)
+- [x] start version-ing our project (semver) — workspace + package.json already at 0.1.0 and bumped together; `CHANGELOG.md` starts the history
 - [-] human code/repo cleanup
 
 

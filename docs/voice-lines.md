@@ -136,3 +136,170 @@ the game's relative `AI5WIN.INI` open failed. Rerunning from the game
 directory is the next probe; if the game then loads and waits at the title
 screen, input automation (xdotool) is needed to reach dialogue and capture
 voice opens under `WINEDEBUG=+file`.
+
+---
+
+## Follow-up findings — 2026-12-18 (continued): voice mechanism mapped
+
+This session finished the static trace of the engine's voice path, fully
+decoded the fan pack's `oggjack.dll` hook, and re-probed under wine. Answers
+to the four open questions, with evidence by address. `AI5ENG.EXE` is the same
+engine as `AI5WIN.EXE`, English-localised (voice strings at identical offsets;
+`0x61540` = "Failed to close VOICEARC file." vs the JP `"VOICEARC "`), so
+everything below applies to both.
+
+### Q1 — What filename does the engine open for voice, and what does `myCreateFile` match/substitute?
+
+**Engine side.** Asset opens funnel through a dispatch at `0x415ff0` (thunk
+`0x40179e`), `open(name, type)`:
+
+- `type == 1` → **voice**. Reads the `bARCVOICE` config flag at `cfg+0x1438`.
+  - Flag set → voice-archive resolver `0x417410` (thunk `0x401410`), which
+    clamps the name's first byte, consults the INI, and opens via `0x401645`.
+  - Flag clear (**YU-NO's case**, see Q2) → falls through to the generic open
+    at `0x416bf0` (thunk `0x4013d9`).
+- `type` 2-4 → effect (checks `cfg+0x1434` `bARCEFFECT`); other → generic.
+
+The generic open `0x416bf0` calls **`CreateFileA` directly** (IAT slot
+`0x46df40`, verified = CreateFileA) as
+`CreateFileA(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL)`.
+**This is the exact call `oggjack.dll` hooks.** So with `bARCVOICE=0` a voice
+request becomes a plain `CreateFileA(<voice name>)` and the DLL intercepts it.
+
+Voice playback is a vtable method (`0x404caa` → thunk `0x401037` → `0x406c50`).
+It reads a mode word (`obj+0xf8f1`), a name buffer (`obj+0xf8f6`), and a clip
+number (`obj+0xf923 + obj+0x202c`); in some modes it seeds the name buffer from
+the template **`"********.WAV"`** at `0x45d258` (8 asterisks + extension). The
+dedicated voice-open routine (`0x406a70`, thunk `0x40174e`) is gated by
+`testb $0x1, obj+0xe4e5` and, when that bit is clear, **returns immediately
+without opening anything** (`0x406be2` is a bare `ret`). The flag word is
+initialised disabled by `movw $0x260d, obj+0xe4e4` at `0x4033a6` (`0xe4e5` =
+`0x26`, bit0 = 0). No explicit setter of the voice-enable bit was found.
+
+**Undetermined:** the concrete voice name/path the engine hands to
+`CreateFileA`. The name buffer `obj+0xf8f6` and number field `obj+0x202c` have
+**no writer anywhere in the exe** (reads only), and the `"********.WAV"`
+template's asterisks are never filled by exe code. So the name is either
+supplied externally (fan-pack injector / patched config) or the voice path is
+dormant in stock YU-NO. The hook is only exercised when something outside the
+shipped data makes the game open a `"voice"`-containing name.
+
+**DLL side (`oggjack.dll`, fully decoded).** `myCreateFile` (`0x70a01520`,
+stdcall, 28 bytes of args):
+
+1. Build a `std::string` from the filename; lowercase it in place
+   (`std::transform`, `tolower` functor `0x70a07550`).
+2. Substring-search **`"voice"`** (helper `0x70a07c40`; literal `0x70a0d02c`).
+   **Not found → pass through**: call the saved real `CreateFileA`
+   (`call *0x70a0e020`) with all 7 arguments unchanged.
+3. Found → substring-search **`".ogg"`** (helper `0x70a07df0`; literal
+   `0x70a0d032`). **Found → also pass through** (already an OGG).
+4. Not found → transform path (`0x70a0198a`): `rfind('.')` (reverse scan
+   `0x70a07ea0`), splice the string (`0x70a0ac30`/`0x70a0ab20`), replace the
+   extension from the last dot with **`".ogg"`** (`0x70a08fc0`), then hand the
+   result to **`oggmemdec`** (`0x70a01270`), which decodes the OGG **in memory**
+   via libvorbisfile (`ov_fopen`/`ov_read`/`ov_info`/`ov_pcm_total`) and streams
+   PCM to the engine through a fake file handle
+   (`CreateSemaphoreA`/`SetFilePointer`/`WriteFile`/`WaitForSingleObject`).
+
+Rule: **case-insensitive `"voice"` in the name AND no `.ogg` extension → swap
+the extension to `.ogg` and serve decoded PCM; anything else passes through
+untouched.** Matching is on the lowercased copy; note for the port (Q4) that
+the on-disk clips are lowercase `####.ogg` under uppercase `VOICE_A/B/C`
+directories, so case handling matters on a case-sensitive filesystem.
+
+The hook is installed by `init` (`0x70a01200`):
+`HookAPI("kernel32.dll", "CreateFileA", myCreateFile, &orig_ptr, 0)` —
+**`CreateFileA` is the only API hooked** — via `MADCHOOK.DLL!HookAPI`. The DLL
+entry (`0x70a01240`) runs `init` on process attach. The atom-table calls
+(`AddAtomA`/`FindAtomA`/`GetAtomNameA`, `0x70a063xx-0x70a066xx`) are madCHook's
+hooking-framework bookkeeping, not voice logic.
+
+### Q2 — Where does the voice-number → OGG mapping come from?
+
+**Nowhere in the shipped data.** Verified negative for every candidate:
+
+- **`Classic.reg`**: only `HKLM\SOFTWARE\elf\Classic` (+Wow6432Node) with
+  `InstallExe`/`InstallDir`. No voice mapping.
+- **INI** (`AI5WIN.INI` / `AI5ENG.INI`): no `bARCVOICE`, no voice key of any
+  kind. The engine reads `bARCVOICE` with **default 0**, so the voice archive
+  is off and voice opens take the generic `CreateFileA` path (Q1).
+- **`oggjack.dll`**: no number→file table — only the `"voice"` substring test
+  and the extension swap (Q1). The clip directory/number is whatever name the
+  engine passes.
+- **MES bytecode**: `mes_sys_classics` (`libai5/src/mes/system.c:995`) has
+  **no Voice node** (slot 6 absent; other games wire `[6]=sys_voice`, e.g.
+  isaku). All 904 `zMES.ARC` entries disassemble with zero voice references.
+  The libai5 `Voice` NODEs (`system.c:494`+) exist but classics never links
+  them.
+- **`VOICEARC`**: the engine has a voice-archive mechanism (`bARCVOICE` +
+  `VOICEARC`), but YU-NO doesn't enable it.
+
+**Conclusion:** the `VOICE_A/B/C` numbering (`0000`-`9563`, `0000`-`9544`,
+`0000`-`10999` + `A###`/`B###`) is the **fan-pack author's own scheme**. No
+mapping from game events to clip numbers ships with the pack or exists in the
+game data; it lived in the author's generator. Corroborated by `MUSIC.TXT`: the
+pack is a third-party "replacement" for the **English** YU-NO, requiring
+`AI5ENG.EXE`.
+
+### Q3 — How does ai5-sdl2 reach `audio_voice_play`, and what must the Rust port mirror?
+
+- `audio_voice_play(name, ch)` (`external/ai5-sdl2/src/audio_interface.c:120`)
+  → `asset_voice_load(name)`; there is also `audio_voicesub_play(name)`.
+- These are reached only through a MES `System.Voice` node. **YU-NO's
+  `classics.c` never calls them** and `mes_sys_classics` has no Voice slot — so
+  ai5-sdl2, like the original exe, plays **no voice for YU-NO**.
+- The Rust port therefore needs **no voice for faithful base gameplay**. To
+  support the fan pack's voice as an *extension*, it must mirror the hook
+  semantics from Q1: intercept voice-asset opens whose name contains `voice`
+  (case-insensitive), map the name to a `.ogg` (extension swap), and decode
+  with a Vorbis decoder.
+
+### Q4 — Concrete integration proposal for `crates/ai5-core`
+
+Voice is an **external overlay**, not game data, and is dormant in stock YU-NO
+(gated off, no trigger). Two layers are needed if/when voice is added:
+
+1. **Resolver** (pure, testable): a `VoiceResolver` mapping a voice name/number
+   to an OGG path under `VOICE_A`/`VOICE_B`/`VOICE_C`, swapping the extension
+   to `.ogg` — mirroring `myCreateFile`'s rule (case-insensitive `"voice"`
+   match, extension swap). Keep the case-sensitivity note in mind: clips are
+   lowercase `####.ogg` under uppercase directory names, so normalise case
+   explicitly when targeting case-sensitive filesystems / WASI.
+2. **Trigger + gate** (engine): hook the resolver into the asset-open path for
+   voice assets (the `type == 1` slot of the open dispatch), gated by a runtime
+   flag mirroring `obj+0xe4e5` bit0 / `FLAG_VOICE_ENABLE` (`src/yuno.c:1067`).
+   Because MES supplies no trigger, the trigger must be added deliberately —
+   either a YU-NO-specific voice syscall/node, a data-driven voice table, or
+   left disabled to match the original.
+
+Recommendation: land the **resolver first** as a pure, unit-tested module (no
+filesystem, generic over `Read+Seek` per repo rules), wire it **disabled** behind
+the voice flag, and treat the trigger as a separate, explicitly-scoped decision.
+The browser decodes OGG natively (`decodeAudioData`), so the web side needs no
+decoder library — only the resolver + a playback channel.
+
+### Corrections / refinements to the sections above
+
+- "The trigger … plausibly tied to `FLAG_VOICE_ENABLE` and text display" —
+  refined: the exe gate is `obj+0xe4e5` bit0, **initialised disabled**
+  (`movw $0x260d` @ `0x4033a6`); voice-open returns immediately when clear, and
+  no MES trigger exists. How the fan pack makes the game open voice files
+  remains **unproven** — the name/number buffers have no in-exe writer.
+- The `0x417410` resolver and `bARCVOICE` INI read are **only exercised when
+  `bARCVOICE=1`**, which YU-NO doesn't set; they are not on YU-NO's voice path.
+- `AI5ENG_VOICE.exe` (the injector) targets `AI5ENG.EXE` and injects
+  `oggjack.dll` via `CreateRemoteThread(LoadLibraryA)`.
+
+### Wine re-probe (2026-12-18)
+
+Re-ran `AI5WIN.EXE` under wine 11.0 + `xvfb-run` with `WINEDEBUG=+file` from a
+clean `/tmp/ynprobe` (exe+ini+reg only). The game **still never reaches game
+logic**: it loops on Side-by-Side manifest resolution — repeatedly probing
+`AI5WIN.EXE.manifest` (not found, `c0000034`), then
+`winsxs\manifests\x86_microsoft.windows.common-controls_*.manifest`,
+`uxtheme.dll`, `light.msstyles`, fonts. `AI5WIN.INI` and every game archive
+stay unopened (0 `NtCreateFile` on them). This matches the earlier stall and
+confirms the wine route can't capture voice opens here without (a) defeating
+the comctl32 SxS storm and (b) automating gameplay input to reach dialogue.
+Static analysis above is therefore the operative basis for these conclusions.

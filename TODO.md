@@ -5,9 +5,9 @@
 - [x] skip-able cutscenes
 - [x] working audio
 - [/] save game management
-- [?] toggle-able voice lines — RE done, see `docs/voice-lines.md`: ai5-sdl2 has full voice support but YU-NO's scripts never call it (all 904 zMES entries scanned); the fan pack injects `oggjack.dll` (CreateFileA hook + in-memory OGG decode). Missing: the engine-internal trigger and the clip mapping. Options: deep RE of AI5WIN.EXE (+ wine API logging to capture the mapping), decorative approximation, or defer
+- [?] toggle-able voice lines — RE complete, see `docs/voice-lines.md`: stock YU-NO has no voice (subsystem dormant: no MES Voice node, enable bit initialised clear with no setter, `bARCVOICE` unset); the fan pack is an external CreateFileA hook using the author's own clip numbering, so the trigger and mapping this item was missing never exist in the shipped data. Decision left: land the VoiceResolver + gated trigger as a disabled extension, or defer
 - [/] save states
-- [/] fix font rendering. characters look bad — face switched Thin→Kosugi; kerning/spacing fixed (face advances replace the MS PGothic-tuned table); blit made solid like C's indexed path; needs a browser check
+- [x] fix font rendering. characters look bad — ENG face is now `msgothic.ttc` face 1 (MS PGothic) when the host supplies the collection (ttc extraction in `font.rs`, server route + page wiring), `char_size_p` ported for size-16 advances, Solid-mono blit approximated by a coverage threshold; verified visually against the ai5-sdl2 screenshot (ENG + JP), wasm rebuilt
 
 
 

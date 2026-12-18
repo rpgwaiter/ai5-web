@@ -21,7 +21,7 @@
 - [-] lots of manual play testing
 - [-] deploying to a live site
 - [-] open sourcing the code, writing the final readme myself
-- [ ] collapsable dev tool sections
+- [x] collapsable dev tool sections — syscall trace, downloads, game files, saves, save states and debug log are `<details open>` panels; summary carries the old h2 styling
 - [ ] start version-ing our project (semver)
 - [-] human code/repo cleanup
 

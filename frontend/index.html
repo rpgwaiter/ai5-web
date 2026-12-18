@@ -16,6 +16,8 @@
     }
     h1 { font-size: 20px; margin: 0 0 12px 0; }
     h2 { font-size: 14px; margin: 0 0 8px 0; color: #9cdcfe; text-transform: uppercase; }
+    /* Collapsible dev sections: the <summary> carries the old h2 look. */
+    summary { font-size: 14px; margin: 0 0 8px 0; color: #9cdcfe; text-transform: uppercase; cursor: pointer; user-select: none; }
 
     #app {
       display: flex;
@@ -228,7 +230,7 @@
       border-radius: 4px;
       padding: 10px;
     }
-    #syscall-panel h2 { margin-bottom: 6px; }
+    #syscall-panel summary { margin-bottom: 6px; }
     #syscall-trace {
       max-height: 260px;
       overflow-y: auto;
@@ -277,37 +279,39 @@
         </div>
       </div>
       <div id="syscall-panel">
-        <h2>Syscall trace</h2>
-        <div id="syscall-toolbar">
-          <label id="variant-label">Version
-            <select id="variant-select">
-              <option value="jp">Japanese</option>
-              <option value="en">English (TLWiki)</option>
-            </select>
-          </label>
-          <button id="run-title-btn">Run title script</button>
-          <button id="clear-trace-btn">Clear</button>
-          <span id="syscall-count">0 events</span>
-        </div>
-        <div id="syscall-trace"></div>
+        <details open>
+          <summary>Syscall trace</summary>
+          <div id="syscall-toolbar">
+            <label id="variant-label">Version
+              <select id="variant-select">
+                <option value="jp">Japanese</option>
+                <option value="en">English (TLWiki)</option>
+              </select>
+            </label>
+            <button id="run-title-btn">Run title script</button>
+            <button id="clear-trace-btn">Clear</button>
+            <span id="syscall-count">0 events</span>
+          </div>
+          <div id="syscall-trace"></div>
+        </details>
       </div>
     </div>
     <div id="debug-panel">
-      <div class="panel">
-        <h2>Downloads</h2>
+      <details class="panel" open>
+        <summary>Downloads</summary>
         <button id="download-all" disabled>Download all</button>
         <div class="progress-wrap overall"><div id="overall-bar" class="progress-bar"></div></div>
         <div id="overall-text">—</div>
         <label class="debug-toggle"><input type="checkbox" id="debug-mode"> per-file buttons (debug)</label>
-      </div>
-      <div class="panel">
-        <h2>Game files</h2>
+      </details>
+      <details class="panel" open>
+        <summary>Game files</summary>
         <div id="conn-status">Connecting…</div>
         <div id="cache-stats">Cache: —</div>
         <div id="file-list">Waiting for file list…</div>
-      </div>
-      <div class="panel">
-        <h2>Saves</h2>
+      </details>
+      <details class="panel" open>
+        <summary>Saves</summary>
         <div id="save-toolbar">
           <button id="save-refresh-btn" title="Rescan save slots">Refresh</button>
           <button id="save-import-btn" title="Load a save file into browser storage">Import…</button>
@@ -316,9 +320,9 @@
           <input type="file" id="save-import-file" hidden>
         </div>
         <div id="save-list">—</div>
-      </div>
-      <div class="panel">
-        <h2>Save states</h2>
+      </details>
+      <details class="panel" open>
+        <summary>Save states</summary>
         <div id="state-toolbar">
           <button id="state-capture-btn" title="Snapshot the whole VM (docs §7 save states)">Capture</button>
           <button id="state-load-btn" title="Restore a state file">Load…</button>
@@ -326,11 +330,11 @@
           <input type="file" id="state-load-file" hidden>
         </div>
         <div id="state-list">—</div>
-      </div>
-      <div class="panel">
-        <h2>Debug log</h2>
+      </details>
+      <details class="panel" open>
+        <summary>Debug log</summary>
         <div id="debug-log"></div>
-      </div>
+      </details>
     </div>
   </div>
   <script type="module" src="/main.js"></script>

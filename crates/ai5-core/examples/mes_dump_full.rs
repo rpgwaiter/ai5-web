@@ -37,9 +37,15 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arc_path = &args[1];
     let name = &args[2];
+    // Optional `--from N`: parse from a byte offset (procedure bodies live
+    // after the main flow's END).
+    let mut from = 0usize;
+    if let Some(pos) = args.iter().position(|a| a == "--from") {
+        from = args.get(pos + 1).and_then(|v| v.parse().ok()).expect("usage: --from N");
+    }
     let mut arc = Archive::open(File::open(arc_path).expect("open")).expect("parse");
     let dec = arc.read_by_name(name, Compression::Lzss).expect("read lzss");
-    let script = ai5_core::mes::parse_script(&dec).expect("parse");
+    let script = ai5_core::mes::parse_script(&dec[from..]).expect("parse");
     println!("{}: {} statements", name, script.statements.len());
     for (i, stmt) in script.statements.iter().enumerate() {
         let detail = match stmt {

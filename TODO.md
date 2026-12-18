@@ -1,0 +1,58 @@
+## needed to be playable
+
+- [x] custom cursors
+- [x] functional input
+- [x] skip-able cutscenes
+- [x] working audio
+- [/] save game management
+- [?] toggle-able voice lines
+- [/] save states
+- [?] fix font rendering. characters look bad
+
+
+
+## next steps after playable
+
+- [ ] tools to edit game files and scenes to rearrange orders, remove scenes, edit text, etc
+- [-] make a "censored" variant of the game that loads by default
+- [ ] resizable and fullscreen options
+- [-] download from archive.org instead of me
+- [-] content warnings and game info on page load
+- [-] lots of manual play testing
+- [-] deploying to a live site
+- [-] open sourcing the code, writing the final readme myself
+- [ ] collapsable dev tool sections
+- [ ] start version-ing our project (semver)
+- [-] human code/repo cleanup
+
+
+## extra stuff
+
+- [ ] live game hints based on [the guide](https://forums.fuwanovel.moe/topic/19809-kono-yo-no-hate-de-koi-o-utau-shoujo-yu-no-~-yu-no-the-girl-that-chants-love-at-the-edge-of-the-world/)
+- [ ] changing languages mid-game, maybe even being able to have another language outside the game window (like playing english with the japanese lines under the game window)
+- [ ] pc98 boot animation on first launch, toggle after in some settings panel
+- [-] saturn art + ui! music too. that would be so cool dude...
+- [ ] dont cache/download the exe's. not needed
+- [ ] arbitrary scene triggering and other debug tools
+- [ ] dlc (the pink floppies) and other stuff added by the fan patch
+- [ ] wallpaper viewer/exporter, standalone audio player
+- [-] accounts to track saves
+- [-] support for other games in the ai5 engine
+- [ ] controller support
+- [ ] touch screen support
+- [-] Progressive web app
+- [-] actual color fx from the bug i had (i took a screenshot)
+
+
+## someday
+- [-] non-debug user frontend
+- [-] mobile app
+- [-] human rewrite...
+
+
+## bugs
+
+- [x] palette swap bug with menu transparency
+- [ ] text wraps incorrectly onto extra lines (noticed on english patch) — root cause found: port is missing C's `yuno_eng_draw_text` path (English text needs per-glyph pixel widths + no auto-wrap + the cursor-sysvar hack); implementing
+- [ ] when text wraps to a third line, the text on that line persists until reboot — same root cause as above
+- [?] sometimes launching the game gets stuck on "registering english game files"

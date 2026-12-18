@@ -6,6 +6,9 @@
 //!     START.MES --keys '\r' --out /tmp/start.png
 //! ```
 //!
+//! `--eng` runs the English TLWiki build: z* archives, `yuno_eng` set, and
+//! Kosugi registered as the ENG face (the same wiring the page does).
+//!
 //! Keys use the same mapping as `run_script`: Enter -> ACTIVATE, q/Esc ->
 //! CANCEL, w/a/s/d -> up/left/down/right, l -> L, anything else -> SPACE.
 //! Backslash escapes are honoured in `--keys` (`\n`, `\r`, `\e`, `\\`).
@@ -26,15 +29,20 @@ struct DirFiles {
 }
 
 impl DirFiles {
-    fn open(dir: PathBuf) -> Result<Self, String> {
+    fn open(dir: PathBuf, eng: bool) -> Result<Self, String> {
         let open = |name: &str| -> Result<Archive<File>, String> {
             let f = File::open(dir.join(name)).map_err(|e| format!("{}: {}", name, e))?;
             Archive::open(f).map_err(|e| format!("{}: {}", name, e))
         };
+        let (mes, data, bg) = if eng {
+            ("zMES.ARC", "zDATA.ARC", "zBG.ARC")
+        } else {
+            ("MES.ARC", "DATA.ARC", "BG.ARC")
+        };
         Ok(Self {
-            mes: open("MES.ARC")?,
-            data: open("DATA.ARC")?,
-            bg: open("BG.ARC")?,
+            mes: open(mes)?,
+            data: open(data)?,
+            bg: open(bg)?,
             dir,
         })
     }
@@ -211,6 +219,7 @@ fn main() {
     let script = args.get(1).cloned().unwrap_or_else(|| "START.MES".to_string());
     let mut out_path: Option<String> = None;
     let mut keys = String::new();
+    let mut eng = false;
     let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -222,13 +231,28 @@ fn main() {
                 keys = args.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
             }
+            "--eng" => {
+                eng = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
     let out_path = out_path.unwrap_or_else(|| format!("{}.png", script.to_lowercase()));
 
-    let files = DirFiles::open(PathBuf::from(dir)).expect("open game archives");
+    let files = DirFiles::open(PathBuf::from(dir), eng).expect("open game archives");
     let mut vm = Vm::new(Box::new(files));
+    if eng {
+        vm.yuno_eng = true;
+        match std::fs::read("frontend/fonts/Kosugi-Regular.ttf") {
+            Ok(bytes) => {
+                if let Err(e) = vm.fonts.set_eng_font(&bytes) {
+                    eprintln!("font eng: {}", e);
+                }
+            }
+            Err(e) => eprintln!("font eng (frontend/fonts/Kosugi-Regular.ttf): {}", e),
+        }
+    }
     // Register the bundled OFL fonts (DotGothic16 = small face, Kosugi =
     // large face), relative to the workspace root.
     for (path, kind) in [

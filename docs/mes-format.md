@@ -273,10 +273,11 @@ call, and the trace shows the results.
 - **English path (`yuno_eng`)**: the host sets `yuno_eng` per run (C:
   `main.c`, set once for the `yuno-eng` game name), and `yuno_draw_text`
   branches to `yuno_eng_draw_text` (`vm.rs`). No line-breaking — the script
-  positions each line itself — and per-glyph advances from `en_char_size`:
-  at font size 16 the hand-tuned `char_size_p` table drives ASCII (full-width
-  `:` is 9 and full-width space 12), everything else falls back to the face's
-  glyph advance. Glyphs draw at pixel x, not cell x. Cursor quirk: the sysvar
+  positions each line itself — and per-glyph advances from the face's own
+  metrics (`en_char_size` → `char_width`); C's `char_size_p` table encodes
+  MS PGothic's advances and is not used here (§7 row 16). Glyphs draw solid
+  (any coverage paints the foreground, as C's indexed path does) at pixel x,
+  not cell x. Cursor quirk: the sysvar
   stores x as a multiple of 8, but AI5ENG.EXE continues from the precise
   pixel — `eng_x_last`/`eng_x_col_last`/`eng_y_last` (C's function-scope
   statics) carry the exact position between calls. Font selection switches
@@ -369,6 +370,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 13 | The virtual clock is synced to real time every statement (`exec_statement`: `clock_ms = max(clock_ms, elapsed)`) | C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `input.c`); spin loops like `util_check_cursor` must terminate |
 | 14 | Glyph advance widths come from fontdue, not SDL_ttf: fractional advances round to whole pixels | Only visible on the English path (`en_char_size` at sizes other than 16, and non-ASCII at 16); the size-16 ASCII widths are C's hand-tuned table and face-independent |
 | 15 | The English face is Kosugi-Regular, not ai5-sdl2's NotoSansJP-Thin | Thin's hairline strokes vanish at browser raster sizes and made English text near-unreadable; the original exe uses MS PGothic (regular weight), so a regular-weight face is both the faithful and the readable choice |
+| 16 | English-path advances use the face's own glyph metrics, not C's `char_size_p` table (and no full-width `:`/space special cases) | The table encodes MS PGothic's advances; with a substitute face its widths mis-space every glyph (broken kerning). C's fallback (`gfx_text_size_char`) is the face advance, which is what ships |
 | 14 | Palette crossfade (SYS 9 fns 1/2) interpolates the display palette toward the target in 16 ms slices via `wait_real` (budget-parkable; fade state stashed in `pending_fade` across parks), then snaps to the target — matching C's `_gfx_palette_crossfade_colors` frame loop, which pumps `vm_peek` per `FADE_FRAME_TIME` frame | C blocks in real time; the port spin-waits in parkable slices so the wasm host renders intermediate palettes mid-fade. The earlier end-snap version popped colours when the transparent menu faded in over the game window |
 | 15 | Display hide/unhide (SYS 9 fns 3/4) render the framebuffer as opaque black while hidden | C clears the renderer and blocks updates (`gfx_display_hide`); the port has no renderer state |
 | 16 | SYS 14 bounds-checks `(x, y)` against the current screen surface and leaves var16[18] untouched out of view | C checks `gfx_view` (fixed 640x400, `sys.c`); the port tracks the active surface instead |

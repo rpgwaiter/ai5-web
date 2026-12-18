@@ -24,8 +24,7 @@ use fontdue::{Font, FontSettings};
 use crate::graphics::GraphicsState;
 use crate::s2u;
 
-/// Coverage value at or above which a pixel counts as "on" in Solid mode.
-const SOLID_THRESHOLD: u8 = 128;
+
 
 /// A rasterized glyph: coverage bitmap plus its placement relative to the
 /// pen and the baseline. Cached per (size, char).
@@ -286,7 +285,12 @@ impl FontLibrary {
                 if sx >= g.width {
                     break;
                 }
-                if g.coverage[sy * g.width + sx] >= SOLID_THRESHOLD {
+                // C's indexed blit paints any non-zero coverage
+                // (`glyph_blit_indexed`: `if (*src_p != 0)`) and renders
+                // solid glyphs (`text_antialias = false`), so edge pixels
+                // get the foreground index — no blending, no dropped
+                // partial coverage.
+                if g.coverage[sy * g.width + sx] != 0 {
                     gs.set_index(i, bx + gx as i32 + col, by + gy as i32 + row, fg);
                 }
             }

@@ -4,9 +4,9 @@
 - [x] functional input
 - [x] skip-able cutscenes
 - [x] working audio
-- [/] save game management
+- [x] save game management — IndexedDB store overlays/registers FLAG files with the engine; panel lists, downloads, deletes, clears, imports; engine glue (`register_file`/`read_save`/`forget_save`/`take_save_writes`) complete
 - [?] toggle-able voice lines — RE complete, see `docs/voice-lines.md`: stock YU-NO has no voice (subsystem dormant: no MES Voice node, enable bit initialised clear with no setter, `bARCVOICE` unset); the fan pack is an external CreateFileA hook using the author's own clip numbering, so the trigger and mapping this item was missing never exist in the shipped data. Decision left: land the VoiceResolver + gated trigger as a disabled extension, or defer
-- [/] save states
+- [x] save states — whole-VM snapshot codec (`state.rs`, version 2) + IndexedDB store + panel (capture/load/download/clear); round-trip test in `vm.rs` covers memory, graphics, menu/park, fade state
 - [x] fix font rendering. characters look bad — ENG face is now `msgothic.ttc` face 1 (MS PGothic) when the host supplies the collection (ttc extraction in `font.rs`, server route + page wiring), `char_size_p` ported for size-16 advances, Solid-mono blit approximated by a coverage threshold; verified visually against the ai5-sdl2 screenshot (ENG + JP), wasm rebuilt
 
 
@@ -15,7 +15,7 @@
 
 - [ ] tools to edit game files and scenes to rearrange orders, remove scenes, edit text, etc
 - [-] make a "censored" variant of the game that loads by default
-- [ ] resizable and fullscreen options
+- [x] resizable and fullscreen options — zoom buttons (25%–200%, true 8:5 aspect) + fullscreen toggle on the game frame; canvas is no longer stretched to 640x480
 - [-] download from archive.org instead of me
 - [-] content warnings and game info on page load
 - [-] lots of manual play testing

@@ -28,6 +28,11 @@ const gameHudEl = document.getElementById('game-hud');
 const variantSelect = document.getElementById('variant-select');
 const fxInvertBox = document.getElementById('fx-invert');
 const fxShotBtn = document.getElementById('fx-shot-btn');
+const zoomOutBtn = document.getElementById('zoom-out-btn');
+const zoomInBtn = document.getElementById('zoom-in-btn');
+const zoomLabel = document.getElementById('zoom-label');
+const fullscreenBtn = document.getElementById('fullscreen-btn');
+const gameFrameEl = document.getElementById('game-frame');
 const downloader = new GameFileDownloader();
 // BGM/SE playback lives on the main thread (Web Audio); the worker drains
 // the engine's audio events and pushes them here.
@@ -611,6 +616,37 @@ function wireFxToolbar() {
   });
 }
 
+wireDisplayToolbar();
+function wireDisplayToolbar() {
+  // The buffer is 640x400; the zoom buttons rescale it at true aspect and
+  // fullscreen fits it to the viewport. Mouse mapping goes through
+  // getBoundingClientRect, so any scale stays correct.
+  let zoomScale = 1;
+  function applyCanvasSize() {
+    const fullscreen = document.fullscreenElement === gameFrameEl;
+    const scale = fullscreen
+      ? Math.min((window.innerWidth - 24) / 640, (window.innerHeight - 24) / 400)
+      : zoomScale;
+    canvas.style.width = `${Math.round(640 * scale)}px`;
+    canvas.style.height = `${Math.round(400 * scale)}px`;
+    zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  }
+  zoomOutBtn.addEventListener('click', () => {
+    zoomScale = Math.max(0.25, zoomScale - 0.25);
+    applyCanvasSize();
+  });
+  zoomInBtn.addEventListener('click', () => {
+    zoomScale = Math.min(2, zoomScale + 0.25);
+    applyCanvasSize();
+  });
+  fullscreenBtn.addEventListener('click', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else gameFrameEl.requestFullscreen();
+  });
+  document.addEventListener('fullscreenchange', applyCanvasSize);
+  applyCanvasSize();
+}
+
 // ------------------------------------------------------------- save manager
 
 const saveListEl = document.getElementById('save-list');
@@ -858,8 +894,8 @@ async function main() {
   // Feed the mouse position to the engine so mouse-driven menu logic
   // (Util.check_cursor waits for the cursor to come to rest) sees real
   // movement. C reads the hardware cursor; the port has none, so the browser's
-  // pointer position is relayed instead. The canvas is CSS-scaled (a 640x400
-  // buffer shown at 640x480), so map through getBoundingClientRect. Only send
+  // pointer position is relayed instead. The canvas is CSS-scaled (the zoom
+  // controls set its size), so map through getBoundingClientRect. Only send
   // when the game-space position actually changes.
   let lastCursorX = -1;
   let lastCursorY = -1;

@@ -35,14 +35,32 @@
       padding: 8px;
       background: #000;
     }
+    /* Size is set by the zoom/fullscreen controls in main.js (the 640x400
+       buffer at true aspect); no fixed CSS size here. */
     #game-canvas {
       display: block;
-      width: 640px;
-      height: 480px;
       image-rendering: pixelated;
       image-rendering: crisp-edges;
       background: #000;
     }
+    /* Fullscreen centres the game inside the frame. */
+    #game-frame:fullscreen {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      border: none;
+    }
+    /* Display toolbar: zoom + fullscreen, same look as the FX toolbar. */
+    #display-toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 6px;
+      font-size: 11px;
+    }
+    #display-toolbar button { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
+    #zoom-label { color: #888; }
     /* Game-state HUD: fixed height, so state updates never reflow the page. */
     #game-hud {
       margin-top: 6px;
@@ -242,6 +260,12 @@
     <div id="game-column">
       <div id="game-frame">
         <canvas id="game-canvas" width="640" height="400"></canvas>
+        <div id="display-toolbar">
+          <button id="zoom-out-btn" title="Shrink the game view">–</button>
+          <button id="zoom-in-btn" title="Enlarge the game view">+</button>
+          <span id="zoom-label">100%</span>
+          <button id="fullscreen-btn" title="Fullscreen the game view">⛶ fullscreen</button>
+        </div>
         <div id="game-hud"></div>
         <div id="game-status-area">
           <div id="game-status">Initializing…</div>

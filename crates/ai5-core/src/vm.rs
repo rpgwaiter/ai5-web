@@ -344,9 +344,6 @@ pub struct Vm {
     /// via [`Vm::set_cursor_pos`] from browser mouse events.
     cursor_x: u16,
     cursor_y: u16,
-    /// Position stashed by `System.Cursor.function[2]` (`sys_cursor_save_pos`).
-    cursor_saved_x: u16,
-    cursor_saved_y: u16,
     /// `System.Cursor` loaded/visible state. C draws the cursor bitmap from the
     /// engine executable's PE resources (`cursor.c`); the port pre-extracts them
     /// with the `cursor_extract` example and the frontend shows them as CSS
@@ -431,8 +428,7 @@ impl Vm {
             check_cursor_base_y: 0,
             cursor_x: 0,
             cursor_y: 0,
-            cursor_saved_x: 0,
-            cursor_saved_y: 0,
+
             cursor_loaded: false,
             // C: the SDL window starts with the system arrow visible; the game
             // hides it via System.Cursor.function[6].
@@ -1609,10 +1605,12 @@ impl Vm {
     /// FLAG_MENU_RETURN or FLAG_RETURN is set.
     ///
     /// Divergence: C spins here with `vm_delay(16)` until input arrives; the
-    /// port parks on an empty input queue instead (the host resumes with
-    /// `tick`). `input_wait_until_up` after each dispatch is a no-op.
-    /// Procedure 39 ("update menu") runs once per loop pass; C calls it every
-    /// frame including the idle `vm_delay` branch (`menu.c:96`).
+    /// port parks on an empty input queue instead. The frontend resumes a
+    /// parked menu loop on an idle timer (one `run_chunk` per tick,
+    /// `frontend/main.js`), so procedure 39 ("update menu") still runs
+    /// between presses like C's idle branch (`menu.c:96`/`119`) and mouse
+    /// hover keeps tracking. `input_wait_until_up` after each dispatch is a
+    /// no-op.
     fn menu_exec(&mut self) -> R<()> {
         for i in 32u32..40 {
             if self.procedures[i as usize].is_none() {
@@ -1776,8 +1774,11 @@ impl Vm {
                     Ok("OK (cursor unloaded)")
                 }
                 2 => {
-                    self.cursor_saved_x = self.cursor_x;
-                    self.cursor_saved_y = self.cursor_y;
+                    // C `sys_cursor_save_pos` (`src/sys.c`): publishes the
+                    // current position to sysvar16 cursor_x/cursor_y — the
+                    // menu scripts read those to track mouse hover.
+                    self.set_sv16(sys16::CURSOR_X, self.cursor_x);
+                    self.set_sv16(sys16::CURSOR_Y, self.cursor_y);
                     Ok("OK (position saved)")
                 }
                 3 => {
@@ -3368,18 +3369,19 @@ mod tests {
 
     #[test]
     fn cursor_sys_saves_and_sets_position() {
-        // C classics_cursor: fn 2 stashes the current position, fn 3 sets it;
-        // set_cursor_pos clamps to the 640x400 surface.
+        // C classics_cursor: fn 2 publishes the current position to
+        // sysvar16 cursor_x/cursor_y (`sys_cursor_save_pos` in `src/sys.c`),
+        // fn 3 sets it; set_cursor_pos clamps to the 640x400 surface.
         let mut vm = vm_with(&[]);
         vm.set_cursor_pos(100, 50);
         let save = ParamList { params: vec![VmParam::Expr(2)] };
         assert_eq!(vm.run_sys(YunoSys::Cursor, &save).unwrap(), "OK (position saved)");
+        assert_eq!(vm.mem.sys16(sys16::CURSOR_X as i64), Some(100));
+        assert_eq!(vm.mem.sys16(sys16::CURSOR_Y as i64), Some(50));
         let set = ParamList {
             params: vec![VmParam::Expr(3), VmParam::Expr(200), VmParam::Expr(300)],
         };
         assert_eq!(vm.run_sys(YunoSys::Cursor, &set).unwrap(), "OK (position set)");
-        assert_eq!(vm.cursor_saved_x, 100);
-        assert_eq!(vm.cursor_saved_y, 50);
         vm.set_cursor_pos(9999, 9999);
         assert_eq!(vm.cursor_x, 639);
         assert_eq!(vm.cursor_y, 399);

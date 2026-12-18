@@ -323,6 +323,44 @@ function handleInput(code, keyName) {
     });
 }
 
+// Idle menu ticker: while the engine sits parked at a menu, C's menu_exec
+// keeps calling the menu-update procedure (39) every frame even with no
+// input (`vm_call_procedure(39)` + `vm_delay(16)`, menu.c:96/119) — that is
+// what tracks mouse hover and refreshes the menu. The port parks instead of
+// spinning, so this timer advances the menu loop one bounded chunk at a
+// time. If a menu action kicks off real work (a cutscene), stream it to
+// completion like any other resume.
+const IDLE_TICK_MS = 33;
+let idleTimer = null;
+let idleTicking = false;
+
+function startIdleTicking() {
+  if (idleTimer === null) idleTimer = setInterval(idleTick, IDLE_TICK_MS);
+}
+
+async function idleTick() {
+  // Only tick while the engine sits parked at a menu and no other run is
+  // streaming; `streamingActive` also makes presses queue instead of
+  // interleaving a second chunk loop (see handleInput).
+  if (!worker || streamingActive || idleTicking) return;
+  if (!engineParked || engineParkReason !== 'Menu') return;
+  idleTicking = true;
+  streamingActive = true;
+  try {
+    const fb = await callEngine('run_chunk', [CHUNK_MS]);
+    if (fb && fb.length) drawFramebuffer(fb);
+    const done = await callEngine('stream_done', []);
+    if (!done) await streamParkedChunks(callEngine, drawFramebuffer);
+  } catch (err) {
+    downloader.log(`[idle] menu tick failed: ${err}`);
+  } finally {
+    idleTicking = false;
+    streamingActive = false;
+    await refreshEngineState();
+    updatePlayStatus();
+  }
+}
+
 // ------------------------------------------------------------- syscall trace
 
 let traceTotal = 0;
@@ -549,6 +587,9 @@ async function main() {
     // Game cursor: pre-extracted PNGs (cursor_extract example); the canvas
     // CSS cursor follows the engine's active image (get_cursor_state).
     loadCursorImages();
+    // The menu loop needs idle frames to track the mouse (C runs the menu
+    // update proc every frame); the ticker only acts while parked at a menu.
+    startIdleTicking();
     // Keep the HUD (mouse-cursor position, animation frame counts, menu state)
     // live: the engine state changes between key presses (idle menu updates,
     // cutscene frames), so refresh it periodically instead of only after runs.

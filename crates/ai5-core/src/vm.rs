@@ -369,6 +369,11 @@ pub struct Vm {
     /// frame streaming (docs §7); no budget means a cheap `None` check per
     /// statement, as before.
     budget_deadline: Option<u32>,
+    /// Absolute `now_ms` target of a wait (`sys_wait` timed, `util_delay`,
+    /// `util_wait_until`, palette fade) that a budget park interrupted.
+    /// Consumed by `wait_real` when the syscall re-dispatches, so the wait
+    /// resumes at its remaining time instead of restarting.
+    pending_wait: Option<u32>,
     trace: Vec<String>,
 }
 
@@ -427,6 +432,7 @@ impl Vm {
             steps: 0,
             step_limit: DEFAULT_STEP_LIMIT,
             budget_deadline: None,
+            pending_wait: None,
             trace: Vec::new(),
         }
     }
@@ -466,10 +472,11 @@ impl Vm {
     /// the start of the next statement — or park/end/error first. A parked VM
     /// (including a previous budget stop) resumes from its park ip exactly
     /// like [`tick`]; a fresh VM runs from its current ip. The budget is
-    /// cleared afterwards; internal blocking waits (palette fades, `vm_delay`
-    /// polls) do not check it, so a chunk may overshoot one wait — the same
-    /// shape C's frame loop has. Port innovation for frame streaming
-    /// (docs §7): the host renders the framebuffer between chunks.
+    /// cleared afterwards; internal waits (`wait_real`) check it and park
+    /// mid-wait — the absolute target is stashed in `pending_wait` and the
+    /// re-dispatched syscall resumes there — so a chunk never overshoots a
+    /// wait. Port innovation for frame streaming (docs §7): the host renders
+    /// the framebuffer between chunks.
     ///
     /// Parks surface the same way they do in [`run_mes`] and [`tick`]: an
     /// `Err` with `parked == true` from a fresh run, `Ok` from a resumed one —
@@ -631,13 +638,57 @@ impl Vm {
     /// FLAG_ANIM_ENABLE and the `anim_frame_t` period.
     ///
     /// C gates on `vm_get_ticks()`, which is `SDL_GetTicks()` — real time.
-    /// The port passes the real clock, not `clock_ms`: waits push `clock_ms`
-    /// into the virtual future (divergence 4), and a virtual-clock gate would
-    /// freeze the pumps until real time caught up — minutes later — while the
-    /// script busy-waits on `util_anim_running` (docs §7).
+    /// The port passes the real clock, not `clock_ms`: `clock_ms` is kept in
+    /// step with real time but is VM-managed, and a virtual-clock gate would
+    /// couple animation pacing to host spin speed — freezing the pumps while
+    /// the script busy-waits on `util_anim_running` (docs §7).
     fn anim_execute(&mut self) {
         let t = (self.now_ms)();
         self.anim.execute(&self.mem, &mut self.graphics, t);
+    }
+
+    /// Port of C's `vm_timer_tick` wait loops (`vm_timer_tick` in
+    /// `src/input.c`; callers: `sys_wait` in `src/sys.c`, `util_delay` and
+    /// `util_wait_until` in `src/yuno.c`, the palette fade in `src/gfx.c`):
+    /// wait out `duration_ms` of real time while pumping `vm_peek` (here
+    /// `anim_execute`) each pass, so animation streams advance during waits
+    /// exactly as they do in C. C `SDL_Delay`s in small chunks; the port
+    /// spin-waits on `now_ms` with `yield_now` between pumps — the shape
+    /// `palette_crossfade` already used (docs §7).
+    ///
+    /// A budget park interrupts the wait mid-flight: the absolute target goes
+    /// into `pending_wait`, and the park's statement re-dispatch (the park ip
+    /// is the statement start) resumes it at the remaining time, so the host
+    /// renders frames while a long wait runs (docs §7).
+    fn wait_real(&mut self, duration_ms: u32) -> R<()> {
+        let target = match self.pending_wait.take() {
+            Some(t) => t, // resumed after a budget park: keep the target
+            None => (self.now_ms)().wrapping_add(duration_ms),
+        };
+        loop {
+            let now = (self.now_ms)();
+            // `now` reached `target` (wrap-safe for waits < 2^31 ms).
+            if (now.wrapping_sub(target) as i32) >= 0 {
+                return Ok(());
+            }
+            // Keep the VM clock from lagging behind real time, as
+            // `exec_statement` does: C has the single real-time clock.
+            if now > self.clock_ms {
+                self.clock_ms = now;
+            }
+            // Bounded-run budget: yield to the host so it can render, then
+            // the re-dispatched syscall resumes this wait at `target`.
+            if let Some(deadline) = self.budget_deadline {
+                if now >= deadline {
+                    self.pending_wait = Some(target);
+                    self.park(ParkReason::TimeBudget);
+                    return park_err(ParkReason::TimeBudget);
+                }
+            }
+            self.anim_execute();
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::yield_now();
+        }
     }
 
     // ---- file loading (vm.c: vm_load_file, vm_load_data_file, vm_load_mes) ----
@@ -1846,21 +1897,14 @@ impl Vm {
                     self.park(ParkReason::WaitKey);
                     park_err(ParkReason::WaitKey)
                 } else {
-                    // C (sys.c:398): spins `vm_peek` in 8 ms chunks until the
-                    // target; the port steps the virtual clock in
-                    // `anim_frame_t` chunks and runs `anim_execute` per
-                    // chunk (no real-time wait, divergence §7). C also
-                    // breaks on SHIFT, which the port ignores here.
-                    let target = self.clock_ms.wrapping_add((timed / 4).wrapping_mul(15));
-                    while self.clock_ms < target {
-                        let step = self
-                            .anim
-                            .anim_frame_t
-                            .min(target - self.clock_ms);
-                        self.clock_ms += step;
-                        self.anim_execute();
-                    }
-                    Ok("OK (virtual clock)")
+                    // C (sys.c:398): `vm_timer_create` + `vm_timer_tick` in
+                    // <=8 ms chunks — a real-time wait that pumps `vm_peek`
+                    // (animation + input) between sleeps, breaking on SHIFT.
+                    // The port waits real time via `wait_real`; the SHIFT
+                    // break is not ported (docs §7).
+                    let duration = (timed / 4).wrapping_mul(15);
+                    self.wait_real(duration)?;
+                    Ok("OK (waited)")
                 }
             }
             YunoSys::SetTextColorsIndexed => {
@@ -2076,11 +2120,8 @@ impl Vm {
     /// or to a uniform RGB (`check_rgb_param` decoding), over
     /// `(t & 0xf) * 240` ms. C blocks in real time, interpolating once per
     /// rendered frame with `vm_peek` between; the port waits real
-    /// milliseconds and applies the target palette at the end — no mid-fade
-    /// frames (recorded in docs/mes-format.md section 7). The wait measures
-    /// `now_ms`, not `clock_ms`: vm_delay pushes clock_ms into virtual future
-    /// time, and a clock_ms-based wait spins forever once it outruns the real
-    /// clock.
+    /// milliseconds via `wait_real` and applies the target palette at the
+    /// end — no mid-fade frames (recorded in docs/mes-format.md section 7).
     fn palette_crossfade(&mut self, t: u32, uniform: bool, color: u32) -> R<&'static str> {
         let ms = (t & 0xf).wrapping_mul(240);
         let target: Vec<[u8; 4]> = if uniform {
@@ -2100,25 +2141,12 @@ impl Vm {
             pal
         };
         // C blocks here in real time (the SDL_Delay loop inside
-        // gfx_palette_crossfade). Measure against the real clock: vm_delay
-        // pushes clock_ms into virtual future time, and once it outruns the
-        // real clock a clock_ms-based wait would spin forever.
-        let start = (self.now_ms)();
-        loop {
-            let real_ms = (self.now_ms)();
-            if real_ms > self.clock_ms {
-                self.clock_ms = real_ms;
-            }
-            if real_ms.wrapping_sub(start) >= ms {
-                break;
-            }
-            // C pumps `vm_peek` (and so `anim_execute`) once per fade frame
-            // (`FADE_FRAME_TIME`, src/gfx.c); the animation's own frame gate
-            // keeps the port's pump at the same rate.
-            self.anim_execute();
-            #[cfg(not(target_arch = "wasm32"))]
-            std::thread::yield_now();
-        }
+        // gfx_palette_crossfade), pumping `vm_peek` (and so `anim_execute`)
+        // once per fade frame (`FADE_FRAME_TIME`, src/gfx.c). `wait_real`
+        // waits out the fade on the real clock and pumps the animation the
+        // same way; a budget park can now yield mid-fade so the host renders
+        // frames while it runs.
+        self.wait_real(ms)?;
         for (i, entry) in target.into_iter().enumerate() {
             self.graphics.palette[i] = entry;
         }
@@ -2378,26 +2406,21 @@ impl Vm {
             }
             // C (`util_delay`, `src/yuno.c`) spins `vm_peek` +
             // `vm_timer_tick` in <=15 ms chunks, so animations advance while
-            // the wait runs. The port steps the virtual clock in
-            // `anim_frame_t` chunks and runs `anim_execute` per chunk instead
-            // of sleeping; the total advance is unchanged (divergence: no
-            // real-time wait).
+            // the wait runs. The port waits real time via `wait_real`, which
+            // pumps the animation each pass (docs §7).
             YunoUtil::Delay => {
                 let ticks = self.expr_param(p, 1)?;
-                let target = self.clock_ms.wrapping_add(ticks.wrapping_mul(15));
-                while self.clock_ms < target {
-                    let step = self
-                        .anim
-                        .anim_frame_t
-                        .min(target - self.clock_ms);
-                    self.clock_ms += step;
-                    self.anim_execute();
-                }
-                Ok("OK (virtual clock)")
+                let duration = ticks.wrapping_mul(15);
+                self.wait_real(duration)?;
+                Ok("OK (waited)")
             }
-            // C (`util_wait_until`, `src/yuno.c`) is a do-while: it runs
-            // `vm_peek` once even when the stop time has passed, then steps
-            // 16 ms at a time. Same port adaptation as `util_delay`.
+            // C (`util_wait_until`, `src/yuno.c`) is a do-while against a
+            // real-time timer: it runs `vm_peek` once even when the stop time
+            // has passed, then `vm_timer_tick`s 16 ms at a time until `stop`.
+            // The port pumps the animation once, then waits out the remaining
+            // real time via `wait_real`. C also fires procedure 110 (ACTIVATE)
+            // or 111 (CANCEL) when input arrives during the wait; the port
+            // does not (docs §7).
             YunoUtil::WaitUntil | YunoUtil::WaitUntil2 => {
                 if util == YunoUtil::WaitUntil
                     && (self.procedures[110].is_none() || self.procedures[111].is_none())
@@ -2406,15 +2429,11 @@ impl Vm {
                 }
                 let stop = self.expr_param(p, 1)?;
                 self.anim_execute();
-                while self.clock_ms < stop {
-                    let step = self
-                        .anim
-                        .anim_frame_t
-                        .min(stop - self.clock_ms);
-                    self.clock_ms += step;
-                    self.anim_execute();
+                let now = (self.now_ms)();
+                if (stop.wrapping_sub(now) as i32) > 0 {
+                    self.wait_real(stop.wrapping_sub(now))?;
                 }
-                Ok("OK (virtual clock)")
+                Ok("OK (waited)")
             }
             YunoUtil::SavedataStashName => {
                 let name = self
@@ -3353,8 +3372,7 @@ mod tests {
 
     #[test]
     fn crossfade_completes_when_virtual_clock_outruns_real_time() {
-        // vm_delay pushes clock_ms into virtual future time, so after a long
-        // intro clock_ms sits far ahead of the real clock. The crossfade wait
+        // Even with clock_ms far ahead of the real clock, the crossfade wait
         // must measure real milliseconds (now_ms); waiting on clock_ms would
         // spin forever here. The call cap turns a regression into a panic
         // instead of a hang.
@@ -3375,6 +3393,38 @@ mod tests {
         assert_eq!(vm.graphics.palette[3], [0, 0, 255, 0]);
         // A real-time pause leaves the virtual clock alone.
         assert_eq!(vm.clock_ms, 310_000);
+    }
+
+    #[test]
+    fn timed_wait_budget_parks_midwait_and_resumes() {
+        // A timed wait under a budget parks mid-wait so the host can render,
+        // and the re-dispatched call resumes at the stashed absolute target:
+        // the wait completes after the full duration, never restarts.
+        let mut vm = vm_with(&[]);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counter = calls.clone();
+        vm.now_ms = Box::new(move || {
+            let n = counter.get() + 1;
+            counter.set(n);
+            n
+        });
+        // ticks=10 -> util_delay waits 150 ms of fake time.
+        let p = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Expr(10)],
+        };
+        vm.budget_deadline = Some(50);
+        let parked = vm.run_util(YunoUtil::Delay, &p).unwrap_err();
+        assert!(parked.parked);
+        assert_eq!(vm.park_reason(), Some(ParkReason::TimeBudget));
+        // Budget cleared; the re-dispatched wait resumes at the stashed
+        // target (fake ms 151) instead of restarting from "now".
+        vm.budget_deadline = None;
+        assert_eq!(vm.run_util(YunoUtil::Delay, &p).unwrap(), "OK (waited)");
+        assert!(
+            (150..200).contains(&calls.get()),
+            "wait did not resume at its target: {}",
+            calls.get()
+        );
     }
 
     #[test]

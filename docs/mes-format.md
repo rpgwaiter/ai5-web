@@ -342,7 +342,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 1 | The MES name is kept in full. C saves only 12 bytes in `MESCALL` (`vm.c` `memcpy(frame->mes_name, ..., 12)`), which breaks names over 12 chars such as `MUSICMODE.MES` | C behaviour is a bug. Reproducing it has no value |
 | 2 | `PALETTE_SET` with a colour fills all 256 entries. C writes only 64 (loop steps by 4 over a 256-byte buffer) | The rest of C's buffer is uninitialised, so there is nothing to reproduce |
 | 3 | `rand()` is a deterministic LCG, not glibc `rand()` | Scripts depending on the exact sequence will differ |
-| 4 | Time is virtual: waits and `GET_TICKS` advance a counter and never sleep | Sync wasm call, no real clock yet |
+| 4 | Timed waits (`sys_wait` timed, `util_delay`, `util_wait_until`, palette fades) wait real time against `now_ms`, pumping animation each pass like C's `vm_timer_tick` loops; they spin with `yield_now` instead of `SDL_Delay`, and a budget park interrupts mid-wait via `pending_wait` so the host renders during waits. `GET_TICKS` returns `clock_ms`, kept in step with real time | C blocks in real time; the wasm host has no sleep, so the port spin-waits — same semantics. The original virtual-clock counter made every wait instant, so scene pacing collapsed and animations raced ahead of the script |
 | 5 | Input-wait (`SYS 11` without a time argument) parks the VM and resumes via `tick` when a press is queued | No real input device; the host supplies presses from key-down events |
 | 6 | `CHECK_INPUT` reads the edge-triggered press queue: a press reads as down only in the poll that consumes it | Input is edge-triggered, not C's level-triggered `input_down` |
 | 7 | Missing data or save files warn and continue | Matches C |
@@ -352,7 +352,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 11 | `menu_exec` dispatches presses in arrival order (FIFO); C re-checks ACTIVATE, then CANCEL, then the directions every frame | The queue has no frame priority |
 | 12 | Procedure 39 ("update menu") runs once per `menu_exec` loop pass (before each input check and after each dispatch). C calls `vm_call_procedure(39)` every loop iteration (`menu.c:96`), including the no-input `vm_delay` branch | The park model has no idle frames, so the periodic `vm_delay`-branch updates C gets while a key is held do not happen; one pass runs per host `tick` instead |
 | 13 | The virtual clock is synced to real time every statement (`exec_statement`: `clock_ms = max(clock_ms, elapsed)`) | C's `vm_get_ticks()` is `SDL_GetTicks()` (real time, `input.c`); spin loops like `util_check_cursor` must terminate |
-| 14 | Palette crossfade (SYS 9 fns 1/2) blocks in real time like C's `SDL_Delay` loop — the wait is measured against `now_ms`, not `clock_ms`, which `vm_delay` has already pushed into the virtual future — and applies the target palette once at the end | No mid-fade frames: the wasm host renders per tick, not per engine frame. `clock_ms` is virtual time that `vm_delay` pushes into the future, so a `clock_ms`-based wait spins forever once it outruns the real clock |
+| 14 | Palette crossfade (SYS 9 fns 1/2) waits real time via `wait_real` (budget-parkable, like C's `SDL_Delay` loop) and applies the target palette once at the end | No mid-fade frames: the wasm host renders per chunk, not per engine frame |
 | 15 | Display hide/unhide (SYS 9 fns 3/4) render the framebuffer as opaque black while hidden | C clears the renderer and blocks updates (`gfx_display_hide`); the port has no renderer state |
 | 16 | SYS 14 bounds-checks `(x, y)` against the current screen surface and leaves var16[18] untouched out of view | C checks `gfx_view` (fixed 640x400, `sys.c`); the port tracks the active surface instead |
 | 17 | A farcall whose target equals the caller's own stream base is warned about and skipped | Menu dispatch with var16[18] = 0 lands on the dispatcher itself (`menu_entry_addresses[0]`); C would recurse until its stack dies |
@@ -364,8 +364,8 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 23 | `yuno_anim` function 20 (`anim_set_offset`) scales only x by 8: `anim_set_offset(p1, p2*8, p3)`. y is passed through, not multiplied | Follows `yuno_anim` in `src/yuno.c`; an earlier note claiming `p3*8` was wrong |
 | 24 | Only the S4 animation type is ported (`anim_type = ANIM_S4`, `anim_draw_call_size = 33`). A8/A paths and the `anim_load_palette` hook are absent | YU-NO hits the `anim_set_game` default branch (S4); C's `anim_load_palette` is NULL for YU-NO, so the port always takes the draw-call path (`src/anim.c`) |
 | 25 | A statement-count cap (`DEFAULT_STEP_LIMIT`, 500M) stops runaway scripts with an error | C has no cap and would spin forever on a buggy script; animation waits are busy-waits, so the cap needs headroom (section 6) |
-| 26 | Animation pumping (`anim_execute`) is gated on the **real** clock, not `clock_ms` | C gates on `vm_get_ticks()` = `SDL_GetTicks()` (real time). Waits push `clock_ms` into the virtual future (row 4), and a virtual-clock gate freezes the pumps for minutes while the script busy-waits on `util_anim_running` — the streams never reach HALTED and the run dies on the step cap. With the real-clock gate the streams complete and the waits end, as in C |
-| 27 | Bounded runs: `run_bounded`/`run_mes_bounded` arm a real-time budget (`now_ms` clock); a statement that reads past the deadline parks with `ParkReason::TimeBudget` at its own start, so resume re-runs it exactly once. The wasm host streams the intro in ~33 ms chunks and renders each chunk's framebuffer (`run_script_bounded`/`run_chunk`/`stream_done` in `yuno-web`; loop in `frontend/streaming.js`) | C renders inside its own frame loop and never hands control back mid-run. Port innovation for browser frame streaming (row 22): without it the intro plays offscreen and only the final title menu is visible. Internal blocking waits (palette fades, `vm_delay` polls) do not check the budget, so a chunk may overshoot one wait |
+| 26 | Animation pumping (`anim_execute`) is gated on the **real** clock, not `clock_ms` | C gates on `vm_get_ticks()` = `SDL_GetTicks()` (real time). `clock_ms` is VM-managed and can drift from real time; a virtual-clock gate freezes the pumps while the script busy-waits on `util_anim_running` — the streams never reach HALTED and the run dies on the step cap. With the real-clock gate the streams complete and the waits end, as in C |
+| 27 | Bounded runs: `run_bounded`/`run_mes_bounded` arm a real-time budget (`now_ms` clock); a statement that reads past the deadline parks with `ParkReason::TimeBudget` at its own start, so resume re-runs it exactly once. The wasm host streams the intro in ~33 ms chunks and renders each chunk's framebuffer (`run_script_bounded`/`run_chunk`/`stream_done` in `yuno-web`; loop in `frontend/streaming.js`) | C renders inside its own frame loop and never hands control back mid-run. Port innovation for browser frame streaming (row 22): without it the intro plays offscreen and only the final title menu is visible. Internal waits (`wait_real`) check the budget and park mid-wait — the absolute target is stashed in `pending_wait` and the re-dispatched syscall resumes there — so a chunk never overshoots a wait |
 
 ---
 
@@ -387,7 +387,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 8 | yuno_load_image | OK in code (CG copy, GP8 decode, opaque blit, palette). Not yet exercised by START.MES |
 | 9 | classics_palette | OK (0-4: set, crossfade, hide, unhide) |
 | 10 | yuno_graphics | STUB (all listed functions) |
-| 11 | sys_wait | OK (parks for a queued press; `tick` resumes). OK (virtual clock) for timed wait |
+| 11 | sys_wait | OK (parks for a queued press; `tick` resumes). OK (waited) for timed wait — real-time, budget-parkable |
 | 12 | sys_set_text_colors_indexed | STUB |
 | 13 | sys_farcall | OK |
 | 14 | classics_get_cursor_segment | OK (offset = third param) |
@@ -409,14 +409,14 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 14 | util_get_time | ERROR (not ported) |
 | 15 | util_check_cursor | OK (movement detected; cursor position fed by host via set_cursor_pos) |
 | 17, 18 | save/restore animation | STUB (state-tracked no-op; restore cannot consume real per-stream flags yet) |
-| 16 | util_delay | OK (virtual clock; pumps `anim_execute` in `anim_frame_t` chunks while waiting) |
+| 16 | util_delay | OK (waited; real-time wait pumping `anim_execute` each pass, like C's `vm_timer_tick` loop) |
 | 19, 22 | anim_save_running, anim_running | OK (var16[18] reflects the animation engine; the save-side per-stream flag array is not stored) |
 | 26 | util_yume | ERROR (not ported) |
 | 200 | util_copy | STUB |
 | 201 | util_bgm_play | STUB |
 | 202, 203 | bgm / se is_playing | OK (0) |
 | 210 | util_get_ticks | OK (virtual clock) |
-| 211, 212 | wait_until | OK (virtual clock). 211 needs procedures 110 and 111 |
+| 211, 212 | wait_until | OK (waited; real-time to the stop tick). 211 needs procedures 110 and 111; C's ACTIVATE/CANCEL skip (procs 110/111) is not ported |
 | 214 | util_bgm_is_fading | OK (0) |
 
 MENUEXEC (statement `0x15`) is ported: it runs the menu loop and parks for

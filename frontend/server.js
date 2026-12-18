@@ -17,7 +17,7 @@
 
 import express from 'express';
 import { WebSocketServer } from 'ws';
-import { createReadStream } from 'fs';
+import { createReadStream, existsSync } from 'fs';
 import { readdir, stat } from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve, sep } from 'path';
@@ -43,6 +43,14 @@ app.use('/wasm', express.static(join(__dirname, '..', 'wasm')));
 // Pre-extracted BGM/SE tracks (audio_extract); the frontend fetches one
 // track at a time, so the 1.8 GB MUSIC.ARC never enters the page.
 app.use('/audio', express.static(join(__dirname, '..', 'audio')));
+// The user's msgothic.ttc (copied from a Windows install per ai5-sdl2's
+// README), served when present so the page can mirror text.c's ENG face
+// choice (face 1, MS PGothic). Absent -> 404 and the frontend falls back.
+app.get('/fonts/msgothic.ttc', (_req, res) => {
+  const p = join(GAMES_DIR, 'msgothic.ttc');
+  if (existsSync(p)) res.sendFile(p);
+  else res.status(404).end();
+});
 
 app.listen(PORT, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);

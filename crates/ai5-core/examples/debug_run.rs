@@ -240,17 +240,18 @@ fn main() {
     }
     let out_path = out_path.unwrap_or_else(|| format!("{}.png", script.to_lowercase()));
 
-    let files = DirFiles::open(PathBuf::from(dir), eng).expect("open game archives");
+    let files = DirFiles::open(PathBuf::from(&dir), eng).expect("open game archives");
     let mut vm = Vm::new(Box::new(files));
     if eng {
         vm.yuno_eng = true;
-        match std::fs::read("frontend/fonts/Kosugi-Regular.ttf") {
-            Ok(bytes) => {
-                if let Err(e) = vm.fonts.set_eng_font(&bytes) {
-                    eprintln!("font eng: {}", e);
-                }
-            }
-            Err(e) => eprintln!("font eng (frontend/fonts/Kosugi-Regular.ttf): {}", e),
+        // C's gfx_text_init pairs the ENG build with msgothic.ttc face 1
+        // (MS PGothic); the game directory carries the user's copy. The
+        // OFL face is the fallback when the collection is absent.
+        let bytes = std::fs::read(std::path::Path::new(&dir).join("msgothic.ttc"))
+            .or_else(|_| std::fs::read("frontend/fonts/Kosugi-Regular.ttf"))
+            .expect("eng font: msgothic.ttc or Kosugi-Regular.ttf");
+        if let Err(e) = vm.fonts.set_eng_font(&bytes) {
+            eprintln!("font eng: {}", e);
         }
     }
     // Register the bundled OFL fonts (DotGothic16 = small face, Kosugi =

@@ -487,12 +487,19 @@ async function runTitleScript() {
     await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
     // The English TLWiki build draws text through C's `yuno_eng` path (per-
-    // glyph pixel widths, no auto-wrap). ai5-sdl2 pairs it with
-    // NotoSansJP-Thin, but Thin's hairline strokes vanish at browser raster
-    // sizes; Kosugi (regular weight, same as the large face) is readable.
+    // glyph pixel widths, no auto-wrap). C pairs it with msgothic.ttc face
+    // 1 (MS PGothic, text.c gfx_text_init); the dev server serves the
+    // user's copy from Games/YUNO when present, else the OFL fallback.
     const english = variant === VARIANTS.en;
     if (english) {
-      await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_eng');
+      const resp = await fetch('/fonts/msgothic.ttc');
+      if (resp.ok) {
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        await callEngine('register_font_eng', [bytes]);
+        downloader.log('Registered font /fonts/msgothic.ttc (MS PGothic face)');
+      } else {
+        await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_eng');
+      }
     }
     await callEngine('set_yuno_english', [english]);
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;

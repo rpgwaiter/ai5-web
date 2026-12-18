@@ -18,6 +18,11 @@
 // plays them with Web Audio: { type: 'audio', events }. The main thread
 // reports decoded track lengths back with audio_set_duration.
 //
+// Saves work the same way: the VM queues save-file writes, the worker drains
+// them after every run-type call and pushes { type: 'save', writes }
+// ([{name, data(base64)}]); the main thread persists them to IndexedDB and
+// re-registers them with the engine.
+//
 // `press` is a composite op: it queues a key and resumes the VM in one atomic
 // step, so rapid key presses cannot interleave a push between another press's
 // push and its tick.
@@ -76,6 +81,12 @@ import('/wasm/yuno_web.js').then(async (mod) => {
                 const events = JSON.parse(mod.take_audio_events());
                 if (events.length) {
                     self.postMessage({ type: 'audio', events });
+                }
+                // Save-file writes travel the same way; the main thread
+                // persists them to IndexedDB and re-registers them.
+                const writes = JSON.parse(mod.take_save_writes());
+                if (writes.length) {
+                    self.postMessage({ type: 'save', writes });
                 }
             }
         } catch (e) {

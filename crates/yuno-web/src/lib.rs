@@ -450,6 +450,64 @@ pub fn audio_set_duration(channel: u8, ms: u32) {
     });
 }
 
+/// Take (and clear) the pending save-file writes for the host:
+/// `[{"name":"FLAG03","data":"<base64>"}]`. The host persists each file
+/// (IndexedDB) and re-registers it with the engine, mirroring C's on-disk
+/// `FLAG%02u` saves (divergence, docs §7). Save files are binary, so the
+/// bytes travel base64-encoded inside JSON.
+#[wasm_bindgen]
+pub fn take_save_writes() -> String {
+    let writes = LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.take_save_writes(),
+        None => Vec::new(),
+    });
+    let mut out = String::from("[");
+    for (i, (name, data)) in writes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"data\":\"{}\"}}",
+            json_escape(name),
+            base64_encode(data)
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// Base64-encode bytes (standard alphabet, padded). Save files are binary
+/// and JSON is the only marshalling wasm-bindgen comfortably hands over.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks_exact(3) {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 0x3f] as char);
+        out.push(ALPHABET[(n >> 6) as usize & 0x3f] as char);
+        out.push(ALPHABET[n as usize & 0x3f] as char);
+    }
+    match data.len() % 3 {
+        1 => {
+            let n = (data[data.len() - 1] as u32) << 16;
+            out.push(ALPHABET[(n >> 18) as usize & 0x3f] as char);
+            out.push(ALPHABET[(n >> 12) as usize & 0x3f] as char);
+            out.push_str("==");
+        }
+        2 => {
+            let n = ((data[data.len() - 2] as u32) << 16) | ((data[data.len() - 1] as u32) << 8);
+            out.push(ALPHABET[(n >> 18) as usize & 0x3f] as char);
+            out.push(ALPHABET[(n >> 12) as usize & 0x3f] as char);
+            out.push(ALPHABET[(n >> 6) as usize & 0x3f] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The current framebuffer of the stored VM as little-endian BGRA bytes.
 fn framebuffer_bytes() -> Vec<u8> {
     LAST_VM.with(|slot| match slot.borrow().as_ref() {
@@ -463,4 +521,21 @@ fn framebuffer_bytes() -> Vec<u8> {
         }
         None => Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64_encode;
+
+    #[test]
+    fn base64_encodes_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(b"foobarbaz"), "Zm9vYmFyYmF6");
+        // Binary bytes, including the high range.
+        assert_eq!(base64_encode(&[0x00, 0xff, 0x80]), "AP+A");
+    }
 }

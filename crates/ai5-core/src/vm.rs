@@ -24,6 +24,7 @@ use crate::memory::{
     SYSVAR32_OFF, VAR4_OFF, VAR4_SIZE, VAR16_OFF, VAR32_OFF,
 };
 use crate::tables::{YunoSys, YunoUtil, GAME_MAX_SYS, GAME_MAX_UTIL};
+use std::collections::HashMap;
 
 /// Size of the expression stack (`VM_STACK_SIZE`, `include/vm.h`).
 pub const VM_STACK_SIZE: usize = 1024;
@@ -332,6 +333,13 @@ pub struct Vm {
     stmt_start: usize,
     files: Box<dyn GameFiles>,
     stashed_mes_name: Option<Vec<u8>>,
+    /// Save files written during this run: name -> full contents
+    /// (`MEM16_SIZE` bytes). Seeded lazily from the shipped file, or
+    /// zero-filled like C's `create_save` when the file is missing.
+    save_overlay: HashMap<String, Vec<u8>>,
+    /// Completed save writes waiting for the host to persist (name, bytes).
+    /// The host stores them (IndexedDB) and re-registers them with the engine.
+    save_writes: Vec<(String, Vec<u8>)>,
     /// Set by `Util.save_animation`; `Util.restore_animation` errors when it
     /// is clear, matching C's "no saved animation" VM_ERROR.
     saved_anim: bool,
@@ -425,6 +433,8 @@ impl Vm {
             stmt_start: 0,
             files,
             stashed_mes_name: None,
+            save_overlay: HashMap::new(),
+            save_writes: Vec::new(),
             saved_anim: false,
             check_cursor_start: 0,
             check_cursor_wait: 0,
@@ -549,6 +559,13 @@ impl Vm {
     /// repeats and ignores it.
     pub fn audio_set_duration(&mut self, channel: usize, ms: u32) {
         self.audio.set_duration(channel, ms);
+    }
+
+    /// Take (and clear) the pending save-file writes for the host:
+    /// `(name, full file contents)`. The host persists them (IndexedDB) and
+    /// re-registers them with the engine, so later reads see the new bytes.
+    pub fn take_save_writes(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.save_writes)
     }
 
     /// Drive resumed execution: run the current code stream, and when it ends,
@@ -1963,9 +1980,19 @@ impl Vm {
                 }
             }
             YunoSys::Savedata => match self.expr_param(p, 0)? {
+                0 => self.savedata_resume_load(p),
+                1 => self.savedata_resume_save(p),
                 2 => self.savedata_load(p),
+                3 => self.savedata_save(p),
                 4 => self.savedata_read_var4(p),
+                5 => self.savedata_save_var4(p),
+                6 => self.savedata_save_union_var4(p),
                 7 => self.savedata_load_var4_slice(p),
+                8 => self.savedata_save_var4_slice(p),
+                9 => self.savedata_copy(p),
+                11 => self.savedata_load_jewel(p),
+                12 => self.savedata_save_jewel(p),
+                13 => self.savedata_set_mes_name(p),
                 f => err(format!("System.savedata.function[{}] not implemented", f)),
             },
             // C `classics_audio` (`src/classics.c`). Volume is the game's
@@ -2174,7 +2201,7 @@ impl Vm {
             return Ok("OK (empty slice)");
         }
         let name = format!("FLAG{:02}", slot);
-        let Some(data) = self.files.save(&name) else {
+        let Some(data) = self.save_file(&name) else {
             self.warn(format!("Failed to open save file \"{}\"", name));
             return Ok("OK (save missing, warned)");
         };
@@ -2203,7 +2230,7 @@ impl Vm {
     fn savedata_load(&mut self, p: &ParamList) -> R<&'static str> {
         let slot = self.expr_param(p, 1)?;
         let name = format!("FLAG{:02}", slot);
-        let Some(data) = self.files.save(&name) else {
+        let Some(data) = self.save_file(&name) else {
             self.warn(format!("Failed to open save file \"{}\"", name));
             return Ok("OK (save missing, warned)");
         };
@@ -2219,6 +2246,8 @@ impl Vm {
             .slice_mut(VAR4_OFF as i64, size)
             .map(|d| d.copy_from_slice(&data[VAR4_OFF..VAR4_OFF + size]))
             .ok_or_else(oob_err)?;
+        // C: `game->mem_restore()` after the load (yuno.c).
+        self.mem.restore_yuno();
         Ok("OK")
     }
 
@@ -2227,7 +2256,7 @@ impl Vm {
     fn savedata_read_var4(&mut self, p: &ParamList) -> R<&'static str> {
         let slot = self.expr_param(p, 1)?;
         let name = format!("FLAG{:02}", slot);
-        let Some(data) = self.files.save(&name) else {
+        let Some(data) = self.save_file(&name) else {
             self.warn(format!("Failed to open save file \"{}\"", name));
             return Ok("OK (save missing, warned)");
         };
@@ -2241,6 +2270,238 @@ impl Vm {
             .map(|d| d.copy_from_slice(&src))
             .ok_or_else(oob_err)?;
         Ok("OK")
+    }
+
+    /// C `open_save` for reads: a file saved this run (overlay) wins over
+    /// the shipped one. `None` means missing; callers warn like C's
+    /// `savedata_read` does.
+    fn save_file(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.save_overlay.get(name).cloned().or_else(|| self.files.save(name))
+    }
+
+    /// C `savedata_write` via `open_save`: a missing file is created
+    /// zero-filled (`create_save`), then `src` lands at file offset `off`.
+    /// The whole file goes on the write queue for the host to persist.
+    fn savedata_write(&mut self, name: &str, off: usize, src: &[u8]) {
+        let mut file = self.save_file(name).unwrap_or_else(|| vec![0u8; MEM16_SIZE]);
+        if file.len() < off + src.len() {
+            // C's `fwrite` past EOF extends the file.
+            file.resize(off + src.len(), 0);
+        }
+        file[off..off + src.len()].copy_from_slice(src);
+        self.save_overlay.insert(name.to_string(), file.clone());
+        self.save_writes.push((name.to_string(), file));
+    }
+
+    /// `yuno_savedata` function 0 (`savedata_resume_load`): load the whole
+    /// mem16 area, re-point the system tables, reload the MES the save
+    /// names and raise FLAG_RETURN — C resumes the game exactly where the
+    /// save was taken. A missing file warns and stops here (C would read
+    /// zeros and then fail to load the empty MES name).
+    fn savedata_resume_load(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let Some(data) = self.save_file(&name) else {
+            self.warn(format!("Failed to open save file \"{}\"", name));
+            return Ok("OK (save missing, warned)");
+        };
+        let n = data.len().min(MEM16_SIZE);
+        self.mem.slice_mut(0, n).map(|d| d.copy_from_slice(&data[..n])).ok_or_else(oob_err)?;
+        // C: `game->mem_restore()`, then `vm_load_mes(mem_mes_name())`,
+        // then `vm_flag_on(FLAG_RETURN)`.
+        self.mem.restore_yuno();
+        let mes = self.mem.mes_name();
+        self.load_mes(&mes)?;
+        self.flag_set(flag::RETURN);
+        Ok("OK (resumed)")
+    }
+
+    /// `yuno_savedata` function 1 (`savedata_resume_save`): write the whole
+    /// mem16 area to the save file.
+    fn savedata_resume_save(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let src = self.mem.slice(0, MEM16_SIZE).ok_or_else(oob_err)?.to_vec();
+        self.savedata_write(&name, 0, &src);
+        Ok("OK (saved)")
+    }
+
+    /// `yuno_savedata` function 3 (`savedata_save`): save the mem16 area
+    /// from `VAR4_OFF` on — "save except mes name".
+    fn savedata_save(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let src = self
+            .mem
+            .slice(VAR4_OFF as i64, MEM16_SIZE - VAR4_OFF)
+            .ok_or_else(oob_err)?
+            .to_vec();
+        self.savedata_write(&name, VAR4_OFF, &src);
+        Ok("OK (saved)")
+    }
+
+    /// `yuno_savedata` function 5 (`savedata_save_var4`): write just the
+    /// var4 flag area to the save file.
+    fn savedata_save_var4(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let src = self.mem.slice(VAR4_OFF as i64, VAR4_SIZE).ok_or_else(oob_err)?.to_vec();
+        self.savedata_write(&name, VAR4_OFF, &src);
+        Ok("OK (saved)")
+    }
+
+    /// `yuno_savedata` function 6 (`savedata_save_union_var4`): OR the
+    /// current var4 flags into the file's var4 region and write it back —
+    /// flags accumulate across saves. A missing or short file warns and
+    /// writes nothing, as C's failed `fread` does.
+    fn savedata_save_union_var4(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let Some(mut file) = self.save_file(&name) else {
+            self.warn(format!("Failed to open save file \"{}\"", name));
+            return Ok("OK (save missing, warned)");
+        };
+        if file.len() < VAR4_OFF + VAR4_SIZE {
+            self.warn(format!(
+                "Save file \"{}\" is too short for var4 union",
+                name
+            ));
+            return Ok("OK (save truncated, warned)");
+        }
+        let src = self.mem.slice(VAR4_OFF as i64, VAR4_SIZE).ok_or_else(oob_err)?.to_vec();
+        for i in 0..VAR4_SIZE {
+            file[VAR4_OFF + i] |= src[i];
+        }
+        self.save_overlay.insert(name.clone(), file.clone());
+        self.save_writes.push((name, file));
+        Ok("OK (saved)")
+    }
+
+    /// `yuno_savedata` function 8 (`savedata_save_var4_slice`): write the
+    /// inclusive var4 slice [from, to] to the file. C returns silently when
+    /// from > to.
+    fn savedata_save_var4_slice(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let from = self.expr_param(p, 2)?;
+        let to = self.expr_param(p, 3)?;
+        if from > to {
+            return Ok("OK (empty slice)");
+        }
+        let name = format!("FLAG{:02}", slot);
+        let off = VAR4_OFF + from as usize;
+        let size = (to - from + 1) as usize;
+        let src = self.mem.slice(off as i64, size).ok_or_else(oob_err)?.to_vec();
+        self.savedata_write(&name, off, &src);
+        Ok("OK (saved)")
+    }
+
+    /// `yuno_savedata` function 9 (`savedata_copy`): copy one save file to
+    /// another (src = params[1], dst = params[2]). A missing source warns
+    /// and copies nothing.
+    fn savedata_copy(&mut self, p: &ParamList) -> R<&'static str> {
+        let src_slot = self.expr_param(p, 1)?;
+        let dst_slot = self.expr_param(p, 2)?;
+        let src_name = format!("FLAG{:02}", src_slot);
+        let dst_name = format!("FLAG{:02}", dst_slot);
+        let Some(data) = self.save_file(&src_name) else {
+            self.warn(format!("Failed to open save file \"{}\"", src_name));
+            return Ok("OK (save missing, warned)");
+        };
+        let mut file = vec![0u8; MEM16_SIZE];
+        let n = data.len().min(MEM16_SIZE);
+        file[..n].copy_from_slice(&data[..n]);
+        self.save_overlay.insert(dst_name.clone(), file.clone());
+        self.save_writes.push((dst_name, file));
+        Ok("OK (copied)")
+    }
+
+    /// `yuno_savedata` function 11 (`yuno_savedata_load_jewel_save`): the
+    /// jewel-save partial load — MES name, var4[18]/[21]/[29], var4[50..90]
+    /// and var4[150..2000] come from the file; then the system tables are
+    /// re-pointed, the save's MES reloaded and FLAG_RETURN raised. C reads
+    /// into an uninitialized buffer; short files here copy only what the
+    /// file has (the rest of the buffer stays zero).
+    fn savedata_load_jewel(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let Some(data) = self.save_file(&name) else {
+            self.warn(format!("Failed to open save file \"{}\"", name));
+            return Ok("OK (save missing, warned)");
+        };
+        if data.len() < VAR4_OFF + VAR4_SIZE {
+            self.warn(format!(
+                "Save file \"{}\" is too short for jewel save",
+                name
+            ));
+            return Ok("OK (save truncated, warned)");
+        }
+        // MES name: first MES_NAME_SIZE bytes.
+        self.mem
+            .slice_mut(0, MES_NAME_SIZE)
+            .map(|d| d.copy_from_slice(&data[..MES_NAME_SIZE]))
+            .ok_or_else(oob_err)?;
+        // var4[18], var4[21], var4[29] individually.
+        for i in [18usize, 21, 29] {
+            let v = data[VAR4_OFF + i];
+            self.mem
+                .slice_mut((VAR4_OFF + i) as i64, 1)
+                .map(|d| d[0] = v)
+                .ok_or_else(oob_err)?;
+        }
+        // var4[50..90] and var4[150..2000]: the jewel ranges.
+        for (lo, hi) in [(50usize, 90), (150, 2000)] {
+            self.mem
+                .slice_mut((VAR4_OFF + lo) as i64, hi - lo)
+                .map(|d| d.copy_from_slice(&data[VAR4_OFF + lo..VAR4_OFF + hi]))
+                .ok_or_else(oob_err)?;
+        }
+        self.mem.restore_yuno();
+        let mes = self.mem.mes_name();
+        self.load_mes(&mes)?;
+        self.flag_set(flag::RETURN);
+        Ok("OK (jewel save loaded)")
+    }
+
+    /// `yuno_savedata` function 12 (`yuno_savedata_save_jewel_save`): read
+    /// the file's first VAR4_OFF+VAR4_SIZE bytes, replace the MES name with
+    /// the stashed one and the two jewel var4 ranges with the current ones,
+    /// and write the buffer back. A missing file reads as zeros, like C's
+    /// `create_save`.
+    fn savedata_save_jewel(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let mut buf = self.save_file(&name).unwrap_or_else(|| vec![0u8; MEM16_SIZE]);
+        buf.resize(VAR4_OFF + VAR4_SIZE, 0);
+        // MES name: the stashed name (Util.function[11]).
+        let mut mes_name = self.stashed_mes_name.clone().unwrap_or_default();
+        mes_name.resize(MES_NAME_SIZE, 0);
+        buf[..MES_NAME_SIZE].copy_from_slice(&mes_name);
+        // Jewel var4 ranges: current memory into the buffer. Copy out first
+        // — `savedata_write` needs &mut self.
+        let mut patch: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (lo, hi) in [(50usize, 90), (150, 2000)] {
+            let start = VAR4_OFF + lo;
+            if let Some(d) = self.mem.slice(start as i64, hi - lo) {
+                patch.push((start, d.to_vec()));
+            }
+        }
+        for (start, bytes) in patch {
+            buf[start..start + bytes.len()].copy_from_slice(&bytes);
+        }
+        self.savedata_write(&name, 0, &buf);
+        Ok("OK (jewel save saved)")
+    }
+
+    /// `yuno_savedata` function 13 (`savedata_set_mes_name`): write the MES
+    /// name (NUL-terminated) at the front of the save file.
+    fn savedata_set_mes_name(&mut self, p: &ParamList) -> R<&'static str> {
+        let slot = self.expr_param(p, 1)?;
+        let name = format!("FLAG{:02}", slot);
+        let mes = self.str_param(p, 2)?;
+        let mut bytes = mes.as_bytes().to_vec();
+        bytes.push(0); // C: `strlen(mes_name) + 1` bytes.
+        self.savedata_write(&name, 0, &bytes);
+        Ok("OK (mes name set)")
     }
 
     /// `_sys_load_image` / `yuno_load_image`: copy the CG into file_data, decode
@@ -3712,6 +3973,211 @@ mod tests {
         assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK");
         assert_eq!(vm.mem.slice(VAR4_OFF as i64 + 100, 1).unwrap()[0], 0xa5);
         assert_eq!(vm.mem.slice(0, 4).unwrap(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn savedata_save_writes_mem16_to_file() {
+        // C `savedata_save`: memory_raw[VAR4_OFF..mem16_size] lands in the
+        // save file at VAR4_OFF; the mes-name region keeps its file bytes.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[0..4].copy_from_slice(b"SAVE");
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        vm.mem.slice_mut(VAR4_OFF as i64 + 10, 1).unwrap()[0] = 0x7e;
+        let p = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (saved)");
+        let writes = vm.take_save_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, "FLAG00");
+        assert_eq!(&writes[0].1[0..4], b"SAVE"); // mes name kept from file
+        assert_eq!(writes[0].1[VAR4_OFF + 10], 0x7e); // memory written through
+    }
+
+    #[test]
+    fn savedata_write_creates_missing_file_zero_filled() {
+        // C `open_save` creates a zero-filled file (`create_save`) when the
+        // save is missing; the write then lands in those zeros.
+        let mut vm = vm_with(&[]);
+        vm.mem.slice_mut(VAR4_OFF as i64 + 3, 1).unwrap()[0] = 0x42;
+        let p = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Expr(5)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (saved)");
+        let writes = vm.take_save_writes();
+        assert_eq!(writes[0].0, "FLAG05");
+        assert_eq!(writes[0].1.len(), MEM16_SIZE);
+        assert!(writes[0].1[..VAR4_OFF].iter().all(|&b| b == 0));
+        assert_eq!(writes[0].1[VAR4_OFF + 3], 0x42);
+    }
+
+    #[test]
+    fn savedata_save_var4_slice() {
+        // C `savedata_save_var4_slice`: only the inclusive [from, to] range
+        // of var4 is written; the rest of the file keeps its bytes.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[VAR4_OFF + 9] = 0x11; // file byte outside the slice
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        vm.mem.slice_mut(VAR4_OFF as i64 + 5, 1).unwrap()[0] = 0x22; // inside
+        vm.mem.slice_mut(VAR4_OFF as i64 + 9, 1).unwrap()[0] = 0x33; // outside
+        let p = ParamList {
+            params: vec![
+                VmParam::Expr(8),
+                VmParam::Expr(0),
+                VmParam::Expr(5),
+                VmParam::Expr(5),
+            ],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (saved)");
+        let writes = vm.take_save_writes();
+        assert_eq!(writes[0].1[VAR4_OFF + 5], 0x22); // written from memory
+        assert_eq!(writes[0].1[VAR4_OFF + 9], 0x11); // file byte kept
+    }
+
+    #[test]
+    fn savedata_save_union_var4() {
+        // C `savedata_save_union_var4`: file var4 OR current var4 — flags
+        // accumulate across saves.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[VAR4_OFF + 7] = 0b1010_1010;
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        vm.mem.slice_mut(VAR4_OFF as i64 + 7, 1).unwrap()[0] = 0b0101_0101;
+        let p = ParamList {
+            params: vec![VmParam::Expr(6), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (saved)");
+        let writes = vm.take_save_writes();
+        assert_eq!(writes[0].1[VAR4_OFF + 7], 0b1111_1111);
+    }
+
+    #[test]
+    fn savedata_set_mes_name() {
+        // C `savedata_set_mes_name`: the NUL-terminated name goes at file
+        // offset 0; the rest of the file keeps its bytes.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[300] = 0x99;
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        let p = ParamList {
+            params: vec![
+                VmParam::Expr(13),
+                VmParam::Expr(0),
+                VmParam::Str(b"JEWEL.MES".to_vec()),
+            ],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (mes name set)");
+        let writes = vm.take_save_writes();
+        assert_eq!(&writes[0].1[0..10], b"JEWEL.MES\0");
+        assert_eq!(writes[0].1[300], 0x99);
+    }
+
+    #[test]
+    fn savedata_copy() {
+        // C `savedata_copy`: the whole mem16 area of the source save lands
+        // in the destination.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[VAR4_OFF + 2] = 0x66;
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        let p = ParamList {
+            params: vec![VmParam::Expr(9), VmParam::Expr(0), VmParam::Expr(1)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (copied)");
+        let writes = vm.take_save_writes();
+        assert_eq!(writes[0].0, "FLAG01");
+        assert_eq!(writes[0].1[VAR4_OFF + 2], 0x66);
+    }
+
+    #[test]
+    fn savedata_save_jewel_uses_stashed_name() {
+        // C `yuno_savedata_save_jewel_save`: the stashed MES name replaces
+        // the file's, and the jewel var4 ranges come from memory; other
+        // file bytes are kept.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[0..7].copy_from_slice(b"OLDNAME");
+        save[VAR4_OFF + 60] = 0x11; // inside jewel range [50, 90)
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        vm.stashed_mes_name = Some(b"NEWNAME".to_vec());
+        vm.mem.slice_mut(VAR4_OFF as i64 + 60, 1).unwrap()[0] = 0x22;
+        let p = ParamList {
+            params: vec![VmParam::Expr(12), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (jewel save saved)");
+        let writes = vm.take_save_writes();
+        assert_eq!(&writes[0].1[0..8], b"NEWNAME\0"); // stashed name, zero-padded
+        assert_eq!(writes[0].1[VAR4_OFF + 60], 0x22);
+    }
+
+    #[test]
+    fn savedata_resume_roundtrip() {
+        // C resume: `savedata_resume_save` writes the whole mem16 area;
+        // `savedata_resume_load` reads it back, re-points the system tables,
+        // reloads the MES the save names and raises FLAG_RETURN.
+        let mut vm = vm_with(&[("T.MES", vec![0x00])]);
+        vm.mem.slice_mut(0, 5).unwrap().copy_from_slice(b"T.MES");
+        vm.mem.slice_mut(VAR4_OFF as i64 + 8, 1).unwrap()[0] = 0x5a;
+        let p = ParamList {
+            params: vec![VmParam::Expr(1), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (saved)");
+        // Wipe memory, then resume from the save.
+        vm.mem.slice_mut(VAR4_OFF as i64 + 8, 1).unwrap()[0] = 0;
+        let p = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (resumed)");
+        assert_eq!(vm.mem.slice(VAR4_OFF as i64 + 8, 1).unwrap()[0], 0x5a);
+        assert!(vm.flag_on(flag::RETURN));
+    }
+
+    #[test]
+    fn savedata_load_repoints_system_tables() {
+        // C `savedata_load` runs `game->mem_restore()` after reading: the
+        // save carries AI5WIN-era pointer values, so the sysvar pointer
+        // slots must be re-pointed afterwards.
+        let mut save = vec![0u8; MEM16_SIZE];
+        save[crate::memory::SV16_PTR_OFF..crate::memory::SV16_PTR_OFF + 4]
+            .copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), save);
+        let mut vm = Vm::new(Box::new(files));
+        let p = ParamList {
+            params: vec![VmParam::Expr(2), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK");
+        // The slot is re-pointed at sysvar16, not the save's garbage.
+        let ptr = vm.mem.slice(crate::memory::SV16_PTR_OFF as i64, 4).unwrap();
+        let addr = u32::from_le_bytes(ptr.try_into().unwrap());
+        assert_eq!(addr, SYSVAR16_OFF as u32);
+    }
+
+    #[test]
+    fn save_overlay_read_after_write() {
+        // A file written this run is read back from the overlay: save var4,
+        // wipe memory, read the var4 area back — the saved bytes win.
+        let mut vm = vm_with(&[]);
+        vm.mem.slice_mut(VAR4_OFF as i64 + 1, 1).unwrap()[0] = 0x33;
+        let p = ParamList {
+            params: vec![VmParam::Expr(5), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK (saved)");
+        vm.take_save_writes(); // host persists; VM keeps the overlay
+        vm.mem.slice_mut(VAR4_OFF as i64 + 1, 1).unwrap()[0] = 0; // wipe memory
+        let p = ParamList {
+            params: vec![VmParam::Expr(4), VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Savedata, &p).unwrap(), "OK");
+        assert_eq!(vm.mem.slice(VAR4_OFF as i64 + 1, 1).unwrap()[0], 0x33);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 
 import { GameFileDownloader } from './downloader.js';
 import { AudioPlayer } from './audio.js';
+import { SaveStore } from './saves.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
 
 const canvas = document.getElementById('game-canvas');
@@ -28,6 +29,9 @@ const downloader = new GameFileDownloader();
 // BGM/SE playback lives on the main thread (Web Audio); the worker drains
 // the engine's audio events and pushes them here.
 const audioPlayer = new AudioPlayer(callEngine);
+// Save games persist to IndexedDB (the browser's stand-in for C's on-disk
+// FLAG%02u files); the worker pushes write batches here.
+const saveStore = new SaveStore(callEngine);
 
 // ------------------------------------------------------------- engine worker
 
@@ -454,6 +458,19 @@ async function runTitleScript() {
     } catch {
       downloader.log('FLAG00 not cached — booting without save data');
     }
+    // The other save slots work the same way: C opens FLAG%02u on demand
+    // from the game directory, which the browser cannot, so register
+    // whatever the player has cached. Slots never downloaded are skipped.
+    for (let slot = 1; slot < 100; slot++) {
+      const name = `FLAG${String(slot).padStart(2, '0')}`;
+      const buffer = await downloader.getFile(name);
+      if (buffer) {
+        await callEngine('register_file', [name, new Uint8Array(buffer)], [buffer]);
+      }
+    }
+    // Save games from earlier sessions (IndexedDB) land on top of the
+    // shipped files, so the player resumes where they left off (docs §7).
+    await saveStore.registerAll();
     await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;
@@ -506,6 +523,10 @@ async function loadEngine() {
     }
     if (data.type === 'audio') {
       audioPlayer.handleEvents(data.events);
+      return;
+    }
+    if (data.type === 'save') {
+      saveStore.handleWrites(data.writes);
       return;
     }
     const p = pending.get(data.id);

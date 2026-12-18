@@ -145,6 +145,11 @@ impl Default for Memory {
 }
 
 impl Memory {
+    /// Replace the address space (save-state restore, `state.rs`).
+    pub fn set_bytes(&mut self, bytes: Vec<u8>) {
+        self.bytes = bytes;
+    }
+
     /// Zeroed address space of `MEMORY_SIZE` bytes.
     pub fn new() -> Self {
         Self { bytes: vec![0; MEMORY_SIZE] }

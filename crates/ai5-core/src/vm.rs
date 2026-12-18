@@ -12,8 +12,8 @@
 //! `STUB` in the trace and continue. Steps the port cannot honour return an
 //! error and stop the run. The trace is the record of which is which.
 
-use crate::anim::{AnimEngine, AnimError};
-use crate::audio::{AudioEvent, AudioState, fade_time, volume_db, CH_BGM, CH_SE0};
+use crate::anim::{AnimEngine, AnimError, AnimState, AnimType};
+use crate::audio::{AudioEvent, AudioState, fade_time, volume_db, Fade, CH_BGM, CH_SE0};
 use crate::font::{sjis_char2unicode, FontLibrary};
 use crate::gp8;
 use crate::graphics::GraphicsState;
@@ -23,6 +23,7 @@ use crate::memory::{
     MENU_ADDR_OFF, MENU_ENTRY_MAX, MENU_NUM_OFF, MES_NAME_SIZE, PALETTE_OFF, SYSVAR16_OFF,
     SYSVAR32_OFF, VAR4_OFF, VAR4_SIZE, VAR16_OFF, VAR32_OFF,
 };
+use crate::state;
 use crate::tables::{YunoSys, YunoUtil, GAME_MAX_SYS, GAME_MAX_UTIL};
 use std::collections::HashMap;
 
@@ -132,6 +133,64 @@ enum CallFrame {
         mes_name: String,
         procedures: Vec<Option<Pointer>>,
     },
+}
+
+// Save-state codec indices (`state.rs` stores discriminants, not names).
+fn anim_type_idx(t: AnimType) -> u8 {
+    match t {
+        AnimType::S4 => 0,
+        AnimType::A8 => 1,
+        AnimType::A => 2,
+    }
+}
+
+fn anim_type_from_idx(v: u8) -> Result<AnimType, VmError> {
+    match v {
+        0 => Ok(AnimType::S4),
+        1 => Ok(AnimType::A8),
+        2 => Ok(AnimType::A),
+        _ => err(format!("save state anim type {v} is unknown")),
+    }
+}
+
+fn anim_state_idx(s: AnimState) -> u8 {
+    match s {
+        AnimState::Halted => 0,
+        AnimState::Running => 1,
+        AnimState::HaltNext => 2,
+        AnimState::Waiting => 3,
+        AnimState::PauseNext => 4,
+        AnimState::Paused => 5,
+    }
+}
+
+fn anim_state_from_idx(v: u8) -> Result<AnimState, VmError> {
+    match v {
+        0 => Ok(AnimState::Halted),
+        1 => Ok(AnimState::Running),
+        2 => Ok(AnimState::HaltNext),
+        3 => Ok(AnimState::Waiting),
+        4 => Ok(AnimState::PauseNext),
+        5 => Ok(AnimState::Paused),
+        _ => err(format!("save state anim state {v} is unknown")),
+    }
+}
+
+fn park_reason_idx(r: ParkReason) -> u8 {
+    match r {
+        ParkReason::WaitKey => 0,
+        ParkReason::Menu => 1,
+        ParkReason::TimeBudget => 2,
+    }
+}
+
+fn park_reason_from_idx(v: u8) -> Result<ParkReason, VmError> {
+    match v {
+        0 => Ok(ParkReason::WaitKey),
+        1 => Ok(ParkReason::Menu),
+        2 => Ok(ParkReason::TimeBudget),
+        _ => err(format!("save state park reason {v} is unknown")),
+    }
 }
 
 fn err<T>(message: impl Into<String>) -> R<T> {
@@ -393,6 +452,11 @@ pub struct Vm {
     /// Consumed by `wait_real` when the syscall re-dispatches, so the wait
     /// resumes at its remaining time instead of restarting.
     pending_wait: Option<u32>,
+    /// Palette crossfade state (`palette_crossfade`) interrupted by a budget
+    /// park: start palette snapshot, target, fade start time, fade length.
+    /// Like `pending_wait`, consumed on statement re-dispatch so the fade
+    /// resumes mid-interpolation instead of restarting (docs §7).
+    pending_fade: Option<([[u8; 4]; 256], Vec<[u8; 4]>, u32, u32)>,
     trace: Vec<String>,
 }
 
@@ -460,6 +524,7 @@ impl Vm {
             step_limit: DEFAULT_STEP_LIMIT,
             budget_deadline: None,
             pending_wait: None,
+            pending_fade: None,
             trace: Vec::new(),
         }
     }
@@ -2277,9 +2342,466 @@ impl Vm {
 
     /// C `open_save` for reads: a file saved this run (overlay) wins over
     /// the shipped one. `None` means missing; callers warn like C's
-    /// `savedata_read` does.
-    fn save_file(&mut self, name: &str) -> Option<Vec<u8>> {
+    /// `savedata_read` does. Public for the host's save-manager UI.
+    pub fn save_file(&mut self, name: &str) -> Option<Vec<u8>> {
         self.save_overlay.get(name).cloned().or_else(|| self.files.save(name))
+    }
+
+    /// Save-file names written this run (the overlay keys). The host's save
+    /// manager lists them next to the shipped FLAG files.
+    pub fn save_overlay_names(&self) -> Vec<String> {
+        self.save_overlay.keys().cloned().collect()
+    }
+
+    /// Drop this run's overlay entry for `name`, so reads fall back to the
+    /// shipped file (or missing). True if an overlay entry existed. Host
+    /// save deletion; the browser-side stores are cleared separately.
+    pub fn forget_save(&mut self, name: &str) -> bool {
+        self.save_overlay.remove(&name.to_ascii_uppercase()).is_some()
+    }
+
+    /// Emulator-style save state: a snapshot of everything the VM owns —
+    /// memory, graphics, animation, audio channel state, control flow, menu
+    /// and park state, and the save overlay. Port-only debug feature (docs
+    /// §7); the C engine has no counterpart and restarts from the script.
+    /// The host-owned pieces — the [`GameFiles`] provider, the `now_ms`
+    /// clock, the step budget and deadline, the font caches, the audio
+    /// event queue and the syscall trace — are not captured and survive a
+    /// restore as they were.
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut w = state::Writer::new();
+        w.magic();
+        w.bytes(self.mem.as_bytes());
+        // Graphics: surfaces, displayed surface, palette, text colors, hidden.
+        w.u64(self.graphics.surfaces.len() as u64);
+        for s in self.graphics.surfaces.iter() {
+            w.u16(s.width);
+            w.u16(s.height);
+            w.bytes(&s.pixels);
+        }
+        w.u32(self.graphics.screen as u32);
+        for entry in self.graphics.palette.iter() {
+            w.bytes(entry);
+        }
+        w.u8(self.graphics.text_fg);
+        w.u8(self.graphics.text_bg);
+        w.bool(self.graphics.hidden);
+        // Fonts: only the selected size; caches rebuild from the faces.
+        match self.fonts.current_size() {
+            Some(size) => {
+                w.bool(true);
+                w.u16(size);
+            }
+            None => w.bool(false),
+        }
+        // Animation engine and its streams.
+        w.u8(anim_type_idx(self.anim.anim_type));
+        w.u32(self.anim.anim_draw_call_size);
+        w.u32(self.anim.anim_frame_t);
+        w.u32(self.anim.prev_frame_t);
+        w.u64(self.anim.frames_advanced);
+        for st in self.anim.streams.iter() {
+            w.u8(anim_state_idx(st.state));
+            w.u32(st.data_base);
+            w.u32(st.bytecode_base);
+            w.u32(st.ip);
+            w.u32(st.stall_count);
+            w.u32(st.loop_start);
+            w.u32(st.loop_count);
+            w.u32(st.loop2_start);
+            w.u32(st.loop2_count);
+            w.u32(st.off_x);
+            w.u32(st.off_y);
+            w.u32(st.stream);
+            w.bool(st.initialized);
+        }
+        // Audio channels. The event queue is host-side; not captured.
+        for ch in self.audio.channels.iter() {
+            w.string(&ch.name);
+            w.bool(ch.playing);
+            w.u32(ch.start_ms);
+            match ch.duration_ms {
+                Some(d) => {
+                    w.bool(true);
+                    w.u32(d);
+                }
+                None => w.bool(false),
+            }
+            w.bool(ch.repeating);
+            w.f32(ch.gain);
+            w.u8(ch.vol);
+            match ch.fade {
+                Some(f) => {
+                    w.bool(true);
+                    w.u32(f.start_ms);
+                    w.u32(f.ms);
+                    w.f32(f.end_gain);
+                    w.bool(f.stop);
+                }
+                None => w.bool(false),
+            }
+        }
+        // Control flow: ip, stack, scope, procedures, mes stack, call stack.
+        w.pointer(self.ip);
+        w.u64(self.stack.len() as u64);
+        for v in self.stack.iter() {
+            w.u32(*v);
+        }
+        w.u32(self.scope);
+        w.u64(self.procedures.len() as u64);
+        for p in self.procedures.iter() {
+            match p {
+                Some(ptr) => {
+                    w.bool(true);
+                    w.pointer(*ptr);
+                }
+                None => w.bool(false),
+            }
+        }
+        w.u64(self.mes_stack.len() as u64);
+        for f in self.mes_stack.iter() {
+            w.pointer(f.ip);
+            w.string(&f.mes_name);
+            w.u64(f.procedures.len() as u64);
+            for p in f.procedures.iter() {
+                match p {
+                    Some(ptr) => {
+                        w.bool(true);
+                        w.pointer(*ptr);
+                    }
+                    None => w.bool(false),
+                }
+            }
+        }
+        w.u64(self.call_stack.len() as u64);
+        for fr in self.call_stack.iter() {
+            match fr {
+                CallFrame::Proc(p) => {
+                    w.u8(0);
+                    w.pointer(*p);
+                }
+                CallFrame::MenuLoop(p) => {
+                    w.u8(1);
+                    w.pointer(*p);
+                }
+                CallFrame::Mes { ip, mes_name, procedures } => {
+                    w.u8(2);
+                    w.pointer(*ip);
+                    w.string(mes_name);
+                    w.u64(procedures.len() as u64);
+                    for p in procedures.iter() {
+                        match p {
+                            Some(ptr) => {
+                                w.bool(true);
+                                w.pointer(*ptr);
+                            }
+                            None => w.bool(false),
+                        }
+                    }
+                }
+            }
+        }
+        // Menu bookkeeping.
+        w.bool(self.menu.initialized);
+        w.u64(self.menu.index as u64);
+        w.u64(self.menu.no_to_index.len() as u64);
+        for v in self.menu.no_to_index.iter() {
+            w.u32(*v);
+        }
+        w.bool(self.menu.in_loop);
+        w.pointer(self.menu.exec_ip);
+        // Input queue.
+        let queue = self.input.capture_queue();
+        w.u64(queue.len() as u64);
+        for v in queue.iter() {
+            w.u32(*v);
+        }
+        // Park state.
+        match &self.park {
+            Some(p) => {
+                w.bool(true);
+                w.u8(park_reason_idx(p.reason));
+                w.pointer(p.ip);
+            }
+            None => w.bool(false),
+        }
+        w.u64(self.stmt_start as u64);
+        match &self.stashed_mes_name {
+            Some(b) => {
+                w.bool(true);
+                w.bytes(b);
+            }
+            None => w.bool(false),
+        }
+        w.u64(self.save_overlay.len() as u64);
+        for (name, data) in self.save_overlay.iter() {
+            w.string(name);
+            w.bytes(data);
+        }
+        w.u64(self.save_writes.len() as u64);
+        for (name, data) in self.save_writes.iter() {
+            w.string(name);
+            w.bytes(data);
+        }
+        w.bool(self.saved_anim);
+        w.u32(self.check_cursor_start);
+        w.u32(self.check_cursor_wait);
+        w.u16(self.check_cursor_base_x);
+        w.u16(self.check_cursor_base_y);
+        w.u16(self.cursor_x);
+        w.u16(self.cursor_y);
+        w.bool(self.cursor_loaded);
+        w.bool(self.cursor_visible);
+        w.u16(self.cursor_current);
+        w.u32(self.cursor_nr_frames);
+        w.bool(self.cursor_animating);
+        w.u32(self.rng_state);
+        w.u32(self.clock_ms);
+        w.u64(self.steps);
+        // Waits interrupted by a budget park resume from these, so they
+        // belong in the snapshot.
+        match self.pending_wait {
+            Some(t) => {
+                w.bool(true);
+                w.u32(t);
+            }
+            None => w.bool(false),
+        }
+        match &self.pending_fade {
+            Some((start, target, start_t, ms)) => {
+                w.bool(true);
+                for entry in start.iter() {
+                    w.bytes(entry);
+                }
+                w.u64(target.len() as u64);
+                for entry in target.iter() {
+                    w.bytes(entry);
+                }
+                w.u32(*start_t);
+                w.u32(*ms);
+            }
+            None => w.bool(false),
+        }
+        w.finish()
+    }
+
+    /// Restore a save state. A truncated, foreign or wrong-version state is
+    /// an error, never a silent decode of garbage. Host-owned pieces (files,
+    /// clock, budget, traces) stay as they are; the audio event queue is
+    /// dropped so a restore never re-plays stale notifications.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), VmError> {
+        let mut r = state::Reader::new(data);
+        r.check_magic()?;
+        self.mem.set_bytes(r.bytes()?);
+        // Graphics.
+        let n_surfaces = r.u64()? as usize;
+        if n_surfaces != self.graphics.surfaces.len() {
+            return Err(VmError {
+                message: format!("save state has {n_surfaces} surface(s), engine has {}", self.graphics.surfaces.len()),
+                parked: false,
+            });
+        }
+        for s in self.graphics.surfaces.iter_mut() {
+            let width = r.u16()?;
+            let height = r.u16()?;
+            let pixels = r.bytes()?;
+            if pixels.len() != width as usize * height as usize {
+                return Err(VmError {
+                    message: "save state surface size mismatch".to_string(),
+                    parked: false,
+                });
+            }
+            s.width = width;
+            s.height = height;
+            s.pixels = pixels;
+        }
+        self.graphics.screen = r.u32()? as usize;
+        for entry in self.graphics.palette.iter_mut() {
+            let bytes = r.bytes()?;
+            entry.copy_from_slice(&bytes);
+        }
+        self.graphics.text_fg = r.u8()?;
+        self.graphics.text_bg = r.u8()?;
+        self.graphics.hidden = r.bool()?;
+        // Fonts.
+        if r.bool()? {
+            self.fonts.restore_size(Some(r.u16()?));
+        } else {
+            self.fonts.restore_size(None);
+        }
+        // Animation.
+        self.anim.anim_type = anim_type_from_idx(r.u8()?)?;
+        self.anim.anim_draw_call_size = r.u32()?;
+        self.anim.anim_frame_t = r.u32()?;
+        self.anim.prev_frame_t = r.u32()?;
+        self.anim.frames_advanced = r.u64()?;
+        for st in self.anim.streams.iter_mut() {
+            st.state = anim_state_from_idx(r.u8()?)?;
+            st.data_base = r.u32()?;
+            st.bytecode_base = r.u32()?;
+            st.ip = r.u32()?;
+            st.stall_count = r.u32()?;
+            st.loop_start = r.u32()?;
+            st.loop_count = r.u32()?;
+            st.loop2_start = r.u32()?;
+            st.loop2_count = r.u32()?;
+            st.off_x = r.u32()?;
+            st.off_y = r.u32()?;
+            st.stream = r.u32()?;
+            st.initialized = r.bool()?;
+        }
+        // Audio channels; the event queue is dropped, not restored.
+        self.audio.events.clear();
+        for ch in self.audio.channels.iter_mut() {
+            ch.name = r.string()?;
+            ch.playing = r.bool()?;
+            ch.start_ms = r.u32()?;
+            ch.duration_ms = if r.bool()? { Some(r.u32()?) } else { None };
+            ch.repeating = r.bool()?;
+            ch.gain = r.f32()?;
+            ch.vol = r.u8()?;
+            ch.fade = if r.bool()? {
+                Some(Fade {
+                    start_ms: r.u32()?,
+                    ms: r.u32()?,
+                    end_gain: r.f32()?,
+                    stop: r.bool()?,
+                })
+            } else {
+                None
+            };
+        }
+        // Control flow.
+        self.ip = r.pointer()?;
+        let n_stack = r.u64()? as usize;
+        self.stack.clear();
+        for _ in 0..n_stack {
+            self.stack.push(r.u32()?);
+        }
+        self.scope = r.u32()?;
+        let n_procs = r.u64()? as usize;
+        self.procedures.clear();
+        for _ in 0..n_procs {
+            self.procedures.push(if r.bool()? { Some(r.pointer()?) } else { None });
+        }
+        let n_mes = r.u64()? as usize;
+        self.mes_stack.clear();
+        for _ in 0..n_mes {
+            self.mes_stack.push(MesFrame {
+                ip: r.pointer()?,
+                mes_name: r.string()?,
+                procedures: {
+                    let n = r.u64()? as usize;
+                    let mut v = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        v.push(if r.bool()? { Some(r.pointer()?) } else { None });
+                    }
+                    v
+                },
+            });
+        }
+        let n_calls = r.u64()? as usize;
+        self.call_stack.clear();
+        for _ in 0..n_calls {
+            match r.u8()? {
+                0 => self.call_stack.push(CallFrame::Proc(r.pointer()?)),
+                1 => self.call_stack.push(CallFrame::MenuLoop(r.pointer()?)),
+                2 => {
+                    let ip = r.pointer()?;
+                    let mes_name = r.string()?;
+                    let n = r.u64()? as usize;
+                    let mut procedures = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        procedures.push(if r.bool()? { Some(r.pointer()?) } else { None });
+                    }
+                    self.call_stack.push(CallFrame::Mes { ip, mes_name, procedures });
+                }
+                v => return Err(VmError {
+                    message: format!("save state call frame tag {v} is unknown"),
+                    parked: false,
+                }),
+            }
+        }
+        // Menu bookkeeping.
+        self.menu.initialized = r.bool()?;
+        self.menu.index = r.u64()? as usize;
+        let n_no = r.u64()? as usize;
+        self.menu.no_to_index.clear();
+        for _ in 0..n_no {
+            self.menu.no_to_index.push(r.u32()?);
+        }
+        self.menu.in_loop = r.bool()?;
+        self.menu.exec_ip = r.pointer()?;
+        // Input queue.
+        let n_presses = r.u64()? as usize;
+        let mut presses = Vec::with_capacity(n_presses);
+        for _ in 0..n_presses {
+            presses.push(r.u32()?);
+        }
+        self.input.restore_queue(presses);
+        // Park state.
+        self.park = if r.bool()? {
+            Some(Park {
+                reason: park_reason_from_idx(r.u8()?)?,
+                ip: r.pointer()?,
+            })
+        } else {
+            None
+        };
+        self.stmt_start = r.u64()? as usize;
+        self.stashed_mes_name = if r.bool()? { Some(r.bytes()?) } else { None };
+        let n_overlay = r.u64()? as usize;
+        self.save_overlay.clear();
+        for _ in 0..n_overlay {
+            let name = r.string()?;
+            let data = r.bytes()?;
+            self.save_overlay.insert(name, data);
+        }
+        let n_writes = r.u64()? as usize;
+        self.save_writes.clear();
+        for _ in 0..n_writes {
+            let name = r.string()?;
+            let data = r.bytes()?;
+            self.save_writes.push((name, data));
+        }
+        self.saved_anim = r.bool()?;
+        self.check_cursor_start = r.u32()?;
+        self.check_cursor_wait = r.u32()?;
+        self.check_cursor_base_x = r.u16()?;
+        self.check_cursor_base_y = r.u16()?;
+        self.cursor_x = r.u16()?;
+        self.cursor_y = r.u16()?;
+        self.cursor_loaded = r.bool()?;
+        self.cursor_visible = r.bool()?;
+        self.cursor_current = r.u16()?;
+        self.cursor_nr_frames = r.u32()?;
+        self.cursor_animating = r.bool()?;
+        self.rng_state = r.u32()?;
+        self.clock_ms = r.u32()?;
+        self.steps = r.u64()?;
+        self.pending_wait = if r.bool()? { Some(r.u32()?) } else { None };
+        self.pending_fade = if r.bool()? {
+            let mut start = [[0u8; 4]; 256];
+            for entry in start.iter_mut() {
+                let bytes = r.bytes()?;
+                entry.copy_from_slice(&bytes);
+            }
+            let n_target = r.u64()? as usize;
+            let mut target = Vec::with_capacity(n_target);
+            for _ in 0..n_target {
+                let bytes = r.bytes()?;
+                let mut entry = [0u8; 4];
+                entry.copy_from_slice(&bytes);
+                target.push(entry);
+            }
+            let start_t = r.u32()?;
+            let ms = r.u32()?;
+            Some((start, target, start_t, ms))
+        } else {
+            None
+        };
+        r.finish()?;
+        Ok(())
     }
 
     /// C `savedata_write` via `open_save`: a missing file is created
@@ -2564,10 +3086,12 @@ impl Vm {
     /// `classics_palette` functions 1-2 (`palette_crossfade1/2` in
     /// `src/classics.c`): crossfade the display palette to `memory.palette`,
     /// or to a uniform RGB (`check_rgb_param` decoding), over
-    /// `(t & 0xf) * 240` ms. C blocks in real time, interpolating once per
-    /// rendered frame with `vm_peek` between; the port waits real
-    /// milliseconds via `wait_real` and applies the target palette at the
-    /// end — no mid-fade frames (recorded in docs/mes-format.md section 7).
+    /// `(t & 0xf) * 240` ms. C `_gfx_palette_crossfade_colors` in `src/gfx.c`
+    /// interpolates every channel from the display palette as it stands at
+    /// fade start toward the target once per `FADE_FRAME_TIME` (16 ms) frame,
+    /// pumping `vm_peek` between frames, then snaps to the target. The port
+    /// mirrors that with `wait_real` slices so the host renders mid-fade
+    /// frames; a budget park mid-fade resumes from `pending_fade`.
     fn palette_crossfade(&mut self, t: u32, uniform: bool, color: u32) -> R<&'static str> {
         let ms = (t & 0xf).wrapping_mul(240);
         let target: Vec<[u8; 4]> = if uniform {
@@ -2586,16 +3110,41 @@ impl Vm {
             }
             pal
         };
-        // C blocks here in real time (the SDL_Delay loop inside
-        // gfx_palette_crossfade), pumping `vm_peek` (and so `anim_execute`)
-        // once per fade frame (`FADE_FRAME_TIME`, src/gfx.c). `wait_real`
-        // waits out the fade on the real clock and pumps the animation the
-        // same way; a budget park can now yield mid-fade so the host renders
-        // frames while it runs.
-        self.wait_real(ms)?;
-        for (i, entry) in target.into_iter().enumerate() {
-            self.graphics.palette[i] = entry;
+        // C interpolates from the display palette as it stands at fade start
+        // (`_gfx_palette_crossfade` copies it into `gfx.palette` first); keep
+        // that snapshot, the target and the start time across a budget park
+        // so a re-dispatched statement continues mid-fade.
+        let (start, target, start_t, ms) = match self.pending_fade.take() {
+            Some(s) if s.3 == ms => s,
+            _ => (self.graphics.palette.clone(), target, (self.now_ms)(), ms),
+        };
+        self.pending_fade = Some((start.clone(), target.clone(), start_t, ms));
+        loop {
+            let elapsed = (self.now_ms)().wrapping_sub(start_t);
+            if elapsed >= ms {
+                break;
+            }
+            let rate = elapsed as f32 / ms as f32;
+            for i in 0..256 {
+                for ch in 0..3 {
+                    // C `u8_interp` (src/gfx.c): int d = b - a;
+                    // return a + d * rate — float math, truncated to u8.
+                    let a = start[i][ch] as f32;
+                    let b = target[i][ch] as f32;
+                    self.graphics.palette[i][ch] = (a + (b - a) * rate) as u8;
+                }
+            }
+            // C pumps `vm_peek` then `SDL_Delay(FADE_FRAME_TIME)` per frame;
+            // `wait_real` pumps the animation the same way and parks at the
+            // run budget so the host renders intermediate palettes.
+            self.anim_execute();
+            self.wait_real(16)?;
         }
+        // C snaps to the target after the loop.
+        for i in 0..256 {
+            self.graphics.palette[i] = target[i];
+        }
+        self.pending_fade = None;
         Ok("OK")
     }
 
@@ -4041,6 +4590,68 @@ mod tests {
     }
 
     #[test]
+    fn save_view_forget_and_overlay_listing() {
+        // The host's save manager reads slots through `save_file` (overlay
+        // wins over shipped), deletes them with `forget_save`, and lists
+        // what this run wrote with `save_overlay_names`.
+        let mut files = MemFiles::default();
+        files.saves.insert("FLAG00".to_string(), vec![9, 9, 9]);
+        let mut vm = Vm::new(Box::new(files));
+        assert_eq!(vm.save_file("FLAG00"), Some(vec![9, 9, 9])); // shipped
+        vm.savedata_write("FLAG01", 0, &[1, 2]);
+        assert_eq!(vm.save_overlay_names(), vec!["FLAG01".to_string()]);
+        // C's `create_save`: a missing file is zero-filled, so the overlay
+        // holds the whole file with the write landing at its offset.
+        let written = vm.save_file("FLAG01").unwrap();
+        assert_eq!(written.len(), MEM16_SIZE);
+        assert_eq!(&written[..2], &[1, 2]);
+        assert!(vm.forget_save("FLAG01")); // overlay gone
+        assert_eq!(vm.save_file("FLAG01"), None); // missing, not zero-filled
+        assert_eq!(vm.save_overlay_names(), Vec::<String>::new());
+        assert!(!vm.forget_save("FLAG01"));
+        assert_eq!(vm.save_file("FLAG00"), Some(vec![9, 9, 9])); // shipped intact
+    }
+
+    #[test]
+    fn save_state_round_trips_vm_state() {
+        // Emulator-style snapshot: everything the VM owns survives a
+        // save/restore cycle; host-owned pieces (files, clock) do not move.
+        let mut vm = vm_with(&[]);
+        vm.graphics.palette[3] = [200, 0, 0, 0];
+        vm.graphics.screen = 2;
+        vm.graphics.hidden = true;
+        vm.mem.slice_mut(VAR4_OFF as i64 + 3, 1).unwrap()[0] = 0x42;
+        vm.input.push(2);
+        vm.rng_state = 0x1234_5678;
+        vm.park = Some(Park {
+            reason: ParkReason::Menu,
+            ip: Pointer { code: 4, ptr: 8 },
+        });
+        let bytes = vm.save_state();
+        // Diverge everywhere the snapshot captured.
+        vm.graphics.palette[3] = [0, 0, 0, 0];
+        vm.graphics.screen = 0;
+        vm.graphics.hidden = false;
+        vm.mem.slice_mut(VAR4_OFF as i64 + 3, 1).unwrap()[0] = 0xff;
+        vm.input.take(2); // drain the queue
+        vm.rng_state = 0;
+        vm.park = None;
+        vm.load_state(&bytes).unwrap();
+        assert_eq!(vm.graphics.palette[3], [200, 0, 0, 0]);
+        assert_eq!(vm.graphics.screen, 2);
+        assert!(vm.graphics.hidden);
+        assert_eq!(vm.mem.get8(VAR4_OFF as i64 + 3), Some(0x42));
+        assert!(vm.input.take(2)); // queued press survived
+        assert_eq!(vm.rng_state, 0x1234_5678);
+        let park = vm.park.clone().unwrap();
+        assert_eq!(park.reason, ParkReason::Menu);
+        assert_eq!(park.ip, Pointer { code: 4, ptr: 8 });
+        // Truncated, foreign and version-mismatched states fail loudly.
+        assert!(vm.load_state(&bytes[..bytes.len() - 8]).is_err());
+        assert!(vm.load_state(b"nope").is_err());
+    }
+
+    #[test]
     fn savedata_save_var4_slice() {
         // C `savedata_save_var4_slice`: only the inclusive [from, to] range
         // of var4 is written; the rest of the file keeps its bytes.
@@ -4281,6 +4892,42 @@ mod tests {
         assert_eq!(vm.graphics.palette[3], [0, 0, 255, 0]);
         // A real-time pause leaves the virtual clock alone.
         assert_eq!(vm.clock_ms, 310_000);
+    }
+
+    #[test]
+    fn crossfade_interpolates_and_resumes_across_budget_park() {
+        // C `_gfx_palette_crossfade_colors` interpolates channels per frame
+        // with `u8_interp` (float math, truncated to u8), so a budget park
+        // mid-fade must resume from the stashed start palette / target /
+        // start time instead of restarting or snapping early.
+        let mut vm = vm_with(&[]);
+        vm.graphics.palette[3] = [200, 0, 0, 0]; // b 200 -> 0, r 0 -> 255
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counter = calls.clone();
+        vm.now_ms = Box::new(move || {
+            let n = counter.get() + 1;
+            counter.set(n);
+            n
+        });
+        // t=2 -> a 480 ms fade; the deadline parks mid-fade so the host
+        // renders intermediate palettes.
+        vm.budget_deadline = Some(120);
+        let p = ParamList {
+            params: vec![VmParam::Expr(2), VmParam::Expr(2), VmParam::Expr(0x00F0)],
+        };
+        let parked = vm.run_sys(YunoSys::Palette, &p).unwrap_err();
+        assert!(parked.parked);
+        assert_eq!(vm.park_reason(), Some(ParkReason::TimeBudget));
+        // Mid-fade: channels are part-way between start and target — not
+        // snapped early, not restarted at the start palette.
+        let mid = vm.graphics.palette[3];
+        assert!(mid[0] < 200 && mid[0] > 0, "blue not mid-fade: {:?}", mid);
+        assert!(mid[2] > 0 && mid[2] < 255, "red not mid-fade: {:?}", mid);
+        vm.budget_deadline = None;
+        // Re-dispatched: the fade resumes from the stashed state and lands
+        // exactly on the target (C snaps after its loop).
+        assert_eq!(vm.run_sys(YunoSys::Palette, &p).unwrap(), "OK");
+        assert_eq!(vm.graphics.palette[3], [0, 0, 255, 0]);
     }
 
     #[test]

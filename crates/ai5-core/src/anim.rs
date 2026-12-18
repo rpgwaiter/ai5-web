@@ -358,19 +358,21 @@ impl<'a> AnimFrame<'a> {
 /// animation data and the stream bytecode with pointers into `memory.file_data`;
 /// the port stores absolute offsets into [`Memory`] instead.
 #[derive(Debug, Clone)]
+// The base/loop fields are pub(crate) so the save-state codec in vm.rs can
+// snapshot them; nothing outside the crate reads them.
 pub struct AnimStream {
     pub state: AnimState,
     /// Absolute address of the animation file (`memory.file_data + off`).
-    data_base: u32,
+    pub(crate) data_base: u32,
     /// Absolute address of this stream's bytecode.
-    bytecode_base: u32,
+    pub(crate) bytecode_base: u32,
     pub ip: u32,
     /// Number of cycles left to stall.
     pub stall_count: u32,
-    loop_start: u32,
-    loop_count: u32,
-    loop2_start: u32,
-    loop2_count: u32,
+    pub(crate) loop_start: u32,
+    pub(crate) loop_count: u32,
+    pub(crate) loop2_start: u32,
+    pub(crate) loop2_count: u32,
     /// Offset added to every destination coordinate (`anim_set_offset`).
     pub off_x: u32,
     pub off_y: u32,
@@ -595,12 +597,12 @@ fn add_off(v: i32, off: u32) -> i32 {
 /// 33-byte draw calls.
 #[derive(Debug, Clone)]
 pub struct AnimEngine {
-    streams: [AnimStream; ANIM_MAX_STREAMS],
+    pub(crate) streams: [AnimStream; ANIM_MAX_STREAMS],
     pub anim_type: AnimType,
     pub anim_draw_call_size: u32,
     pub anim_frame_t: u32,
     /// Last frame stamp (`anim_prev_frame_t`, static in `anim_execute`).
-    prev_frame_t: u32,
+    pub(crate) prev_frame_t: u32,
     /// Animation frames pumped since engine start, for the debug HUD.
     pub frames_advanced: u64,
 }

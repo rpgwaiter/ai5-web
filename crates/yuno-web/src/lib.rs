@@ -476,6 +476,91 @@ pub fn take_save_writes() -> String {
     out
 }
 
+/// Save-file bytes the engine sees for `name` (this run's overlay wins over
+/// the registered shipped file), base64-encoded. `None` when the slot is
+/// missing. The save-manager UI downloads through this, so what it saves is
+/// exactly what the game would read.
+#[wasm_bindgen]
+pub fn read_save(name: &str) -> Option<String> {
+    let upper = name.to_ascii_uppercase();
+    LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.save_file(&upper).map(|b| base64_encode(&b)),
+        // Before the first run: fall back to the registered registry, the
+        // same source `WebFiles::save` reads from.
+        None => FILES.with(|files| files.borrow().get(&upper).cloned().map(|b| base64_encode(&b))),
+    })
+}
+
+/// Drop this run's overlay entry for `name` so reads fall back to the
+/// shipped file (or missing). The frontend clears the browser stores too.
+#[wasm_bindgen]
+pub fn forget_save(name: &str) -> bool {
+    LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.forget_save(&name.to_ascii_uppercase()),
+        None => false,
+    })
+}
+
+/// Save slots the engine can see: this run's overlay entries plus shipped
+/// FLAG files in the registry. JSON array of names, sorted. The save-manager
+/// UI lists these.
+#[wasm_bindgen]
+pub fn list_saves() -> String {
+    let mut names: Vec<String> = Vec::new();
+    LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => names.extend(vm.save_overlay_names()),
+        None => {}
+    });
+    FILES.with(|files| {
+        names.extend(
+            files
+                .borrow()
+                .keys()
+                .filter(|k| {
+                    k.starts_with("FLAG") && k[4..].chars().all(|c| c.is_ascii_digit())
+                })
+                .cloned(),
+        );
+    });
+    names.sort();
+    names.dedup();
+    let mut out = String::from("[");
+    for (i, n) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("\"{}\"", json_escape(n)));
+    }
+    out.push(']');
+    out
+}
+
+/// Snapshot the whole VM as an emulator-style save state (port-only debug
+/// feature, docs §7; the C engine has no counterpart). Empty before the
+/// first run.
+#[wasm_bindgen]
+pub fn save_state() -> Vec<u8> {
+    LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.save_state(),
+        None => Vec::new(),
+    })
+}
+
+/// Restore a save state. Returns "OK" or the error text (truncated, foreign
+/// or wrong-version states fail loudly). Host-owned pieces — files, clock,
+/// budget, trace — survive; the audio event queue is dropped so a restore
+/// never re-plays stale notifications.
+#[wasm_bindgen]
+pub fn load_state(data: &[u8]) -> String {
+    LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => match vm.load_state(data) {
+            Ok(()) => "OK".to_string(),
+            Err(e) => e.message,
+        },
+        None => "no VM yet — run a script first".to_string(),
+    })
+}
+
 /// Base64-encode bytes (standard alphabet, padded). Save files are binary
 /// and JSON is the only marshalling wasm-bindgen comfortably hands over.
 fn base64_encode(data: &[u8]) -> String {

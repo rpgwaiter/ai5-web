@@ -54,6 +54,19 @@ impl InputState {
         Self::default()
     }
 
+    /// Save-state capture: the queued presses in arrival order.
+    pub fn capture_queue(&self) -> Vec<u32> {
+        self.queue.iter().copied().collect()
+    }
+
+    /// Save-state restore: replace the queue with a snapshot's presses.
+    pub fn restore_queue(&mut self, presses: Vec<u32>) {
+        self.queue.clear();
+        for t in presses {
+            self.push(t);
+        }
+    }
+
     /// Record a key press. Out-of-range types are ignored.
     pub fn push(&mut self, input: u32) {
         if (input as usize) < NR {

@@ -72,6 +72,26 @@ impl FontLibrary {
         Self::default()
     }
 
+    /// Save-state capture: the size of the most recent `set_size` call
+    /// (C's `cur_font`). The caches themselves rebuild from the faces.
+    pub fn current_size(&self) -> Option<u16> {
+        self.current.as_ref().map(|f| f.size)
+    }
+
+    /// Save-state restore: re-select the size the snapshot captured, the
+    /// same path `set_size` takes; glyph caches refill on demand. `None`
+    /// clears the selection, matching a snapshot taken before any `set_size`.
+    pub fn restore_size(&mut self, size: Option<u16>) {
+        match size {
+            Some(size) => {
+                self.set_size(size);
+            }
+            None => {
+                self.current = None;
+            }
+        }
+    }
+
     /// Register the small face (DotGothic16, `FONT_SMALL` in `text.c`).
     pub fn set_small_font(&mut self, bytes: &[u8]) -> Result<(), String> {
         let font = Font::from_bytes(bytes, FontSettings::default())

@@ -76,36 +76,40 @@ pub fn fade_time(from_vol: u8, to_vol: u8) -> u32 {
 /// C `struct fade` (`src/audio_sdl_mixer.c`): an in-progress volume ramp.
 /// C also tracks `start_vol` for its own interpolation; the host ramps the
 /// gain node itself, so the port only needs the timing and the endpoints.
+// Fields are pub(crate) so the save-state codec in vm.rs can snapshot a
+// channel mid-fade; nothing outside the crate reads them.
 #[derive(Debug, Clone, Copy)]
-struct Fade {
-    start_ms: u32,
-    ms: u32,
-    end_gain: f32,
-    stop: bool,
+pub(crate) struct Fade {
+    pub(crate) start_ms: u32,
+    pub(crate) ms: u32,
+    pub(crate) end_gain: f32,
+    pub(crate) stop: bool,
 }
 
 /// One channel's playback state. Mirrors C `struct channel`
 /// (`src/audio_sdl_mixer.c`) plus the `audio_vol[]` game-volume scale that
 /// `classics.c` tracks per channel.
 #[derive(Debug)]
-struct Channel {
+// Channel and its fields are pub(crate) so the save-state codec in vm.rs
+// can snapshot them; nothing outside the crate reads them.
+pub(crate) struct Channel {
     /// Entry name currently loaded (cleared on stop, kept after natural end
     /// so a same-file `check_playing` still matches, like C's `file_name`).
-    name: String,
+    pub(crate) name: String,
     /// True while audio is playing (C: `Mix_Playing` / stream state).
-    playing: bool,
+    pub(crate) playing: bool,
     /// `now_ms` when playback started (C: `fade.start_t` uses `vm_get_ticks`).
-    start_ms: u32,
+    pub(crate) start_ms: u32,
     /// Track length in ms, reported by the host after decoding. One-shot SE
     /// playback ends after it; the BGM repeats and ignores it.
-    duration_ms: Option<u32>,
+    pub(crate) duration_ms: Option<u32>,
     /// True for the BGM channel (C: `repeat = -1`).
-    repeating: bool,
+    pub(crate) repeating: bool,
     /// Current linear gain 0.0-1.0 (C tracks chunk/channel volume).
-    gain: f32,
+    pub(crate) gain: f32,
     /// Game volume 0-31 (`audio_vol[]` in `src/classics.c`).
-    vol: u8,
-    fade: Option<Fade>,
+    pub(crate) vol: u8,
+    pub(crate) fade: Option<Fade>,
 }
 
 impl Channel {
@@ -128,8 +132,8 @@ impl Channel {
 /// feeds it `now_ms` from its real-time clock, like C feeds `vm_get_ticks`.
 #[derive(Debug)]
 pub struct AudioState {
-    channels: [Channel; NR_CHANNELS],
-    events: Vec<AudioEvent>,
+    pub(crate) channels: [Channel; NR_CHANNELS],
+    pub(crate) events: Vec<AudioEvent>,
 }
 
 impl Default for AudioState {

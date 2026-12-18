@@ -15,6 +15,7 @@ pub mod input;
 pub mod mes;
 pub mod memory;
 pub mod s2u;
+pub mod state;
 pub mod tables;
 pub mod vm;
 pub mod lzss;

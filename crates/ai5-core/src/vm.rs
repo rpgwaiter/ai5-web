@@ -402,6 +402,19 @@ pub struct Vm {
     /// Set by `Util.save_animation`; `Util.restore_animation` errors when it
     /// is clear, matching C's "no saved animation" VM_ERROR.
     saved_anim: bool,
+    /// `yuno_eng` (`main.c`): the English TLWiki build (AI5ENG.INI). C sets
+    /// it once at startup for the `yuno-eng` game name; the host flips it
+    /// per run. Switches text drawing to [`Self::draw_text_eng`] and font
+    /// selection to the ENG face.
+    pub yuno_eng: bool,
+    /// `yuno_eng_draw_text`'s statics (C keeps them function-scope): the
+    /// exact pixel x after the last drawn character, the cursor-sysvar
+    /// column form of it, and the last y. The sysvar stores x as a multiple
+    /// of 8 but AI5ENG.EXE continues from the precise position — the
+    /// `x_last` hack (C's XXX comment in `yuno.c`).
+    eng_x_last: u16,
+    eng_x_col_last: u16,
+    eng_y_last: u16,
     /// `Util.check_cursor` timer state (start tick and wait length).
     check_cursor_start: u32,
     check_cursor_wait: u32,
@@ -502,6 +515,10 @@ impl Vm {
             save_overlay: HashMap::new(),
             save_writes: Vec::new(),
             saved_anim: false,
+            yuno_eng: false,
+            eng_x_last: 0,
+            eng_x_col_last: 0,
+            eng_y_last: 0,
             check_cursor_start: 0,
             check_cursor_wait: 0,
             get_time_start: 0,
@@ -1667,6 +1684,11 @@ impl Vm {
     /// surface. The cursor math is exact, so the text layout matches the
     /// original.
     fn draw_text(&mut self, text: &[u8]) -> R<()> {
+        // `yuno_draw_text` (yuno.c): the English build draws through
+        // `yuno_eng_draw_text` instead.
+        if self.yuno_eng {
+            return self.draw_text_eng(text);
+        }
         let mult = YUNO_TEXT_MULT;
         let start_x = self.sv16(sys16::TEXT_START_X);
         let end_x = self.sv16(sys16::TEXT_END_X) as u32;
@@ -1710,6 +1732,171 @@ impl Vm {
             x = x.wrapping_add(this_space);
         }
         self.set_sv16(sys16::TEXT_CURSOR_X, x);
+        self.set_sv16(sys16::TEXT_CURSOR_Y, y);
+        Ok(())
+    }
+
+    /// `char_size_p` (`yuno.c`): ASCII advance widths hand-tuned to
+    /// AI5ENG.EXE's layout at font size 16. Zero slots (control characters)
+    /// fall through to the face's glyph advance, like C's `if (char_size_p[ch])`.
+    const CHAR_SIZE_P: [u8; 128] = {
+        let mut t = [0u8; 128];
+        t[' ' as usize] = 6;
+        t['!' as usize] = 5;
+        t['"' as usize] = 9;
+        t['#' as usize] = 9;
+        t['$' as usize] = 9;
+        t['%' as usize] = 9;
+        t['&' as usize] = 11;
+        t['\'' as usize] = 4;
+        t['(' as usize] = 6;
+        t[')' as usize] = 6;
+        t['*' as usize] = 9;
+        t['+' as usize] = 9;
+        t[',' as usize] = 4;
+        t['-' as usize] = 9;
+        t['.' as usize] = 4;
+        t['/' as usize] = 9;
+        t['0' as usize] = 9;
+        t['1' as usize] = 9;
+        t['2' as usize] = 9;
+        t['3' as usize] = 9;
+        t['4' as usize] = 9;
+        t['5' as usize] = 9;
+        t['6' as usize] = 9;
+        t['7' as usize] = 9;
+        t['8' as usize] = 9;
+        t['9' as usize] = 9;
+        t[':' as usize] = 4;
+        t[';' as usize] = 4;
+        t['<' as usize] = 9;
+        t['=' as usize] = 9;
+        t['>' as usize] = 9;
+        t['?' as usize] = 8;
+        t['@' as usize] = 12;
+        t['A' as usize] = 11;
+        t['B' as usize] = 11;
+        t['C' as usize] = 12;
+        t['D' as usize] = 11;
+        t['E' as usize] = 10;
+        t['F' as usize] = 10;
+        t['G' as usize] = 12;
+        t['H' as usize] = 11;
+        t['I' as usize] = 5;
+        t['J' as usize] = 10;
+        t['K' as usize] = 11;
+        t['L' as usize] = 10;
+        t['M' as usize] = 13;
+        t['N' as usize] = 11;
+        t['O' as usize] = 12;
+        t['P' as usize] = 11;
+        t['Q' as usize] = 12;
+        t['R' as usize] = 11;
+        t['S' as usize] = 11;
+        t['T' as usize] = 10;
+        t['U' as usize] = 11;
+        t['V' as usize] = 11;
+        t['W' as usize] = 13;
+        t['X' as usize] = 11;
+        t['Y' as usize] = 10;
+        t['Z' as usize] = 10;
+        t['[' as usize] = 6;
+        t['\\' as usize] = 9;
+        t[']' as usize] = 6;
+        t['^' as usize] = 8;
+        t['_' as usize] = 6;
+        t['`' as usize] = 8;
+        t['a' as usize] = 9;
+        t['b' as usize] = 9;
+        t['c' as usize] = 9;
+        t['d' as usize] = 9;
+        t['e' as usize] = 9;
+        t['f' as usize] = 6;
+        t['g' as usize] = 8;
+        t['h' as usize] = 9;
+        t['i' as usize] = 4;
+        t['j' as usize] = 5;
+        t['k' as usize] = 8;
+        t['l' as usize] = 4;
+        t['m' as usize] = 13;
+        t['n' as usize] = 9;
+        t['o' as usize] = 9;
+        t['p' as usize] = 9;
+        t['q' as usize] = 9;
+        t['r' as usize] = 7;
+        t['s' as usize] = 8;
+        t['t' as usize] = 7;
+        t['u' as usize] = 9;
+        t['v' as usize] = 9;
+        t['w' as usize] = 11;
+        t['x' as usize] = 8;
+        t['y' as usize] = 9;
+        t['z' as usize] = 8;
+        t['{' as usize] = 5;
+        t['|' as usize] = 5;
+        t['}' as usize] = 5;
+        t['~' as usize] = 8;
+        t
+    };
+
+    /// `en_char_size` (`yuno.c`): per-glyph advance for the English path.
+    /// At font size 16 the hand-tuned table drives ASCII, and full-width
+    /// `:` and space get their own widths; every other size — and everything
+    /// non-ASCII at 16 — falls back to the face's glyph advance
+    /// (`gfx_text_size_char`).
+    fn en_char_size(&self, ch: u32) -> u32 {
+        let size = self.fonts.current_size().unwrap_or(0);
+        if size != 16 {
+            return self.fonts.char_width(char::from_u32(ch).unwrap_or('\u{FFFD}'));
+        }
+        if ch < 128 {
+            let w = Self::CHAR_SIZE_P[ch as usize];
+            if w != 0 {
+                return w as u32;
+            }
+        }
+        if ch == 0xff1a {
+            // full-width ':'
+            return 9;
+        }
+        if ch == 0x3000 {
+            // full-width space
+            return 12;
+        }
+        self.fonts.char_width(char::from_u32(ch).unwrap_or('\u{FFFD}'))
+    }
+
+    /// `yuno_eng_draw_text` (`yuno.c`): the English build's text path. No
+    /// line-breaking — the script positions each line itself — and per-glyph
+    /// advances from [`Self::en_char_size`]. The cursor sysvar stores x as a
+    /// multiple of 8, but AI5ENG.EXE continues from the precise position:
+    /// `eng_x_last`/`eng_x_col_last`/`eng_y_last` are C's function-scope
+    /// statics, so the next call resumes exactly where this one ended.
+    fn draw_text_eng(&mut self, text: &[u8]) -> R<()> {
+        let surface = self.gfx_surface(self.sv16(sys16::DST_SURFACE) as u32);
+        let mut x = self.sv16(sys16::TEXT_CURSOR_X);
+        let y = self.sv16(sys16::TEXT_CURSOR_Y);
+        if x == self.eng_x_col_last && y == self.eng_y_last {
+            x = self.eng_x_last;
+        } else {
+            x = x.wrapping_mul(8);
+        }
+        let mut i = 0usize;
+        while i < text.len() {
+            let (ch, len) = match sjis_char2unicode(&text[i..]) {
+                Some(v) => v,
+                None => break,
+            };
+            self.fonts
+                .draw_glyph(&mut self.graphics, surface, x as i32, y as i32, ch);
+            // C: `x += en_char_size(ch)` — uint16 += unsigned, wraps.
+            x = x.wrapping_add(self.en_char_size(ch) as u16);
+            i += len;
+        }
+        self.eng_x_last = x;
+        self.eng_x_col_last = (((x as u32 + 7) & !7) / 8) as u16;
+        self.eng_y_last = y;
+        self.set_sv16(sys16::TEXT_CURSOR_X, self.eng_x_col_last);
         self.set_sv16(sys16::TEXT_CURSOR_Y, y);
         Ok(())
     }
@@ -1912,7 +2099,7 @@ impl Vm {
                 // font_height sysvar (weight selects bold; ignored, see
                 // `font.rs`).
                 let size = self.sv16(sys16::FONT_HEIGHT);
-                if !self.fonts.set_size(size) {
+                if !self.fonts.set_size(size, self.yuno_eng) {
                     self.warn(format!(
                         "Font size {} unavailable (no font face registered)",
                         size
@@ -2386,6 +2573,13 @@ impl Vm {
         w.u8(self.graphics.text_fg);
         w.u8(self.graphics.text_bg);
         w.bool(self.graphics.hidden);
+        // English text mode + the yuno_eng_draw_text statics. These land
+        // before the font block so restore can read the flag first: face
+        // selection depends on it.
+        w.bool(self.yuno_eng);
+        w.u16(self.eng_x_last);
+        w.u16(self.eng_x_col_last);
+        w.u16(self.eng_y_last);
         // Fonts: only the selected size; caches rebuild from the faces.
         match self.fonts.current_size() {
             Some(size) => {
@@ -2623,11 +2817,17 @@ impl Vm {
         self.graphics.text_fg = r.u8()?;
         self.graphics.text_bg = r.u8()?;
         self.graphics.hidden = r.bool()?;
+        // English text mode + the yuno_eng_draw_text statics (read before
+        // the font block: face selection depends on the flag).
+        self.yuno_eng = r.bool()?;
+        self.eng_x_last = r.u16()?;
+        self.eng_x_col_last = r.u16()?;
+        self.eng_y_last = r.u16()?;
         // Fonts.
         if r.bool()? {
-            self.fonts.restore_size(Some(r.u16()?));
+            self.fonts.restore_size(Some(r.u16()?), self.yuno_eng);
         } else {
-            self.fonts.restore_size(None);
+            self.fonts.restore_size(None, self.yuno_eng);
         }
         // Animation.
         self.anim.anim_type = anim_type_from_idx(r.u8()?)?;
@@ -4627,6 +4827,10 @@ mod tests {
             reason: ParkReason::Menu,
             ip: Pointer { code: 4, ptr: 8 },
         });
+        vm.yuno_eng = true;
+        vm.eng_x_last = 123;
+        vm.eng_x_col_last = 15;
+        vm.eng_y_last = 400;
         let bytes = vm.save_state();
         // Diverge everywhere the snapshot captured.
         vm.graphics.palette[3] = [0, 0, 0, 0];
@@ -4636,6 +4840,10 @@ mod tests {
         vm.input.take(2); // drain the queue
         vm.rng_state = 0;
         vm.park = None;
+        vm.yuno_eng = false;
+        vm.eng_x_last = 0;
+        vm.eng_x_col_last = 0;
+        vm.eng_y_last = 0;
         vm.load_state(&bytes).unwrap();
         assert_eq!(vm.graphics.palette[3], [200, 0, 0, 0]);
         assert_eq!(vm.graphics.screen, 2);
@@ -4643,12 +4851,65 @@ mod tests {
         assert_eq!(vm.mem.get8(VAR4_OFF as i64 + 3), Some(0x42));
         assert!(vm.input.take(2)); // queued press survived
         assert_eq!(vm.rng_state, 0x1234_5678);
+        assert!(vm.yuno_eng);
+        assert_eq!(vm.eng_x_last, 123);
+        assert_eq!(vm.eng_x_col_last, 15);
+        assert_eq!(vm.eng_y_last, 400);
         let park = vm.park.clone().unwrap();
         assert_eq!(park.reason, ParkReason::Menu);
         assert_eq!(park.ip, Pointer { code: 4, ptr: 8 });
         // Truncated, foreign and version-mismatched states fail loudly.
         assert!(vm.load_state(&bytes[..bytes.len() - 8]).is_err());
         assert!(vm.load_state(b"nope").is_err());
+    }
+
+    #[test]
+    fn char_size_p_table_matches_c() {
+        // yuno.c's designated initializers, spot-checked.
+        assert_eq!(Vm::CHAR_SIZE_P[b'A' as usize], 11);
+        assert_eq!(Vm::CHAR_SIZE_P[b'm' as usize], 13);
+        assert_eq!(Vm::CHAR_SIZE_P[b',' as usize], 4);
+        assert_eq!(Vm::CHAR_SIZE_P[b',' as usize], 4);
+        assert_eq!(Vm::CHAR_SIZE_P[b'@' as usize], 12);
+        assert_eq!(Vm::CHAR_SIZE_P[b'~' as usize], 8);
+        // Control-character slots stay zero: C falls through to the face.
+        assert_eq!(Vm::CHAR_SIZE_P[0], 0);
+        assert_eq!(Vm::CHAR_SIZE_P[0x7f], 0);
+    }
+
+    #[test]
+    fn yuno_eng_draw_text_uses_table_widths_and_cursor_hack() {
+        // C's yuno_eng_draw_text: no auto-wrap, per-glyph advances from
+        // char_size_p at size 16, and the x_last hack — the cursor sysvar
+        // stores x as a multiple of 8, but the next call resumes from the
+        // precise pixel.
+        let mut vm = vm_with(&[]);
+        vm.fonts
+            .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
+            .expect("font parses");
+        assert!(vm.fonts.set_size(16, false));
+        vm.yuno_eng = true;
+        vm.set_sv16(sys16::TEXT_CURSOR_X, 2);
+        vm.set_sv16(sys16::TEXT_CURSOR_Y, 50);
+        vm.draw_text(b"AB").unwrap();
+        // x = 2*8 = 16; 'A' +11, 'B' +11 -> 38.
+        assert_eq!(vm.eng_x_last, 38);
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_X), 5); // ((38+7)&~7)/8
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_Y), 50);
+        // The next call resumes from the precise position, not 5*8.
+        vm.draw_text(b"CD").unwrap();
+        // 'C' +12 -> 50; 'D' +11 -> 61.
+        assert_eq!(vm.eng_x_last, 61);
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_X), 8); // ((61+7)&~7)/8
+        // Full-width ':' and space widths at size 16.
+        assert_eq!(vm.en_char_size(0xff1a), 9);
+        assert_eq!(vm.en_char_size(0x3000), 12);
+        // Non-ASCII at size 16 falls back to the face advance.
+        assert!(vm.en_char_size(0x30c2) > 0);
+        // A size other than 16 skips the table entirely (18 is the largest
+        // size on the small face, the only one registered here).
+        assert!(vm.fonts.set_size(18, false));
+        assert_ne!(vm.en_char_size(b'A' as u32), 11);
     }
 
     #[test]

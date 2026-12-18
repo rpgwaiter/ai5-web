@@ -486,6 +486,14 @@ async function runTitleScript() {
     await refreshSaves();
     await registerFont('/fonts/DotGothic16-Regular.ttf', 'register_font_small');
     await registerFont('/fonts/Kosugi-Regular.ttf', 'register_font_large');
+    // The English TLWiki build draws text through C's `yuno_eng` path (per-
+    // glyph pixel widths, no auto-wrap) with the Noto face; register it and
+    // flip the flag before the run. JP runs clear the flag again.
+    const english = variant === VARIANTS.en;
+    if (english) {
+      await registerFont('/fonts/NotoSansJP-Thin.ttf', 'register_font_eng');
+    }
+    await callEngine('set_yuno_english', [english]);
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;
     logInput('starting title script run (START.MES) in the engine worker');
     // Stream the intro in chunked runs (streaming.js): each chunk renders one

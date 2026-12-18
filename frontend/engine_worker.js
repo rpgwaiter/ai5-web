@@ -47,6 +47,8 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'register_file':        return mod.register_file(args[0], args[1]);
             case 'register_font_small':  return mod.register_font_small(args[0]);
             case 'register_font_large':  return mod.register_font_large(args[0]);
+            case 'register_font_eng':    return mod.register_font_eng(args[0]);
+            case 'set_yuno_english':     return mod.set_yuno_english(args[0]);
             case 'run_script':           return mod.run_script(args[0], args[1]);
             case 'run_script_bounded':   return mod.run_script_bounded(args[0], args[1], args[2]);
             case 'run_chunk':            return mod.run_chunk(args[0]);

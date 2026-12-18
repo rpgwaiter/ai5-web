@@ -11,8 +11,10 @@
 //!   coverage at 128 (SDL_ttf renders mono/1-bit in Solid mode).
 //! - `TTF_STYLE_BOLD` (the `weight` argument of SYS 0) has no fontdue
 //!   equivalent and is ignored.
-//! - Kerning is not applied: YU-NO's layout advances a fixed `char_space`
+//! - Kerning is not applied: the Japanese layout advances a fixed `char_space`
 //!   per character in `vm_draw_text`, so glyph advances never affect layout.
+//!   The English path (`yuno_eng_draw_text`) does advance per glyph, through
+//!   [`FontLibrary::char_width`].
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -53,14 +55,20 @@ struct SizedFont {
     y_off: i32,
 }
 
-/// The engine's font state: the two bundled faces plus the size cache.
-/// YU-NO selects [`Self::set_size`] through SYS 0; sizes up to 18 use the
-/// "small" face (DotGothic16), larger sizes the "large" face (Kosugi),
-/// matching `gfx_text_set_size`'s `size <= 18 ? FONT_SMALL : FONT_LARGE`.
+/// The engine's font state: the bundled faces plus the size cache.
+/// YU-NO selects [`Self::set_size`] through SYS 0; with `yuno_eng` unset,
+/// sizes up to 18 use the "small" face (DotGothic16), larger sizes the
+/// "large" face (Kosugi), matching `gfx_text_set_size`'s `size <= 18 ?
+/// FONT_SMALL : FONT_LARGE`. With `yuno_eng` set (the English TLWiki
+/// build) every size uses the "eng" face (NotoSansJP-Thin), matching
+/// C's `yuno_eng ? FONT_ENG : ...`.
 #[derive(Default)]
 pub struct FontLibrary {
     small: Option<Rc<Font>>,
     large: Option<Rc<Font>>,
+    /// `FONT_ENG` (`text.c`): the English build's face, used at every size
+    /// when `yuno_eng` is set.
+    eng: Option<Rc<Font>>,
     /// `cur_font`: the font of the most recent `set_size` call.
     current: Option<Rc<SizedFont>>,
     sized: HashMap<u16, Rc<SizedFont>>,
@@ -81,14 +89,25 @@ impl FontLibrary {
     /// Save-state restore: re-select the size the snapshot captured, the
     /// same path `set_size` takes; glyph caches refill on demand. `None`
     /// clears the selection, matching a snapshot taken before any `set_size`.
-    pub fn restore_size(&mut self, size: Option<u16>) {
+    /// `yuno_eng` must be the snapshot's flag: face selection depends on it.
+    pub fn restore_size(&mut self, size: Option<u16>, yuno_eng: bool) {
         match size {
             Some(size) => {
-                self.set_size(size);
+                self.set_size(size, yuno_eng);
             }
             None => {
                 self.current = None;
             }
+        }
+    }
+
+    /// C's `gfx_text_size_char`: the glyph advance width at the current
+    /// font's size. SDL_ttf hands back an integer advance; fontdue's
+    /// fractional advance rounds (docs §7).
+    pub fn char_width(&self, ch: char) -> u32 {
+        match self.current.as_ref() {
+            Some(f) => f.font.metrics(ch, f.size as f32).advance_width.round().max(0.0) as u32,
+            None => 0,
         }
     }
 
@@ -110,6 +129,16 @@ impl FontLibrary {
         Ok(())
     }
 
+    /// Register the English face (NotoSansJP-Thin, `FONT_ENG` in `text.c`),
+    /// used at every size when `yuno_eng` is set.
+    pub fn set_eng_font(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|e| format!("eng font: {}", e))?;
+        self.eng = Some(Rc::new(font));
+        self.invalidate();
+        Ok(())
+    }
+
     fn invalidate(&mut self) {
         self.sized.clear();
         self.cache.clear();
@@ -120,14 +149,18 @@ impl FontLibrary {
     /// it current. Returns false when the needed face was never registered
     /// (C would `ERROR` out on a missing font file; the port degrades to
     /// invisible text so the run continues).
-    pub fn set_size(&mut self, size: u16) -> bool {
+    pub fn set_size(&mut self, size: u16, yuno_eng: bool) -> bool {
         if let Some(f) = self.sized.get(&size) {
             self.current = Some(Rc::clone(f));
             return true;
         }
-        // `gfx_text_set_size`: size <= 18 -> FONT_SMALL, else FONT_LARGE
-        // (yuno_eng is false for the Japanese YU-NO).
-        let base = if size <= 18 {
+        // `gfx_text_set_size`: yuno_eng -> FONT_ENG, else size <= 18 ->
+        // FONT_SMALL, else FONT_LARGE. C's font table is keyed by size
+        // alone, so a cached size keeps its face even if the flag flipped
+        // (it never does in practice — set once at startup).
+        let base = if yuno_eng {
+            self.eng.as_ref()
+        } else if size <= 18 {
             self.small.as_ref()
         } else {
             self.large.as_ref()
@@ -292,6 +325,7 @@ mod tests {
     use super::*;
 
     const FONT_BYTES: &[u8] = include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf");
+    const ENG_BYTES: &[u8] = include_bytes!("../../../frontend/fonts/NotoSansJP-Thin.ttf");
 
     fn library() -> FontLibrary {
         let mut fl = FontLibrary::new();
@@ -315,20 +349,41 @@ mod tests {
     #[test]
     fn set_size_selects_face_and_computes_y_off() {
         let mut fl = library();
-        assert!(fl.set_size(16));
+        assert!(fl.set_size(16, false));
         let sf = fl.current.as_ref().unwrap();
         // The y_off must land 16px DotGothic glyphs inside a 16px line box.
         assert!(sf.ascent > 0);
         assert!(sf.y_off.abs() <= 4, "y_off {} out of range", sf.y_off);
         // A size with no registered face reports failure.
         let mut empty = FontLibrary::new();
-        assert!(!empty.set_size(16));
+        assert!(!empty.set_size(16, false));
+    }
+
+    #[test]
+    fn eng_face_used_at_every_size() {
+        // C's gfx_text_set_size: yuno_eng -> FONT_ENG regardless of size.
+        let mut fl = library();
+        fl.set_eng_font(ENG_BYTES).expect("Noto parses");
+        assert!(fl.set_size(16, true));
+        assert!(fl.set_size(32, true));
+        // char_width answers at the current face's size.
+        assert!(fl.char_width('A') > 0);
+        // Without the eng face registered the flag still fails loudly.
+        let mut no_eng = library();
+        assert!(!no_eng.set_size(16, true));
+        // C's font table is keyed by size alone: a cached size keeps its
+        // face even if yuno_eng flips (C never flips mid-run).
+        assert!(fl.set_size(16, true));
+        let g1 = fl.glyph(0x30C2).unwrap();
+        assert!(fl.set_size(16, false));
+        let g2 = fl.glyph(0x30C2).unwrap();
+        assert!(Rc::ptr_eq(&g1, &g2), "cached size reopened another face");
     }
 
     #[test]
     fn draw_glyph_writes_fg_indices() {
         let mut fl = library();
-        fl.set_size(16);
+        fl.set_size(16, false);
         let mut gs = GraphicsState::default();
         gs.text_fg = 7;
         // A full-width katakana should cover a visible block of pixels.
@@ -344,7 +399,7 @@ mod tests {
     #[test]
     fn glyph_cache_returns_same_pixels() {
         let mut fl = library();
-        fl.set_size(16);
+        fl.set_size(16, false);
         let a = fl.glyph(0x30C2).unwrap();
         let b = fl.glyph(0x30C2).unwrap();
         assert!(Rc::ptr_eq(&a, &b));

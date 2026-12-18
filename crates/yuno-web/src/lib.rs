@@ -5,7 +5,7 @@
 //! engine reads them through [`GameFiles`], which opens the archives over
 //! `std::io::Cursor`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -27,6 +27,10 @@ thread_local! {
     static FONT_SMALL: RefCell<Option<Vec<u8>>> = RefCell::new(None);
     /// Raw bytes of the large font face, Kosugi.
     static FONT_LARGE: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+    /// Raw bytes of the English face, NotoSansJP-Thin (`FONT_ENG`).
+    static FONT_ENG: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+    /// `yuno_eng` (main.c): English TLWiki build — ENG face + ENG text path.
+    static YUNO_ENG: Cell<bool> = Cell::new(false);
     /// Status of the most recent run: `parked`, `finished`, or the error text.
     static LAST_STATUS: RefCell<Option<String>> = RefCell::new(None);
 }
@@ -43,6 +47,21 @@ pub fn register_font_small(data: &[u8]) {
 #[wasm_bindgen]
 pub fn register_font_large(data: &[u8]) {
     FONT_LARGE.with(|f| *f.borrow_mut() = Some(data.to_vec()));
+}
+
+/// Register the English face (NotoSansJP-Thin, OFL 1.1) raw bytes. C's
+/// `FONT_ENG`, used at every size while `yuno_eng` is set.
+#[wasm_bindgen]
+pub fn register_font_eng(data: &[u8]) {
+    FONT_ENG.with(|f| *f.borrow_mut() = Some(data.to_vec()));
+}
+
+/// Set `yuno_eng` (C's main.c global, set once for the `yuno-eng` game
+/// name). The page flips it per run from the language selection; it must
+/// be set before `run_script`/`run_script_bounded`, which read it here.
+#[wasm_bindgen]
+pub fn set_yuno_english(on: bool) {
+    YUNO_ENG.with(|c| c.set(on));
 }
 
 /// Register a game file's raw bytes so the engine can read it.
@@ -188,6 +207,16 @@ pub fn run_script(archive: &str, entry: &str) -> Result<Vec<u8>, String> {
             }
         }
     });
+    FONT_ENG.with(|f| {
+        if let Some(bytes) = f.borrow().as_ref() {
+            if let Err(e) = vm.fonts.set_eng_font(bytes) {
+                web_sys::console::error_1(&format!("eng font: {}", e).into());
+            }
+        }
+    });
+    // `yuno_eng` (main.c): the page sets this per run from the language
+    // selection; the ENG face and ENG text path both key off it.
+    vm.yuno_eng = YUNO_ENG.with(|c| c.get());
     let result = vm.run_mes(entry);
 
     if let Err(e) = &result {
@@ -254,6 +283,14 @@ pub fn run_script_bounded(archive: &str, entry: &str, chunk_ms: u32) -> Result<V
             }
         }
     });
+    FONT_ENG.with(|f| {
+        if let Some(bytes) = f.borrow().as_ref() {
+            if let Err(e) = vm.fonts.set_eng_font(bytes) {
+                web_sys::console::error_1(&format!("eng font: {}", e).into());
+            }
+        }
+    });
+    vm.yuno_eng = YUNO_ENG.with(|c| c.get());
     let result = vm.run_mes_bounded(entry, chunk_ms);
 
     // A budget park is the expected mid-stream yield, not a failure: only

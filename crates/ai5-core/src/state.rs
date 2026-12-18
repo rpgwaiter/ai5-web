@@ -16,7 +16,7 @@ use crate::vm::{Pointer, VmError};
 
 /// Save-state format version. [`Vm::load_state`](crate::vm::Vm::load_state)
 /// rejects states carrying any other version.
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// Magic header of every state: `AI5S` plus the version.
 pub const MAGIC: &[u8; 4] = b"AI5S";

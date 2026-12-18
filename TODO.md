@@ -40,8 +40,9 @@
 - [-] support for other games in the ai5 engine
 - [ ] controller support
 - [ ] touch screen support
-- [-] Progressive web app
+- [ ] Progressive web app
 - [-] actual color fx from the bug i had (i took a screenshot)
+- [ ] see how [this eve burst error web port](https://tss.asenheim.org/eve-burst-error.html) works, make a report on it. might give us some ideas.
 
 
 ## someday
@@ -53,6 +54,6 @@
 ## bugs
 
 - [x] palette swap bug with menu transparency
-- [ ] text wraps incorrectly onto extra lines (noticed on english patch) — root cause found: port is missing C's `yuno_eng_draw_text` path (English text needs per-glyph pixel widths + no auto-wrap + the cursor-sysvar hack); implementing
-- [ ] when text wraps to a third line, the text on that line persists until reboot — same root cause as above
+- [/] text wraps incorrectly onto extra lines (noticed on english patch) — root cause: port was missing C's `yuno_eng_draw_text` path; now ported, needs a browser check
+- [/] when text wraps to a third line, the text on that line persists until reboot — same root cause; needs a browser check
 - [?] sometimes launching the game gets stuck on "registering english game files"

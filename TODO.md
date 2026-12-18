@@ -7,7 +7,7 @@
 - [/] save game management
 - [?] toggle-able voice lines — RE done, see `docs/voice-lines.md`: ai5-sdl2 has full voice support but YU-NO's scripts never call it (all 904 zMES entries scanned); the fan pack injects `oggjack.dll` (CreateFileA hook + in-memory OGG decode). Missing: the engine-internal trigger and the clip mapping. Options: deep RE of AI5WIN.EXE (+ wine API logging to capture the mapping), decorative approximation, or defer
 - [/] save states
-- [/] fix font rendering. characters look bad — ENG face switched Thin→Kosugi (Thin hairlines vanish at browser sizes); needs a browser check
+- [/] fix font rendering. characters look bad — face switched Thin→Kosugi; kerning/spacing fixed (face advances replace the MS PGothic-tuned table); blit made solid like C's indexed path; needs a browser check
 
 
 

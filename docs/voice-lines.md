@@ -106,3 +106,33 @@ Web-side notes for whenever voice gets implemented: the browser decodes OGG
 natively (`decodeAudioData`) — no decoder library needed; voice channels
 map to two `AUDIO_CH_VOICE` equivalents; the toggle is a UI flag that gates
 the trigger, mirroring `FLAG_VOICE_ENABLE`.
+
+## Static RE progress (AI5WIN.EXE, objdump disassembly captured)
+
+- The `bARCVOICE` / `bARCEFFECT` / `bARCBGM` / `bARCDATA` string refs at
+  0x4159xx are **INI parsing** (`push tag / push "FILE" / call 0x401078`),
+  i.e. the engine reading `AI5WIN.INI`'s `[FILE]` keys — not asset
+  registration. The voice archive is enabled by `bARCVOICE=1` plus a name
+  key, same shape as ai5-sdl2's `asset_set_voice*_archive`.
+- 0x417410: a voice-name resolver. It takes a name, clamps its first byte
+  (`'D'` ceiling, default `'X'`), calls the 0x401078 helper with
+  `("VOICE", char, 1)`, then opens through 0x401645; on `-1` it shows the
+  Shift-JIS string at 0x4616e4 — **`ファイル検索エラー`** ("file search
+  error"). So voice requests carry a per-character tag and a resolved file;
+  failures surface as a file-search error, matching `audio_voice_play`'s
+  "Failed to load voice file" WARNING shape.
+- 0x416ae0: a vtable call (`call DWORD PTR [eax]`) pushing `"VOICEARC "`
+  and a pointer to 0x461644 — the voice-archive open/close path.
+- Neither function has direct `call` sites in the disassembly: both are
+  reached through function pointers (the engine's vtable/callback tables).
+  Tracing the trigger therefore needs a call-graph walk, not grep.
+
+## Wine situation (2026-12-18)
+
+Wine 11.0 + xvfb installed via `nix profile install nixpkgs#wine
+nixpkgs#xvfb` (user-level, no sudo needed). First run of `AI5WIN.EXE`
+stalled before opening anything: wine's cwd defaults to `C:\windows`, so
+the game's relative `AI5WIN.INI` open failed. Rerunning from the game
+directory is the next probe; if the game then loads and waits at the title
+screen, input automation (xdotool) is needed to reach dialogue and capture
+voice opens under `WINEDEBUG=+file`.

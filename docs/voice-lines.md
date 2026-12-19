@@ -346,10 +346,14 @@ trigger and mapping do not exist in the shipped binaries:
   and `bARCVOICE=0` keeps the name-building resolver dead. So stock YU-NO can
   never fire voice on any build.
 
-Because no trigger exists, the port adds one deliberately (the docs' Q4
-proposal): `vm.rs` `voice_tick()` fires one clip per drawn text line when the
-overlay flag is on and the English build is active, using a **placeholder**
-numbering (`VOICE_B/####`). The real clip mapping lives in the pack author's
-unshipped generator, so `voice_tick`'s scheme is a stand-in to be swapped when
-a mapping is supplied. Japanese build never triggers (the pack targets
-`AI5ENG.EXE`).
+Because no trigger exists *in stock data*, the first pass added a placeholder
+(`voice_tick`, one clip per drawn line). **That was wrong** and has been
+replaced. The real trigger is the MES `System.Voice` node: the fan voice patch
+rewrites the game's scripts to call SYS 6 with the clip name. Stock
+`mes_sys_classics` (libai5 `system.c:995`) leaves slot 6 NULL, but ai5-sdl2
+fills it (`aishimai.c` `[6] = ai_shimai_voice`, `voice_sys` cases 0/1/3/4/5),
+and `asset.c:146` carries the YU-NO-Eng `.wav`→`.ogg` filesystem hack that
+matches `oggjack.dll`. So the port now implements `voice_sys` (SYS 6) gated by
+the toggle, and `audio.js` splices the extension like the C reference. The
+clip mapping is therefore supplied by the patched scripts, not an unshipped
+generator.

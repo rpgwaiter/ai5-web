@@ -53,6 +53,53 @@
           doCheck = false;
         };
 
+        # WASM build of the engine for hosting (used by nix/nixos-module.nix):
+        # the same wasm-pack command as AGENTS.md. buildRustPackage is only
+        # there for the cargo registry; the native build/check/install steps
+        # are replaced, and wasm-pack writes the web-target output to $out.
+        packages.wasm = pkgs.rustPlatform.buildRustPackage {
+          pname = "yuno-web-wasm";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          doCheck = false;
+          nativeBuildInputs = [ pkgs.wasm-pack pkgs.wasm-bindgen-cli pkgs.binaryen ];
+          buildPhase = ''
+            runHook preBuild
+            # Nix builds run with HOME=/homeless-shelter (read-only); give
+            # wasm-pack/cargo a writable cache location.
+            export HOME="''${TMPDIR:-/tmp}/home"
+            mkdir -p "$HOME"
+            # buildRustPackage's overlay rustc wants an external lld for
+            # wasm32 linking; the flake toolchain (same as the dev shell,
+            # where this build works) links internally. Force it via RUSTC.
+            export RUSTC="${rustToolchain}/bin/rustc"
+            wasm-pack build crates/yuno-web --target web --out-dir $out
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            runHook postInstall
+          '';
+        };
+
+        # Frontend bundle for hosting: the source plus its npm deps in $out,
+        # so `node $out/server.js` runs standalone (no checkout needed).
+        packages.web = pkgs.buildNpmPackage {
+          pname = "yuno-web-frontend";
+          version = "0.1.0";
+          src = ./frontend;
+          npmDepsHash = "sha256-fanPgCJVtvDHhQAowr5y2CfD1y8aMWe9QUcg4iejz/U=";
+          dontNpmBuild = true; # plain JS served as-is; `npm start` is the only script
+          # Flatten buildNpmPackage's npm-prefix layout ($out/lib/node_modules/
+          # <pname>/) into the classic app layout ($out/server.js +
+          # $out/node_modules), so the NixOS service doesn't have to know it.
+          postInstall = ''
+            cp -R "$out/lib/node_modules/yuno-web-frontend/." "$out/"
+            rm -rf "$out/lib"
+          '';
+        };
+
         devShells.default = devShell;
 
         apps.dev-server = {
@@ -109,5 +156,11 @@
             echo 'Then open: http://localhost:8081/index.html'
           '');
         };
-      });
+      })
+      // {
+        # NixOS module for running the game as a service, at the conventional
+        # top level (inputs.self.nixosModules.default). Curried with self so
+        # the package/wasmDir defaults resolve the consuming system's packages.
+        nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
+      };
 }

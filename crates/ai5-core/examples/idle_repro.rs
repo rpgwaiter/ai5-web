@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use ai5_core::{graphics, input, Archive, Compression, GameFiles, ParkReason, Vm};
 
-const CHUNK_MS: u32 = 33;
+const DEFAULT_CHUNK_MS: u32 = 33;
 
 /// Game files read from a directory of original YU-NO data.
 struct DirFiles {
@@ -206,6 +206,8 @@ fn main() {
     let mut keys = String::new();
     let mut idle_ticks = 0u32;
     let mut eng = false;
+    let mut chunk_ms = DEFAULT_CHUNK_MS;
+    let mut hover = false;
     let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -223,6 +225,14 @@ fn main() {
             }
             "--eng" => {
                 eng = true;
+                i += 1;
+            }
+            "--chunk-ms" => {
+                chunk_ms = args.get(i + 1).cloned().and_then(|s| s.parse().ok()).unwrap_or(chunk_ms);
+                i += 2;
+            }
+            "--hover" => {
+                hover = true;
                 i += 1;
             }
             _ => i += 1,
@@ -267,22 +277,28 @@ fn main() {
     let mut chunk_counter = 0u32;
 
     // Initial bounded run, like `run_script_bounded` + streaming.
-    let res = vm.run_mes_bounded(&script, CHUNK_MS);
+    let res = vm.run_mes_bounded(&script, chunk_ms);
     if let Err(e) = &res {
         println!("initial run result: parked={} {}", e.parked, e.message);
     }
-    stream_chunks(&mut vm, &out_dir, &mut phase, &mut chunk_counter, 40);
+    stream_chunks(&mut vm, &out_dir, &mut phase, &mut chunk_counter, 40, chunk_ms);
     dump_png(&vm, &out_dir, &mut phase, "initial");
     println!("initial park: {:?}", vm.park_reason());
 
     // Idle ticks while parked at Menu, like the frontend idle ticker: one
     // bounded chunk per ~33 ms of real time, streamed to the next host
-    // boundary.
+    // boundary. With --hover, feed the mouse down the menu each tick so the
+    // hover-highlight redraw path (proc 39 reading cursor_x/cursor_y) is
+    // exercised across transitions — the corruption suspect.
     let mut parked_menu = vm.park_reason() == Some(ParkReason::Menu);
     let mut idle_done = 0u32;
     while parked_menu && idle_done < idle_ticks {
-        sleep(Duration::from_millis(CHUNK_MS as u64));
-        stream_chunks(&mut vm, &out_dir, &mut phase, &mut chunk_counter, 0);
+        if hover {
+            let hy = 100 + (idle_done % 8) * 18;
+            vm.set_cursor_pos(240, hy);
+        }
+        sleep(Duration::from_millis(chunk_ms as u64));
+        stream_chunks(&mut vm, &out_dir, &mut phase, &mut chunk_counter, 0, chunk_ms);
         idle_done += 1;
         // Dump every few ticks to watch for drift.
         if idle_done % 5 == 0 || idle_done == idle_ticks {
@@ -298,8 +314,8 @@ fn main() {
         let evt = queue.pop_front().unwrap();
         vm.push_input(evt);
         // One `press` chunk, then stream the resume like streamParkedChunks.
-        let res = vm.run_bounded(CHUNK_MS);
-        stream_chunks(&mut vm, &out_dir, &mut phase, &mut chunk_counter, 0);
+        let res = vm.run_bounded(chunk_ms);
+        stream_chunks(&mut vm, &out_dir, &mut phase, &mut chunk_counter, 0, chunk_ms);
         fed += 1;
         dump_png(&vm, &out_dir, &mut phase, &format!("press{}", fed));
         println!("press{}: parked={} park={:?}{}", fed, vm.is_parked(), vm.park_reason(),
@@ -334,10 +350,10 @@ fn dump_png(vm: &Vm, out_dir: &std::path::Path, phase: &mut u32, tag: &str) {
 /// stream. A *resumed* run returns Ok even when it parks again, so the park
 /// reason — not the result — decides. `dump_every` of 0 disables periodic
 /// dumps; otherwise a PNG is dumped every `dump_every` budget chunks.
-fn stream_chunks(vm: &mut Vm, out_dir: &std::path::Path, phase: &mut u32, counter: &mut u32, dump_every: u32) {
+fn stream_chunks(vm: &mut Vm, out_dir: &std::path::Path, phase: &mut u32, counter: &mut u32, dump_every: u32, chunk_ms: u32) {
     let mut chunks = 0u32;
     loop {
-        let res = vm.run_bounded(CHUNK_MS);
+        let res = vm.run_bounded(chunk_ms);
         let budget_stop = vm.park_reason() == Some(ParkReason::TimeBudget);
         match res {
             Ok(()) | Err(_) if !budget_stop => {

@@ -136,7 +136,10 @@ missing, the submodule isn't initialised.
   reachable from other devices on the LAN (e.g. `http://<lan-ip>:8081`) and via
   Tailscale. The client builds its WS URL from `location.hostname`, so it follows
   whichever address the page was loaded from. It also serves
-  `GET /api/game-files-version` (see below).
+  `GET /api/game-files-version` (see below). Ports, bind host, and the
+  `Games/YUNO`, `wasm/`, and `audio/` locations default to the in-repo layout
+  but are environment-overridable (`PORT`, `WS_PORT`, `HOST`, `YUNO_GAME_DIR`,
+  `WASM_DIR`, `AUDIO_DIR`) — that's how the NixOS service below drives it.
 - WS protocol (JSON control frames + raw binary frames on one socket):
   `{type:'list'}` → `{type:'list', files:[{name,size}], dirs:[{name,count,size}]}`;
   `{type:'download', name}` → `download-start` + binary chunks + `progress`* +
@@ -175,6 +178,17 @@ missing, the submodule isn't initialised.
   behind a debug-mode checkbox.
 - `nix run .#dev-server` starts it; the flake app injects nodejs+git onto PATH
   because flake apps run in an isolated environment.
+- NixOS hosting: `nix/nixos-module.nix`, exposed as `nixosModules.default`.
+  Two flake packages feed it: `packages.web` (frontend + npm deps via
+  buildNpmPackage, flattened so `$out/server.js` runs standalone) and
+  `packages.wasm` (wasm-pack build). `services.yuno-web` takes a required
+  `gameDir` plus optional `audioDir`, `port`/`wsPort`/`host`, and
+  `user`/`group`; game files never enter the store — point `gameDir` at a
+  directory the service user can read. The wasm package's `buildPhase` needs
+  two workarounds: a writable HOME (wasm-pack caches there; nix builds run
+  with `/homeless-shelter`) and `RUSTC` forced to the flake toolchain, whose
+  rustc links wasm32 internally while buildRustPackage's wants an external
+  `lld`.
 - Game files: `Games/YUNO/` (git-ignored) = 104 top-level files (~1.7 GB,
   dominated by MUSIC.ARC) + `SFX/`, `VOICE_A/`, `VOICE_B/`, `VOICE_C/`
   (~30.8k ogg files, ~674 MB total). `msgothic.ttc` is served from

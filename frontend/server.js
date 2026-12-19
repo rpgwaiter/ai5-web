@@ -25,10 +25,14 @@ import { dirname, join, resolve, sep } from 'path';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const GAMES_DIR = join(__dirname, '..', 'Games', 'YUNO');
-
-const PORT = 8081;
-const WS_PORT = 8082;
+// Locations and ports default to the in-repo layout; the NixOS service
+// (nix/nixos-module.nix) overrides them via environment.
+const GAMES_DIR = process.env.YUNO_GAME_DIR ?? join(__dirname, '..', 'Games', 'YUNO');
+const WASM_DIR = process.env.WASM_DIR ?? join(__dirname, '..', 'wasm');
+const AUDIO_DIR = process.env.AUDIO_DIR ?? join(__dirname, '..', 'audio');
+const PORT = Number(process.env.PORT ?? 8081);
+const WS_PORT = Number(process.env.WS_PORT ?? 8082);
+const HOST = process.env.HOST ?? '0.0.0.0';
 
 // Backpressure thresholds for streaming large archives
 const WS_HIGH_WATER = 32 * 1024 * 1024;  // pause stream above 32 MB queued
@@ -40,10 +44,10 @@ const app = express();
 // Static frontend
 app.use(express.static(__dirname));
 // WASM build output (flat dir, see LAYOUT.md)
-app.use('/wasm', express.static(join(__dirname, '..', 'wasm')));
+app.use('/wasm', express.static(WASM_DIR));
 // Pre-extracted BGM/SE tracks (audio_extract); the frontend fetches one
 // track at a time, so the 1.8 GB MUSIC.ARC never enters the page.
-app.use('/audio', express.static(join(__dirname, '..', 'audio')));
+app.use('/audio', express.static(AUDIO_DIR));
 // The user's msgothic.ttc (copied from a Windows install per ai5-sdl2's
 // README), served when present so the page can mirror text.c's ENG face
 // choice (face 1, MS PGothic). Absent -> 404 and the frontend falls back.
@@ -108,7 +112,7 @@ app.get('/api/game-files-version', async (_req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, HOST, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);
   console.log(`WebSocket file server: ws://localhost:${WS_PORT}`);
   console.log(`Game files: ${GAMES_DIR}`);
@@ -141,7 +145,7 @@ async function dirStats(dirPath) {
   return { count, size };
 }
 
-const wss = new WebSocketServer({ port: WS_PORT });
+const wss = new WebSocketServer({ port: WS_PORT, host: HOST });
 
 wss.on('connection', (ws) => {
   console.log('[ws] client connected');

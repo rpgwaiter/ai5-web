@@ -24,6 +24,7 @@
 - [x] collapsable dev tool sections — syscall trace, downloads, game files, saves, save states and debug log are `<details open>` panels; summary carries the old h2 styling
 - [x] start version-ing our project (semver) — workspace + package.json already at 0.1.0 and bumped together; `CHANGELOG.md` starts the history
 - [-] human code/repo cleanup
+- [ ] dev REPL
 
 
 ## extra stuff
@@ -49,6 +50,7 @@
 - [-] non-debug user frontend
 - [-] mobile app
 - [-] human rewrite...
+- [ ] TAS tools i guess (who would want to speedrun this game lol)
 
 
 ## bugs
@@ -57,3 +59,4 @@
 - [/] text wraps incorrectly onto extra lines (noticed on english patch) — root cause: port was missing C's `yuno_eng_draw_text` path; now ported, needs a browser check
 - [/] when text wraps to a third line, the text on that line persists until reboot — same root cause; needs a browser check
 - [?] sometimes launching the game gets stuck on "registering english game files" — user will trace if it happens again
+- [ ] screenshot button doesnt work on firefox

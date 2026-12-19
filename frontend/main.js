@@ -28,6 +28,7 @@ const gameHudEl = document.getElementById('game-hud');
 const variantSelect = document.getElementById('variant-select');
 const fxInvertBox = document.getElementById('fx-invert');
 const fxShotBtn = document.getElementById('fx-shot-btn');
+const debugDumpBtn = document.getElementById('debug-dump-btn');
 const zoomOutBtn = document.getElementById('zoom-out-btn');
 const zoomInBtn = document.getElementById('zoom-in-btn');
 const zoomLabel = document.getElementById('zoom-label');
@@ -69,6 +70,10 @@ let engineParkReason = null;
 // engine (push_input) so the running script's check_input polls consume them
 // — that is how a cutscene is interrupted — instead of being dropped.
 let streamingActive = false;
+// True until the disclaimer popup is dismissed. While it is up the overlay
+// covers the page and #launcher/#app are `inert` (index.html), and the global
+// key handler below bails out, so no game input reaches the engine.
+let disclaimerUp = true;
 
 // Call an engine function in the worker and await its result. `args` is an
 // array; `transfer` (optional) lists ArrayBuffers to move rather than copy —
@@ -618,6 +623,83 @@ function wireFxToolbar() {
       URL.revokeObjectURL(url);
     }, 'image/png');
   });
+  debugDumpBtn.addEventListener('click', () => {
+    dumpDebugState().catch((err) => {
+      gameStatus.textContent = `debug dump failed: ${err}`;
+    });
+  });
+}
+
+// Debug dump for offline analysis of rendering bugs (e.g. the menu
+// corruption): captures the engine's raw framebuffer — BGRA with the FX
+// inversion NOT applied, so the dump shows the engine's true output rather
+// than the inverted display — as a lossless PNG, alongside the engine debug
+// state, cursor state, and the syscall trace as it stands at capture time
+// (`take_syscall_trace` drains the engine's trace, so this records the
+// syscalls since the last render). A scaled page screenshot is not precise
+// enough to diff a corrupted menu against a clean render; this is.
+async function dumpDebugState() {
+  let framebufferPng = null;
+  if (lastFramebuffer && lastFramebuffer.length) {
+    const off = document.createElement('canvas');
+    off.width = canvas.width;
+    off.height = canvas.height;
+    const octx = off.getContext('2d');
+    const image = octx.createImageData(off.width, off.height);
+    const data = image.data;
+    const fb = lastFramebuffer;
+    const count = Math.min(fb.length / 4, off.width * off.height);
+    for (let i = 0; i < count; i++) {
+      data[i * 4 + 0] = fb[i * 4 + 2]; // R
+      data[i * 4 + 1] = fb[i * 4 + 1]; // G
+      data[i * 4 + 2] = fb[i * 4 + 0]; // B
+      data[i * 4 + 3] = 0xff;          // A
+    }
+    octx.putImageData(image, 0, 0);
+    framebufferPng = off.toDataURL('image/png');
+  }
+
+  let gameState = null;
+  let cursorState = null;
+  let trace = null;
+  let parked = null;
+  let engineError = null;
+  try {
+    gameState = await callEngine('get_game_state', []);
+    cursorState = await callEngine('get_cursor_state', []);
+    trace = await callEngine('take_syscall_trace', []);
+    parked = await callEngine('is_parked', []);
+  } catch (err) {
+    engineError = String(err);
+  }
+
+  const dump = {
+    timestamp: new Date().toISOString(),
+    note: 'framebuffer_png is the raw engine output (FX inversion not applied); ' +
+      'syscall_trace is drained at capture time.',
+    variant: variantSelect ? variantSelect.value : null,
+    fxInvert,
+    zoom: zoomLabel ? zoomLabel.textContent : null,
+    fullscreen: document.fullscreenElement === gameFrameEl,
+    engineParked: parked,
+    engineParkReason,
+    engineStatus,
+    streamingActive,
+    framebufferBytes: lastFramebuffer ? lastFramebuffer.length : 0,
+    engineError,
+    framebuffer_png: framebufferPng,
+    game_state: gameState,
+    cursor_state: cursorState,
+    syscall_trace: trace,
+  };
+  const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `yuno-debug-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  logInput('debug dump downloaded');
 }
 
 wireDisplayToolbar();
@@ -878,12 +960,31 @@ function wireStatePanel() {
   refreshStates();
 }
 
+// Disclaimer gate: hide the overlay and lift `inert` from #launcher/#app so
+// the rest of the page becomes interactive, and flip `disclaimerUp` so the
+// global key handler stops bailing out. The overlay shows by default (index
+// .html) once per page load; dismissing is the only way through.
+function wireDisclaimer() {
+  const overlay = document.getElementById('disclaimer-overlay');
+  const dismissBtn = document.getElementById('disclaimer-dismiss-btn');
+  if (!overlay || !dismissBtn) return;
+  dismissBtn.addEventListener('click', () => {
+    overlay.style.display = 'none';
+    document.getElementById('launcher').removeAttribute('inert');
+    document.getElementById('app').removeAttribute('inert');
+    disclaimerUp = false;
+  });
+}
+
 async function main() {
+  wireDisclaimer();
   downloadAllBtn.addEventListener('click', () => downloader.downloadAll());
   downloader.onUpdate = updateDownloadButton;
   runTitleBtn.addEventListener('click', runTitleScript);
   clearTraceBtn.addEventListener('click', clearTrace);
   window.addEventListener('keydown', (ev) => {
+    // The disclaimer gate is up: no game input until it is dismissed.
+    if (disclaimerUp) return;
     // C gates each action with input_wait_until_up (input.c): one physical
     // press is one action. Browser auto-repeat would queue extra presses,
     // so only the first keydown counts.
@@ -924,7 +1025,8 @@ async function main() {
   try {
     await downloader.init();
   } catch (err) {
-    gameStatus.textContent = `IndexedDB unavailable: ${err}`;
+    gameStatus.textContent = `game files unavailable: ${err}`;
+    downloader.log(`downloader init failed: ${err}`);
   }
 
   try {

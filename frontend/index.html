@@ -19,6 +19,69 @@
     /* Collapsible dev sections: the <summary> carries the old h2 look. */
     summary { font-size: 14px; margin: 0 0 8px 0; color: #9cdcfe; text-transform: uppercase; cursor: pointer; user-select: none; }
 
+    /* Launcher: the main entrypoint — pick a version and start the game.
+       Sits above the dev panels, styled to stand out from the debug UI. */
+    #launcher {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin: 0 0 14px 0;
+      padding: 10px 16px;
+      background: #962b96;
+      border: 1px solid #5c4a5e;
+      border-radius: 4px;
+    }
+    #launcher-title { font-size: 13px; color: #9cdcfe; text-transform: uppercase; letter-spacing: 0.4px; }
+    /* The version picker and run button are the primary controls, so they
+       get a slightly larger treatment than the 11px debug-toolbar widgets. */
+    #launcher #variant-label { font-size: 12px; color: #aaa; }
+    #launcher #variant-select { font-size: 12px; padding: 4px 6px; }
+    #run-title-btn {
+      font-family: inherit; font-size: 13px; font-weight: bold; color: #eee;
+      background: #333; border: 1px solid #555; border-radius: 3px;
+      padding: 6px 16px; cursor: pointer;
+    }
+    #run-title-btn:hover { background: #3d3d4d; border-color: #9cdcfe; }
+
+    /* Disclaimer gate: covers the viewport on load and blocks interaction
+       with the page until dismissed. #launcher and #app also carry the
+       `inert` attribute (set in the markup, removed by main.js on dismiss),
+       so neither pointer nor keyboard reaches the game or the dev panels. */
+    #disclaimer-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      background: rgba(0, 0, 0, 0.65);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    #disclaimer-dialog {
+      max-width: 560px;
+      background: #1e1e28;
+      border: 1px solid #4a4a5e;
+      border-radius: 6px;
+      padding: 16px 20px;
+      color: #eee;
+      box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55);
+    }
+    #disclaimer-dialog h2 { margin: 0 0 10px 0; }
+    #disclaimer-body {
+      font-size: 13px;
+      line-height: 1.6;
+      color: #ccc;
+      max-height: 55vh;
+      overflow-y: auto;
+      margin-bottom: 14px;
+    }
+    #disclaimer-dismiss-btn {
+      font-family: inherit; font-size: 13px; font-weight: bold; color: #eee;
+      background: #333; border: 1px solid #555; border-radius: 3px;
+      padding: 6px 16px; cursor: pointer;
+    }
+    #disclaimer-dismiss-btn:hover { background: #3d3d4d; border-color: #9cdcfe; }
+
     #app {
       display: flex;
       gap: 16px;
@@ -258,8 +321,35 @@
   </style>
 </head>
 <body>
+  <!-- Disclaimer gate: covers the viewport on load and must be dismissed
+       before the rest of the page works (main.js hides this overlay and
+       lifts `inert` from #launcher/#app). Placeholder text for now. -->
+  <div id="disclaimer-overlay" role="dialog" aria-modal="true" aria-labelledby="disclaimer-title">
+    <div id="disclaimer-dialog">
+      <h2 id="disclaimer-title">Disclaimer</h2>
+      <div id="disclaimer-body">
+        <p>Hi, this is a dev tool. It's not meant to be "user facing", but you can check it out if you like!</p>
+        <p>This is a WIP implementation of Elf's AI5WIN engine in rust, running in a browser. Currently it's setup to play YU-NO (1996). I love this game, but it uh... hasn't aged well in some areas.</p>
+        <p>I eventually want to make a patch for the game (default on here) that will remove the most objectionable content while leaving the rest alone. Currently you get the full uncensored version, so be warned.</p>
+        <p><b>CONTENT WARNINGS FOR YU-NO: </b>Rape, incest, nudity, flashing lights at times</p>
+        <p>Links:</p>
+        <p><a href="https://github.com/rpgwaiter/ai5-web">source code</a></p>
+      </div>
+      <button id="disclaimer-dismiss-btn">Dismiss</button>
+    </div>
+  </div>
   <h1>YU-NO WASM dev tools</h1>
-  <div id="app">
+  <div id="launcher" inert>
+    <span id="launcher-title">Game Start:</span>
+    <label id="variant-label">Version
+      <select id="variant-select">
+        <option value="jp">Japanese</option>
+        <option value="en">English (TLWiki)</option>
+      </select>
+    </label>
+    <button id="run-title-btn">Run title script</button>
+  </div>
+  <div id="app" inert>
     <div id="game-column">
       <div id="game-frame">
         <canvas id="game-canvas" width="640" height="400"></canvas>
@@ -278,19 +368,13 @@
         <div id="fx-toolbar">
           <label><input type="checkbox" id="fx-invert"> invert colors (FX)</label>
           <button id="fx-shot-btn" title="Save what the canvas shows as a PNG">📸 screenshot</button>
+          <button id="debug-dump-btn" title="Dump the raw framebuffer, engine state and syscall trace as JSON">🐞 dump debug</button>
         </div>
       </div>
       <div id="syscall-panel">
         <details open>
           <summary>Syscall trace</summary>
           <div id="syscall-toolbar">
-            <label id="variant-label">Version
-              <select id="variant-select">
-                <option value="jp">Japanese</option>
-                <option value="en">English (TLWiki)</option>
-              </select>
-            </label>
-            <button id="run-title-btn">Run title script</button>
             <button id="clear-trace-btn">Clear</button>
             <span id="syscall-count">0 events</span>
           </div>

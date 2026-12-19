@@ -10,6 +10,8 @@ My primary goal was for this to exist, as it's very hard for non-tech people to 
 
 The web ui in this project is intended to be used as a dev tool for my human brain-coded version. I know how things go though, I may never get around to that. At least this version will still exist in that case.
 
+I gave this a GPL2 license, as that's what [ai5-sdl2](https://github.com/nunuhara/ai5-sdl2) uses and I assume there's a good reason for that. I'm not a lawyer, and I've never needed to really care about my code licenses anyways as I'm the only user.
+
 Another thing, due to the context size, you can assume all of these docs are very out of date. like, features are added all the time without being reflected in docs. maybe i could fix that with a skill or something but idrc. this is for normies, normies dont look at github.
 
 /human

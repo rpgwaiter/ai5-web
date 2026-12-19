@@ -18,6 +18,7 @@ import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
 const canvas = document.getElementById('game-canvas');
 const gameStatus = document.getElementById('game-status');
 const downloadAllBtn = document.getElementById('download-all');
+const voiceDlBtn = document.getElementById('voice-dl-btn');
 const debugModeBtn = document.getElementById('debug-mode');
 const runTitleBtn = document.getElementById('run-title-btn');
 const clearTraceBtn = document.getElementById('clear-trace-btn');
@@ -39,6 +40,9 @@ const downloader = new GameFileDownloader();
 // BGM/SE playback lives on the main thread (Web Audio); the worker drains
 // the engine's audio events and pushes them here.
 const audioPlayer = new AudioPlayer(callEngine);
+// Voice clips cached from the game zip answer through the provider; null
+// falls back to the dev server's /voice route (see audio.js / downloader.js).
+audioPlayer.voiceProvider = (url) => downloader.voiceClipForUrl(url);
 // Save games persist to IndexedDB (the browser's stand-in for C's on-disk
 // FLAG%02u files); the worker pushes write batches here.
 const saveStore = new SaveStore(callEngine);
@@ -590,11 +594,26 @@ async function loadEngine() {
   downloader.log(`WASM engine loaded in worker (framebuffer: ${framebufferSize} bytes)`);
 }
 
-// Keep the primary "Download all" button in sync with aggregate download state.
+// Keep the primary download button in sync with aggregate download state.
 function updateDownloadButton() {
   const allDone = downloader.allDone();
   downloadAllBtn.disabled = allDone;
   downloadAllBtn.textContent = allDone ? 'All files cached ✓' : 'Download all';
+  // Once everything is cached again, a pending game-files fingerprint (set
+  // when the server's version changed and stale entries were invalidated)
+  // becomes the one the cache matches.
+  if (allDone) downloader.commitVersion();
+  // Voice lines are a separate, optional download: own button, own state.
+  // Hidden until the server offers any clips. Clips also arrive from the
+  // /voice route as they play, so this is a convenience bulk fetch, not a
+  // requirement for voice playback.
+  const voice = downloader.voiceStats();
+  const voiceDone = voice.count > 0 && voice.done >= voice.count;
+  voiceDlBtn.hidden = voice.count === 0;
+  voiceDlBtn.disabled = voice.count === 0 || voiceDone;
+  voiceDlBtn.textContent = voiceDone
+    ? 'Voice lines cached ✓'
+    : `Download voice lines (${downloader.formatSize(voice.size)})`;
 }
 
 wireDebugToggle();
@@ -979,6 +998,7 @@ function wireDisclaimer() {
 async function main() {
   wireDisclaimer();
   downloadAllBtn.addEventListener('click', () => downloader.downloadAll());
+  voiceDlBtn.addEventListener('click', () => downloader.downloadVoice());
   downloader.onUpdate = updateDownloadButton;
   runTitleBtn.addEventListener('click', runTitleScript);
   clearTraceBtn.addEventListener('click', clearTrace);

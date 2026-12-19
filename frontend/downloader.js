@@ -1,15 +1,32 @@
 // YU-NO Web Engine - game file downloader and IndexedDB cache manager.
 //
-// Streams game files from the dev server over WebSocket (frontend/server.js).
-// Downloads are serialized server-side per connection, so binary frames always
-// belong to the file announced by the most recent 'download-start' message.
-// Completed files are cached in IndexedDB (localStorage would cap us at ~5 MB;
-// MUSIC.ARC alone is ~1.7 GB).
+// Game files stream from the dev server over WebSocket (frontend/server.js,
+// Games/YUNO/): downloads are serialized server-side per connection, so
+// binary frames always belong to the file announced by the most recent
+// 'download-start' message. Completed files are cached in IndexedDB
+// (localStorage would cap us at ~5 MB; MUSIC.ARC alone is ~1.7 GB).
 //
-// UI shape: top-level files get their own rows; directories (e.g. VOICE_A with
-// thousands of small files) are summarized as a single aggregate row. The
-// primary interaction is one "Download all" button; per-file buttons only
+// Cache integrity is verified locally: every cached blob stores a SHA-256
+// checksum and getFile() re-checks it on read (entries written before
+// checksums existed are backfilled on first read). Freshness against the
+// server is a separate, cheap check: the server fingerprints its game files
+// (GET /api/game-files-version) and the fingerprint the cache matches lives
+// in localStorage; when it changes, cached files whose size disagrees with
+// the fresh listing are invalidated so "Download all" re-fetches them.
+//
+// UI shape: top-level files get their own rows; directories (e.g. VOICE_A
+// with thousands of small files) are summarized as a single aggregate row.
+// The primary action is the "Download all" button; per-file buttons only
 // appear in debug mode.
+
+// SHA-256 checksums cover cached files up to this size; bigger blobs skip
+// hashing (materialising e.g. MUSIC.ARC would spike memory). The engine's
+// archives and the voice clips are all well under it.
+const HASH_MAX_BYTES = 64 * 1024 * 1024;
+// localStorage key holding the game-files fingerprint the cache matches.
+const VERSION_KEY = 'ai5.gameFilesVersion';
+// Fan-pack voice directories — the opt-in bulk download.
+const VOICE_DIRS = ['VOICE_A', 'VOICE_B', 'VOICE_C'];
 
 const DB_NAME = 'yuno-game-files';
 const DB_VERSION = 1;
@@ -37,10 +54,15 @@ export class GameFileDownloader {
     this.cacheBytes = 0;
     this.reconnectTimer = null;
     this.onUpdate = null;         // called after aggregate progress changes
+
+    // Freshness state: the server's game-files fingerprint we cached
+    // against. Set when the endpoint's fingerprint changes; committed to
+    // localStorage once everything is cached again (commitVersion).
+    this.pendingVersion = null;
   }
 
   async init() {
-    this.openIndexedDB();
+    await this.openIndexedDB();
     this.connect();
   }
 
@@ -108,11 +130,16 @@ export class GameFileDownloader {
     });
   }
 
-  putFile(name, blob) {
-    if (!this.db) return Promise.resolve();
+  // Cache one file: hash it first (skipped for oversized blobs), then write
+  // to IndexedDB. The checksum is re-verified on every getFile().
+  async putFile(name, blob) {
+    if (!this.db) return;
+    const sha256 = blob.size <= HASH_MAX_BYTES
+      ? await this.checksumOfBytes(await blob.arrayBuffer())
+      : null;
     return new Promise((resolve, reject) => {
       const tx = this.db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put({ name, blob, size: blob.size, timestamp: Date.now() });
+      tx.objectStore(STORE).put({ name, blob, size: blob.size, timestamp: Date.now(), sha256 });
       tx.oncomplete = () => {
         this.cached.set(name, blob.size);
         this.cacheCount++;
@@ -122,6 +149,14 @@ export class GameFileDownloader {
       };
       tx.onerror = () => reject(tx.error);
     });
+  }
+
+  // SHA-256 of bytes as hex (webcrypto is available in the page).
+  async checksumOfBytes(bytes) {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    let hex = '';
+    for (const b of new Uint8Array(digest)) hex += b.toString(16).padStart(2, '0');
+    return hex;
   }
 
   // Delete a cached file (the save manager removes shipped saves this way).
@@ -144,7 +179,11 @@ export class GameFileDownloader {
     });
   }
 
-  // Read a cached file back as an ArrayBuffer (used to feed the wasm engine).
+  // Read a cached file back as an ArrayBuffer (used to feed the wasm engine
+  // and the voice provider). Verification is entirely local: the bytes are
+  // re-hashed and compared against the stored checksum; a mismatch drops
+  // the record so the next download re-fetches a clean copy. Entries
+  // written before checksums existed are backfilled on first read.
   getFile(name) {
     if (!this.db) return Promise.resolve(null);
     return new Promise((resolve, reject) => {
@@ -153,22 +192,56 @@ export class GameFileDownloader {
       req.onsuccess = async () => {
         const record = req.result;
         if (!record) { resolve(null); return; }
-        resolve(await record.blob.arrayBuffer());
+        const bytes = await record.blob.arrayBuffer();
+        if (record.size <= HASH_MAX_BYTES) {
+          const sha256 = await this.checksumOfBytes(bytes);
+          if (record.sha256) {
+            if (sha256 !== record.sha256) {
+              this.log(`Checksum mismatch for ${name} — dropping corrupt cache entry`);
+              this.deleteFile(name);
+              resolve(null);
+              return;
+            }
+          } else {
+            this.backfillChecksum(name, sha256);
+          }
+        }
+        resolve(bytes);
       };
       req.onerror = () => reject(req.error);
     });
   }
 
+  // Store a checksum on a record that predates checksums (fire and forget).
+  backfillChecksum(name, sha256) {
+    const tx = this.db.transaction(STORE, 'readwrite');
+    const req = tx.objectStore(STORE).get(name);
+    req.onsuccess = () => {
+      const record = req.result;
+      if (record && !record.sha256) {
+        record.sha256 = sha256;
+        tx.objectStore(STORE).put(record);
+      }
+    };
+  }
+
   // Batched writes: directory members arrive thousands at a time; one
-  // transaction per batch keeps IndexedDB from thrashing.
+  // transaction per batch keeps IndexedDB from thrashing. Checksums are
+  // computed in parallel so a batch of small clips doesn't serialize the
+  // hashing.
   async flushPendingPuts() {
     if (this.pendingPuts.length === 0 || !this.db) return;
     const batch = this.pendingPuts.splice(0, this.pendingPuts.length);
+    const sums = await Promise.all(
+      batch.map(async ({ blob }) =>
+        blob.size <= HASH_MAX_BYTES ? this.checksumOfBytes(await blob.arrayBuffer()) : null)
+    );
     return new Promise((resolve, reject) => {
       const tx = this.db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
-      for (const { name, blob } of batch) {
-        store.put({ name, blob, size: blob.size, timestamp: Date.now() });
+      for (let i = 0; i < batch.length; i++) {
+        const { name, blob } = batch[i];
+        store.put({ name, blob, size: blob.size, timestamp: Date.now(), sha256: sums[i] });
         this.cached.set(name, blob.size);
         this.cacheCount++;
         this.cacheBytes += blob.size;
@@ -236,6 +309,9 @@ export class GameFileDownloader {
         }
         this.renderFileList();
         this.renderOverall();
+        // Freshness check against the server's game-files fingerprint
+        // (async; invalidates stale cache entries when it changed).
+        this.checkGameFilesVersion().catch((err) => this.log(`version check failed: ${err}`));
         break;
 
       case 'download-start':
@@ -383,6 +459,127 @@ export class GameFileDownloader {
     return this.files.length + this.dirs.length > 0 && filesDone && dirsDone;
   }
 
+  // Per-file button (debug mode): ask the server to stream one file.
+  downloadOne(name) {
+    this.send({ type: 'download', name });
+  }
+
+  // Per-directory button (debug mode): stream every entry under the prefix.
+  downloadDirOne(dir) {
+    this.send({ type: 'download-dir', name: dir });
+  }
+
+  // ---------------------------------------------------------------- voice lines
+
+  // Fan-pack voice clips (VOICE_A/B/C) are opt-in: they are bulk-downloaded
+  // only when the user asks for them. Without any of it, audio.js simply
+  // plays clips from the dev server's /voice route as they come up.
+
+  // Bulk download: queue the three voice directories from the server.
+  downloadVoice() {
+    let queued = 0;
+    for (const dir of VOICE_DIRS) {
+      if (!this.dirs.some((d) => d.name === dir)) continue;
+      this.downloadDirOne(dir);
+      queued++;
+    }
+    this.log(`Queued ${queued} voice director(ies) for download`);
+  }
+
+  // Clip bytes for audio.js: a cached clip wins; otherwise null and
+  // audio.js falls back to the dev server's /voice route.
+  async voiceClipForUrl(url) {
+    const name = url.replace(/^\/voice\//, '');
+    if (!name || !VOICE_DIRS.some((d) => name.startsWith(`${d}/`))) return null;
+    if (this.cached.has(name)) return this.getFile(name);
+    return null;
+  }
+
+  // Voice cache stats for the button label: clips offered, total size,
+  // and how many are already cached.
+  voiceStats() {
+    let count = 0;
+    let size = 0;
+    let done = 0;
+    for (const dir of this.dirs) {
+      if (!VOICE_DIRS.includes(dir.name)) continue;
+      count += dir.count;
+      size += dir.size;
+      if (this.dirDone.has(dir.name) || (this.cachedDirCounts.get(dir.name) || 0) >= dir.count) done++;
+    }
+    return { count, size, done };
+  }
+
+  // ---------------------------------------------------------------- freshness
+
+  // The dev server fingerprints its game files (GET /api/game-files-version:
+  // a hash of every path/size/mtime). The fingerprint the current cache
+  // matches lives in localStorage. When the server's fingerprint changes,
+  // cached top-level files whose size disagrees with the fresh listing are
+  // invalidated (and orphans — cached files the server no longer has — are
+  // dropped) so "Download all" re-fetches them; directories only get a log
+  // hint, since re-downloading a changed voice dir streams thousands of
+  // clips and the user should decide that. Blob integrity itself is checked
+  // locally on every read (getFile), so this covers only "the server
+  // changed".
+  async checkGameFilesVersion() {
+    let version;
+    try {
+      const res = await fetch('/api/game-files-version');
+      if (!res.ok) return;
+      version = (await res.json()).version;
+    } catch {
+      return; // no endpoint (older server) or unreachable: skip silently
+    }
+    if (!version) return;
+    const stored = localStorage.getItem(VERSION_KEY);
+    if (stored === null) {
+      localStorage.setItem(VERSION_KEY, version);
+      this.log('Game-files version baseline recorded');
+      return;
+    }
+    if (stored === version) return; // server unchanged: cache stays valid
+    this.pendingVersion = version;
+    this.log(`Game-files version changed (${stored.slice(0, 12)}… -> ${version.slice(0, 12)}…)`);
+    const listing = new Set(this.files.map((f) => f.name));
+    const stale = [];
+    const orphans = [];
+    for (const file of this.files) {
+      const cachedSize = this.cached.get(file.name);
+      if (cachedSize !== undefined && cachedSize !== file.size) stale.push(file.name);
+    }
+    for (const name of this.cached.keys()) {
+      if (!name.includes('/') && !listing.has(name)) orphans.push(name);
+    }
+    let dropped = 0;
+    for (const name of [...stale, ...orphans]) {
+      if (await this.deleteFile(name)) dropped++;
+    }
+    if (stale.length) this.log(`Invalidated ${stale.length} stale cache entr(ies): ${stale.join(', ')}`);
+    if (orphans.length) this.log(`Dropped ${orphans.length} cache entr(ies) no longer on the server`);
+    const dirHints = [];
+    for (const d of this.dirs) {
+      const cachedCount = this.cachedDirCounts.get(d.name) || 0;
+      if (cachedCount !== d.count) dirHints.push(`${d.name}/ ${cachedCount}/${d.count}`);
+    }
+    if (dirHints.length) this.log(`Directories differ from cache: ${dirHints.join(', ')} — re-download to refresh`);
+    if (dropped > 0) {
+      this.setStatus(`Game files changed on the server — ${dropped} cache entr${dropped === 1 ? 'y' : 'ies'} invalidated; Download all to refresh`);
+      this.renderFileList();
+    }
+    if (this.onUpdate) this.onUpdate();
+  }
+
+  // Record the fingerprint the cache now matches. Called once everything
+  // is cached again (main.js polls allDone() from the button-state
+  // refresh); idempotent.
+  commitVersion() {
+    if (!this.pendingVersion) return;
+    localStorage.setItem(VERSION_KEY, this.pendingVersion);
+    this.log(`Game-files version updated to ${this.pendingVersion.slice(0, 12)}…`);
+    this.pendingVersion = null;
+  }
+
   // ---------------------------------------------------------------- UI
 
   setStatus(text) {
@@ -456,7 +653,14 @@ export class GameFileDownloader {
       const btn = document.createElement('button');
       btn.textContent = 'download';
       btn.className = 'download-btn debug-btn';
-      btn.addEventListener('click', () => this.send({ type: 'download', name: file.name }));
+      btn.addEventListener('click', () => this.downloadOne(file.name));
+
+      // A warm cache shows its state immediately (badge + button label).
+      if (this.cached.has(file.name)) {
+        badge.textContent = 'cached ✓';
+        btn.textContent = 'redownload';
+        btn.classList.add('cached');
+      }
 
       row.append(nameEl, sizeEl, barWrap, badge, btn);
       listEl.appendChild(row);
@@ -491,7 +695,7 @@ export class GameFileDownloader {
       const btn = document.createElement('button');
       btn.textContent = 'download';
       btn.className = 'download-btn debug-btn';
-      btn.addEventListener('click', () => this.send({ type: 'download-dir', name: dir.name }));
+      btn.addEventListener('click', () => this.downloadDirOne(dir.name));
 
       row.append(nameEl, sizeEl, barWrap, badge, btn);
       listEl.appendChild(row);

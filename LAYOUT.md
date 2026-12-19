@@ -135,7 +135,8 @@ missing, the submodule isn't initialised.
   server on **8082**. Both bind all interfaces by default, so the dev server is
   reachable from other devices on the LAN (e.g. `http://<lan-ip>:8081`) and via
   Tailscale. The client builds its WS URL from `location.hostname`, so it follows
-  whichever address the page was loaded from.
+  whichever address the page was loaded from. It also serves
+  `GET /api/game-files-version` (see below).
 - WS protocol (JSON control frames + raw binary frames on one socket):
   `{type:'list'}` → `{type:'list', files:[{name,size}], dirs:[{name,count,size}]}`;
   `{type:'download', name}` → `download-start` + binary chunks + `progress`* +
@@ -146,14 +147,35 @@ missing, the submodule isn't initialised.
   below the low-water mark. The `ws` library does **not** emit `drain` on the
   WebSocket object for the send direction (only on its internal Receiver); an
   event-based pause/resume deadlocks once a file exceeds the high-water mark.
-- `frontend/downloader.js`: client side. Caches completed files in IndexedDB
-  (`yuno-game-files` store); a startup cache scan skips re-downloads. Top-level
-  files get UI rows; the ~31k voice/SFX files are summarized as per-directory
-  aggregate rows (batched IDB writes, 1000/transaction).
-- Primary UI action is the single **Download all** button; per-file download
-  buttons are hidden behind a debug-mode checkbox.
+- `frontend/downloader.js`: client side. Completed files are cached in
+  IndexedDB (`yuno-game-files` store); a startup cache scan skips re-downloads.
+  Top-level files get UI rows; the ~31k voice/SFX files are summarized as
+  per-directory aggregate rows (batched IDB writes, 1000/transaction).
+  - **Integrity (entirely local)**: every cached blob stores a SHA-256
+    checksum (files over 64 MB skip hashing — materialising MUSIC.ARC would
+    spike memory); `getFile()` re-hashes on every read and drops the record
+    on mismatch, so corruption is caught where the bytes are used, with no
+    network involved. Records written before checksums existed are backfilled
+    on first read.
+  - **Freshness (server)**: `GET /api/game-files-version` returns a SHA-256
+    fingerprint of every game file's path/size/mtime (never contents),
+    memoized 5s server-side. On each file list the client compares it with
+    the fingerprint stored in localStorage; when it changed, cached
+    top-level files whose size disagrees with the fresh listing are
+    invalidated (and orphans dropped) so "Download all" re-fetches them.
+    Directory mismatches only get a log hint — re-downloading a changed voice
+    dir streams thousands of clips, so the user decides. The new fingerprint
+    is committed once everything is cached again (`commitVersion`, called
+    from the button-state refresh).
+  - Voice clips (VOICE_A/B/C) are opt-in: a separate Downloads-panel button
+    bulk-downloads them; `audio.js`'s `voiceProvider` prefers cached clips
+    and falls back to the dev server's `/voice` route otherwise.
+- Primary UI action is the **Download all** button; **Download voice lines**
+  is the optional voice bulk fetch; per-file download buttons are hidden
+  behind a debug-mode checkbox.
 - `nix run .#dev-server` starts it; the flake app injects nodejs+git onto PATH
   because flake apps run in an isolated environment.
 - Game files: `Games/YUNO/` (git-ignored) = 104 top-level files (~1.7 GB,
   dominated by MUSIC.ARC) + `SFX/`, `VOICE_A/`, `VOICE_B/`, `VOICE_C/`
-  (~30.8k ogg files, ~674 MB total).
+  (~30.8k ogg files, ~674 MB total). `msgothic.ttc` is served from
+  `Games/YUNO/` when present; the page falls back to bundled fonts otherwise.

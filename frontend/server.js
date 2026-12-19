@@ -1,5 +1,5 @@
 // YU-NO Web Engine dev server
-// - HTTP (8081): static frontend + wasm output
+// - HTTP (8081): static frontend + wasm output + game-files version API
 // - WebSocket (8082): game file listing and binary streaming from Games/YUNO/
 //
 // Protocol (client -> server, JSON text frames):
@@ -19,6 +19,7 @@ import express from 'express';
 import { WebSocketServer } from 'ws';
 import { createReadStream, existsSync } from 'fs';
 import { readdir, stat } from 'fs/promises';
+import { createHash } from 'crypto';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve, sep } from 'path';
 
@@ -63,6 +64,48 @@ app.get('/voice/:dir/:file', (req, res) => {
   const p = join(GAMES_DIR, dir, file);
   if (existsSync(p)) res.sendFile(p);
   else res.status(404).end();
+});
+
+// Game-files version: a fingerprint of everything the WebSocket server can
+// hand out (relative paths, sizes, mtimes — never file contents), so the
+// client knows when its IndexedDB cache should be re-checked against the
+// server. The walk touches tens of thousands of files, so results are
+// memoized briefly.
+const VERSION_MEMO_MS = 5000;
+let versionMemo = { at: 0, value: null };
+
+async function gameFilesVersion() {
+  if (versionMemo.value !== null && Date.now() - versionMemo.at < VERSION_MEMO_MS) {
+    return versionMemo.value;
+  }
+  if (!existsSync(GAMES_DIR)) return null;
+  const lines = [];
+  async function walk(dirPath, prefix) {
+    const entries = await readdir(dirPath, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const p = join(dirPath, entry.name);
+      if (entry.isFile()) {
+        const s = await stat(p);
+        lines.push(`${prefix}${entry.name}\t${s.size}\t${Math.round(s.mtimeMs)}`);
+      } else if (entry.isDirectory()) {
+        await walk(p, `${prefix}${entry.name}/`);
+      }
+    }
+  }
+  await walk(GAMES_DIR, '');
+  versionMemo = { at: Date.now(), value: createHash('sha256').update(lines.join('\n')).digest('hex') };
+  return versionMemo.value;
+}
+
+app.get('/api/game-files-version', async (_req, res) => {
+  try {
+    const version = await gameFilesVersion();
+    if (version === null) return res.status(404).json({ error: 'game files directory missing' });
+    res.json({ version });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.listen(PORT, () => {

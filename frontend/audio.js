@@ -30,6 +30,10 @@ export class AudioPlayer {
     this.sources = [];        // per-channel AudioBufferSourceNode (null idle)
     this.generations = new Array(6).fill(0); // play generations, cancels stale fetches
     this.cache = new Map();   // url -> AudioBuffer
+    // Optional host hook: (url) => clip bytes or null. Voice clips cached
+    // in the game-file store answer through it; null falls back to the
+    // dev-server /voice route below.
+    this.voiceProvider = null;
   }
 
   handleEvents(events) {
@@ -99,13 +103,25 @@ export class AudioPlayer {
   async loadAndStart(ch, url, gen, loop) {
     let buf = this.cache.get(url);
     if (!buf) {
-      const res = await fetch(url);
-      if (!res.ok) {
-        // The engine still thinks the track is playing (docs §7 divergence).
-        console.warn(`[audio] fetch ${url} failed: ${res.status}`);
-        return;
+      // Voice clips may come from the game-file cache instead of the
+      // server; the host sets voiceProvider for that (see downloader.js).
+      let bytes = null;
+      if (this.voiceProvider) {
+        try {
+          bytes = await this.voiceProvider(url);
+        } catch (err) {
+          console.warn(`[audio] voice provider failed for ${url}: ${err}`);
+        }
       }
-      const bytes = await res.arrayBuffer();
+      if (!bytes) {
+        const res = await fetch(url);
+        if (!res.ok) {
+          // The engine still thinks the track is playing (docs §7 divergence).
+          console.warn(`[audio] fetch ${url} failed: ${res.status}`);
+          return;
+        }
+        bytes = await res.arrayBuffer();
+      }
       buf = await this.ctx.decodeAudioData(bytes);
       this.cacheSet(url, buf);
     }

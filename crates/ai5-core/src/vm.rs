@@ -381,10 +381,10 @@ pub struct Vm {
     /// asks for voice and the exe's voice bit is initialised clear with no
     /// setter, so playback is host-gated and off by default.
     pub voice_enabled: bool,
-    /// Placeholder voice trigger: one clip per drawn text line. The pack
-    /// author's real mapping is not in any shipped file (docs/voice-lines.md),
-    /// so this counts lines until a mapping replaces it.
-    voice_line: u32,
+    /// `prepared_voice`/`have_prepared_voice` (aishimai.c:518): System.Voice
+    /// case 3 stages a clip name that case 4 plays when the dialogue advances.
+    prepared_voice: String,
+    have_prepared_voice: bool,
     ip: Pointer,
     stack: Vec<u32>,
     scope: u32,
@@ -503,7 +503,8 @@ impl Vm {
             anim: AnimEngine::new(),
             audio: AudioState::new(),
             voice_enabled: false,
-            voice_line: 0,
+            prepared_voice: String::new(),
+            have_prepared_voice: false,
             ip: Pointer::default(),
             stack: Vec::with_capacity(VM_STACK_SIZE),
             scope: 0,
@@ -674,18 +675,51 @@ impl Vm {
         }
     }
 
-    /// Fan-pack voice trigger (docs/voice-lines.md Q4): the stock exe never
-    /// fires voice, so the overlay supplies the trigger — one clip per drawn
-    /// text line, English build only (the pack targets AI5ENG.EXE). The clip
-    /// numbering is a PLACEHOLDER (`VOICE_B/####`); the author's real mapping
-    /// is not in any shipped file, so swap this scheme when one arrives.
-    fn voice_tick(&mut self) {
-        if !self.voice_enabled || !self.yuno_eng {
-            return;
+    /// Ported from `ai_shimai_voice` in `external/ai5-sdl2/src/aishimai.c`.
+    /// Stock `mes_sys_classics` leaves SYS 6 NULL, but the fan voice patch's
+    /// MES scripts call `System.Voice` with the clip name, so this is the real
+    /// trigger. Gated by the overlay flag; case 3/4 stage a name for case 4 to
+    /// play when the dialogue advances. `params[2] != 0` selects voicesub
+    /// variants, which we don't carry, so they fall through to the main cases.
+    fn voice_sys(&mut self, p: &ParamList) -> R<&'static str> {
+        if !self.voice_enabled {
+            return Ok("voice disabled");
         }
-        let name = format!("VOICE_B/{:04}", self.voice_line);
-        self.voice_line += 1;
-        self.voice_play(&name, 0);
+        match self.expr_param(p, 0)? {
+            0 => {
+                let name = self.str_param(p, 1)?;
+                self.voice_play(&name, 0);
+                Ok("OK (voice play)")
+            }
+            1 => {
+                self.voice_stop(0);
+                Ok("OK (voice stop)")
+            }
+            3 => {
+                let name = self.str_param(p, 1)?;
+                self.prepared_voice = name;
+                self.have_prepared_voice = true;
+                Ok("OK (voice prepared)")
+            }
+            4 => {
+                if self.have_prepared_voice {
+                    let name = std::mem::take(&mut self.prepared_voice);
+                    self.have_prepared_voice = false;
+                    self.voice_play(&name, 0);
+                    self.mem.set_var32(18, 1).ok_or_else(oob_err)?;
+                    Ok("OK (voice play prepared)")
+                } else {
+                    self.mem.set_var32(18, 0).ok_or_else(oob_err)?;
+                    Ok("OK (no prepared voice)")
+                }
+            }
+            5 => {
+                let playing = self.audio.is_playing(CH_VOICE0, (self.now_ms)());
+                self.mem.set_var32(18, playing as u32).ok_or_else(oob_err)?;
+                Ok("OK (voice is_playing)")
+            }
+            f => err(format!("System.voice.function[{}] not implemented", f)),
+        }
     }
 
     /// Take (and clear) the pending save-file writes for the host:
@@ -1726,8 +1760,6 @@ impl Vm {
     /// surface. The cursor math is exact, so the text layout matches the
     /// original.
     fn draw_text(&mut self, text: &[u8]) -> R<()> {
-        // Fan-pack voice overlay: one clip per drawn line (docs/voice-lines.md).
-        self.voice_tick();
         // `yuno_draw_text` (yuno.c): the English build draws through
         // `yuno_eng_draw_text` instead.
         if self.yuno_eng {
@@ -2287,6 +2319,10 @@ impl Vm {
                 13 => self.savedata_set_mes_name(p),
                 f => err(format!("System.savedata.function[{}] not implemented", f)),
             },
+            // Fan voice patch / ai5-sdl2 `ai_shimai_voice` (aishimai.c:521):
+            // the stock classics table has no slot 6, but the voice patch's
+            // MES scripts call System.Voice with the clip name.
+            YunoSys::Voice => self.voice_sys(p),
             // C `classics_audio` (`src/classics.c`). Volume is the game's
             // 0-31 scale; fades run on the mixer channel and `audio_vol`
             // tracks the game volume per channel. Sync fades wait for the
@@ -4343,9 +4379,9 @@ mod tests {
 
     #[test]
     fn unknown_sys_number_stops_run() {
-        // SYS 6 is a NULL slot.
-        let (_, e) = run(vec![0x0d, 0x06, 0xff, 0x00, 0x00]).unwrap_err();
-        assert_eq!(e.message, "System.function[6] not implemented");
+        // SYS 16 is a NULL slot (SYS 6 is now System.Voice, see voice_sys test).
+        let (_, e) = run(vec![0x0d, 0x10, 0xff, 0x00, 0x00]).unwrap_err();
+        assert_eq!(e.message, "System.function[16] not implemented");
     }
 
     #[test]
@@ -5371,32 +5407,32 @@ mod tests {
     }
 
     #[test]
-    fn voice_tick_plays_placeholder_clips_per_line() {
-        // docs/voice-lines.md Q4: the stock exe never fires voice, so the
-        // overlay triggers one clip per drawn line (English build only).
+    fn voice_sys_play_prepare_and_gate() {
+        // docs/voice-lines.md: the fan voice patch's MES scripts call
+        // System.Voice (SYS 6); stock classics leaves it NULL. Ported from
+        // ai_shimai_voice (aishimai.c:521).
         let mut vm = vm_with(&[]);
-        vm.fonts
-            .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
-            .expect("font parses");
-        assert!(vm.fonts.set_size(16, false));
-        vm.yuno_eng = true;
         vm.voice_enabled = true;
-        vm.draw_text(b"Hello").unwrap();
-        vm.draw_text(b"World").unwrap();
+        let play = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Str(b"VOICE_B/0001".to_vec())],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Voice, &play).unwrap(), "OK (voice play)");
         let evs = vm.take_audio_events();
-        assert_eq!(evs.len(), 2);
         assert_eq!(evs[0].channel, crate::audio::CH_VOICE0);
-        assert_eq!(evs[0].name, "VOICE_B/0000");
-        assert_eq!(evs[1].name, "VOICE_B/0001");
-        // Japanese build never triggers (the pack targets AI5ENG.EXE).
-        let mut jp = vm_with(&[]);
-        jp.fonts
-            .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
-            .expect("font parses");
-        assert!(jp.fonts.set_size(16, false));
-        jp.voice_enabled = true;
-        jp.draw_text(b"Hello").unwrap();
-        assert!(jp.take_audio_events().is_empty());
+        assert_eq!(evs[0].name, "VOICE_B/0001");
+        // case 3 stages a name; case 4 plays it and sets var32[18].
+        let prep = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Str(b"VOICE_A/0002".to_vec())],
+        };
+        assert_eq!(vm.run_sys(YunoSys::Voice, &prep).unwrap(), "OK (voice prepared)");
+        let go = ParamList { params: vec![VmParam::Expr(4)] };
+        assert_eq!(vm.run_sys(YunoSys::Voice, &go).unwrap(), "OK (voice play prepared)");
+        assert_eq!(vm.take_audio_events()[0].name, "VOICE_A/0002");
+        assert_eq!(vm.mem.var32(18), Some(1));
+        // Disabled gate: no event, no error (mirrors the flag-off early return).
+        let mut off = vm_with(&[]);
+        assert_eq!(off.run_sys(YunoSys::Voice, &play).unwrap(), "voice disabled");
+        assert!(off.take_audio_events().is_empty());
     }
 
     #[test]

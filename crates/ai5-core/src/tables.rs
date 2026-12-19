@@ -121,7 +121,9 @@ impl YunoUtil {
 
 /// YU-NO system call table entry, indexed by the SYS number.
 ///
-/// Empty and NULL slots (6, 16, 17, 19, 20) have no variant.
+/// Empty and NULL slots (16, 17, 19, 20) have no variant. Slot 6 is absent in
+/// stock `mes_sys_classics` but is `System.Voice` in the fan voice patch /
+/// ai5-sdl2 (`aishimai.c` `[6] = ai_shimai_voice`), so it gets a variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YunoSys {
     SetFontSize,
@@ -130,6 +132,7 @@ pub enum YunoSys {
     Anim,
     Savedata,
     Audio,
+    Voice,
     File,
     LoadImage,
     Palette,
@@ -155,6 +158,7 @@ impl YunoSys {
             3 => YunoSys::Anim,
             4 => YunoSys::Savedata,
             5 => YunoSys::Audio,
+            6 => YunoSys::Voice,
             7 => YunoSys::File,
             8 => YunoSys::LoadImage,
             9 => YunoSys::Palette,
@@ -181,6 +185,9 @@ impl YunoSys {
             YunoSys::Anim => "yuno_anim",
             YunoSys::Savedata => "yuno_savedata",
             YunoSys::Audio => "classics_audio",
+            // Not in stock yuno.c; the voice patch / ai5-sdl2 aishimai.c fills
+            // slot 6 (`ai_shimai_voice`, libai5 `sys_voice`).
+            YunoSys::Voice => "ai_shimai_voice",
             YunoSys::File => "sys_file",
             YunoSys::LoadImage => "yuno_load_image",
             YunoSys::Palette => "classics_palette",

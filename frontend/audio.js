@@ -68,15 +68,21 @@ export class AudioPlayer {
   // Fan-pack clips live as lowercase `####.ogg` under uppercase VOICE_*
   // dirs; the engine emits "VOICE_X/NNNN" and the route fixes the case.
   voiceUrl(name) {
-    const slash = name.lastIndexOf('/');
+    // The voice patch's names may use `\` separators and a `.wav` extension;
+    // ai5-sdl2 converts `\` to `/` and swaps `.wav` -> `.ogg` (asset.c:146),
+    // matching oggjack.dll's hook. Splice, don't append.
+    const norm = name.replace(/\\/g, '/');
+    const slash = norm.lastIndexOf('/');
     if (slash < 0) {
       console.warn(`[audio] voice name ${name} has no VOICE_* directory`);
       return null;
     }
-    const dir = name.slice(0, slash).toUpperCase();
-    let file = name.slice(slash + 1);
-    if (!file.toLowerCase().endsWith('.ogg')) file += '.ogg';
-    return `/voice/${dir}/${file.toLowerCase()}`;
+    const dir = norm.slice(0, slash).toUpperCase();
+    let file = norm.slice(slash + 1).toLowerCase();
+    const dot = file.lastIndexOf('.');
+    if (dot >= 0) file = file.slice(0, dot) + '.ogg';
+    else file += '.ogg';
+    return `/voice/${dir}/${file}`;
   }
 
   play(ev) {

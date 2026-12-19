@@ -30,6 +30,8 @@ const __dirname = dirname(__filename);
 const GAMES_DIR = process.env.YUNO_GAME_DIR ?? join(__dirname, '..', 'Games', 'YUNO');
 const WASM_DIR = process.env.WASM_DIR ?? join(__dirname, '..', 'wasm');
 const AUDIO_DIR = process.env.AUDIO_DIR ?? join(__dirname, '..', 'audio');
+// YU-NO VGM rips for the on-page OPNA player test tool (vgm/, git-ignored).
+const VGM_DIR = process.env.VGM_DIR ?? join(__dirname, '..', 'vgm');
 const PORT = Number(process.env.PORT ?? 8081);
 const WS_PORT = Number(process.env.WS_PORT ?? 8082);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -68,6 +70,20 @@ app.get('/voice/:dir/:file', (req, res) => {
   const p = join(GAMES_DIR, dir, file);
   if (existsSync(p)) res.sendFile(p);
   else res.status(404).end();
+});
+
+// VGM rips for the page's OPNA player test tool (frontend/vgm-player.js):
+// static track files plus a name listing for the track dropdown.
+app.use('/vgm', express.static(VGM_DIR));
+app.get('/api/vgm-list', async (_req, res) => {
+  let files = [];
+  try {
+    files = (await readdir(VGM_DIR)).filter((f) => f.endsWith('.vgm') || f.endsWith('.vgz')).sort();
+  } catch {
+    // Directory missing (fresh checkout): empty list; the page falls back
+    // to its local file picker.
+  }
+  res.json({ files });
 });
 
 // Game-files version: a fingerprint of everything the WebSocket server can

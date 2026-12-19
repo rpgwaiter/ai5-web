@@ -14,6 +14,8 @@
 // track length goes back to the engine (`audio_set_duration`) so one-shot
 // SE playback can end — C's mixer knows that on its own.
 
+import { OpnaEngine } from './opna.js';
+
 // Channel -> extraction directory (`include/audio.h`: BGM, SE0-2, VOICE0-1).
 // Voice channels (4/5) play fan-pack clips instead; see `voiceUrl`.
 const CHANNEL_DIRS = ['music', 'effects', 'effects', 'effects'];
@@ -34,6 +36,28 @@ export class AudioPlayer {
     // in the game-file store answer through it; null falls back to the
     // dev-server /voice route below.
     this.voiceProvider = null;
+    // Sound engine: 'wav' (default, track files via Web Audio) or 'opna'
+    // (YM2608 chip emulation via the wasm OpnaChip; see opna.js). The
+    // selector in the UI persists the choice and calls setEngine.
+    this.engine = 'wav';
+    this.opna = null;        // OpnaEngine instance, created on first use
+  }
+
+  // Switch the sound engine. 'opna' stops any WAV sources and starts the
+  // chip pump; 'wav' stops the pump and resumes track playback.
+  setEngine(engine) {
+    this.engine = engine;
+    if (engine === 'opna') {
+      // The pump needs a running AudioContext; creating/resuming it here is
+      // the user gesture (the selector click) that satisfies autoplay policy.
+      if (!this.ctx) this.ctx = new AudioContext();
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      for (let ch = 0; ch < 6; ch++) this.stopSource(ch);
+      if (!this.opna) this.opna = new OpnaEngine();
+      this.opna.start(this.ctx);
+    } else if (this.opna) {
+      this.opna.stop();
+    }
   }
 
   handleEvents(events) {
@@ -90,6 +114,10 @@ export class AudioPlayer {
   }
 
   play(ev) {
+    // OPNA mode: the engine emits Windows-version track names, which have no
+    // OPNA equivalent until the PC-98 music data is extracted (opna.js). The
+    // chip pump renders instead, so track playback is skipped here.
+    if (this.engine === 'opna') return;
     const url = this.urlFor(ev);
     if (!url) return;
     const ch = ev.channel;

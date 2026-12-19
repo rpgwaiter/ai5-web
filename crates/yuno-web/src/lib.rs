@@ -656,9 +656,143 @@ fn framebuffer_bytes() -> Vec<u8> {
     })
 }
 
+/// The OPNA (Yamaha YM2608) sound chip, exposed to the frontend for the
+/// PC-98 sound-engine path. The emulator itself lives in `crates/opna`
+/// (ported from ymfm); this is a thin wasm-bindgen wrapper so the page can
+/// drive the chip and pull rendered samples.
+///
+/// Register writes follow the YM2608 bus: `write(addr, data)` where `addr`
+/// is the address-port offset — `0`/`2` select the lower/upper address port
+/// and `1`/`3` the lower/upper data port. A sound driver writes the address
+/// port first, then the data port, per chip datasheet.
+#[wasm_bindgen]
+pub struct OpnaChip {
+    chip: opna::Opna,
+}
+
+#[wasm_bindgen]
+impl OpnaChip {
+    /// A freshly-reset chip (FM registers cleared except channel output
+    /// enables, ADPCM idle, SSG silent).
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> OpnaChip {
+        OpnaChip { chip: opna::Opna::new() }
+    }
+
+    /// Reset the chip to power-on state, discarding any register writes and
+    /// scheduled ADPCM playback.
+    pub fn reset(&mut self) {
+        self.chip.reset();
+    }
+
+    /// Write one byte. `addr` is the YM2608 address-port offset (0-3);
+    /// `data` is the byte. Drivers write address port then data port.
+    pub fn write(&mut self, addr: u32, data: u8) {
+        self.chip.write(addr, data);
+    }
+
+    /// Load the chip's ADPCM/percussion sample ROM (up to 64 KB). The chip
+    /// reads percussion one-shots and ADPCM data from this window.
+    pub fn set_sample_memory(&mut self, data: &[u8]) {
+        let mem = self.chip.sample_memory_mut();
+        let n = data.len().min(mem.len());
+        mem[..n].copy_from_slice(&data[..n]);
+    }
+
+    /// Render `frames` stereo frames and return them interleaved L/R as a
+    /// flat list of i16 (length `frames * 2`). Sample rate is the chip's
+    /// configured output rate (master clock / prescale, see `crates/opna`).
+    pub fn generate(&mut self, frames: usize) -> Vec<i16> {
+        let mut buf = vec![0i16; frames.saturating_mul(2)];
+        self.chip.generate(&mut buf, frames as u32);
+        buf
+    }
+}
+
+/// A VGM file played back through the OPNA chip, exposed for the on-page
+/// VGM player test tool (`frontend/vgm-player.js`). Wraps
+/// `opna::vgm::VgmPlayer` — the sample-accurate YM2608 register-write log
+/// reader — so the page can fetch a .vgm/.vgz from the dev server, gunzip
+/// it in JS, and pump generated frames into Web Audio.
+///
+/// Timing: `generate()` emits at the recording's header `rate` (normally
+/// 44 100; `rate()` reports it) and the chip engine resamples internally
+/// to its native rate, so pitch stays correct (see `crates/opna/src/vgm.rs`).
+/// The page resamples to its AudioContext rate. Tracks with a loop offset
+/// rewind at the end of their data and play forever; tracks without one
+/// finish and `done()` turns true.
+#[wasm_bindgen]
+pub struct VgmPlayerWasm {
+    player: Option<opna::vgm::VgmPlayer>,
+    rate: u32,
+    total_samples: u32,
+    finished: bool,
+}
+
+#[wasm_bindgen]
+impl VgmPlayerWasm {
+    /// An empty player; `load()` a raw .vgm before generating. (Gzip is the
+    /// page's job — `DecompressionStream` unwraps .vgz before this.)
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> VgmPlayerWasm {
+        VgmPlayerWasm { player: None, rate: 0, total_samples: 0, finished: false }
+    }
+
+    /// Parse and load a raw .vgm. Throws the parser's error text when the
+    /// bytes are not a playable VGM.
+    pub fn load(&mut self, data: &[u8]) -> Result<(), String> {
+        let header = opna::vgm::VgmHeader::parse(data).map_err(|e| format!("{e:?}"))?;
+        let player = opna::vgm::VgmPlayer::new(data.to_vec()).map_err(|e| format!("{e:?}"))?;
+        self.player = Some(player);
+        self.rate = header.rate;
+        self.total_samples = header.total_samples;
+        self.finished = false;
+        Ok(())
+    }
+
+    /// Playback rate in Hz (header `rate`, normalized 0 -> 44 100 by the
+    /// parser). `generate()` emits samples at this rate.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Total samples declared by the header (0 when the rip omits it) —
+    /// the track length at `rate()`. Looping tracks exceed it.
+    pub fn total_samples(&self) -> u32 {
+        self.total_samples
+    }
+
+    /// True once the command stream has run out: the player hit its end
+    /// marker (0x66 without a loop) or `generate()` produced nothing more
+    /// (data block ended without one). Looping tracks rewind instead and
+    /// never finish.
+    pub fn done(&self) -> bool {
+        self.finished
+    }
+
+    /// Render `frames` stereo frames (interleaved i16 L/R), applying the
+    /// VGM's register writes and waits in order. Returns only the frames
+    /// actually produced (`produced * 2` values), so the caller can tell
+    /// when the stream ran out. With nothing loaded, returns silence.
+    pub fn generate(&mut self, frames: usize) -> Vec<i16> {
+        match self.player.as_mut() {
+            None => vec![0i16; frames.saturating_mul(2)],
+            Some(player) => {
+                let mut buf = vec![0i16; frames.saturating_mul(2)];
+                let produced = player.generate(&mut buf, frames as u32);
+                if produced == 0 || player.done() {
+                    self.finished = true;
+                }
+                buf.truncate(produced as usize * 2);
+                buf
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::base64_encode;
+    use super::{base64_encode, VgmPlayerWasm};
 
     #[test]
     fn base64_encodes_known_vectors() {
@@ -670,5 +804,40 @@ mod tests {
         assert_eq!(base64_encode(b"foobarbaz"), "Zm9vYmFyYmF6");
         // Binary bytes, including the high range.
         assert_eq!(base64_encode(&[0x00, 0xff, 0x80]), "AP+A");
+    }
+
+    #[test]
+    fn vgm_player_wasm_loads_and_tracks_stream() {
+        // Minimal VGM 1.71: rate 44 100, one "wait 16 samples" then end of
+        // data (no loop). Mirrors the build_vgm helper in opna's tests.
+        let mut v = vec![0u8; 0x100];
+        v[0..4].copy_from_slice(b"Vgm ");
+        v[0x08..0x0c].copy_from_slice(&0x0000_0171u32.to_le_bytes());
+        v[0x18..0x1c].copy_from_slice(&16u32.to_le_bytes());
+        v[0x24..0x28].copy_from_slice(&44_100u32.to_le_bytes());
+        v[0x34..0x38].copy_from_slice(&(0x100u32 - 0x34).to_le_bytes());
+        v.extend_from_slice(&[0x61, 0x10, 0x00, 0x66]);
+        let eof = v.len() as u32 - 0x04;
+        v[0x04..0x08].copy_from_slice(&eof.to_le_bytes());
+
+        let mut p = VgmPlayerWasm::new();
+        assert_eq!(p.rate(), 0, "no rate before load");
+        assert!(p.load(&v).is_ok());
+        assert_eq!(p.rate(), 44_100);
+        assert_eq!(p.total_samples(), 16);
+        assert!(!p.done());
+
+        // 32 requested, 16 produced: the wait fills 16 frames, then 0x66
+        // ends the stream (no loop), so the player reports done.
+        let out = p.generate(32);
+        assert_eq!(out.len(), 32, "16 stereo frames");
+        assert!(p.done());
+
+        // A finished stream produces nothing more.
+        assert!(p.generate(32).is_empty());
+
+        // Bad bytes are rejected, not panicked on.
+        let mut bad = VgmPlayerWasm::new();
+        assert!(bad.load(b"not a vgm at all").is_err());
     }
 }

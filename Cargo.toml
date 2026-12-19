@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ai5-core",
+    "crates/opna",
     "crates/yuno-web",
 ]
 

@@ -14,6 +14,7 @@ import { AudioPlayer } from './audio.js';
 import { SaveStore, base64ToBytes } from './saves.js';
 import { StateStore } from './states.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
+import { initVgmPlayer } from './vgm-player.js';
 
 const canvas = document.getElementById('game-canvas');
 const gameStatus = document.getElementById('game-status');
@@ -43,6 +44,26 @@ const audioPlayer = new AudioPlayer(callEngine);
 // Voice clips cached from the game zip answer through the provider; null
 // falls back to the dev server's /voice route (see audio.js / downloader.js).
 audioPlayer.voiceProvider = (url) => downloader.voiceClipForUrl(url);
+// Sound-engine selector (Track WAVs vs OPNA chip emulation). The choice
+// persists across reloads; applying it on load only syncs state (the OPNA
+// pump starts on an explicit change, which carries the user gesture Web
+// Audio needs). See opna.js / audio.js setEngine.
+const soundEngineSelect = document.getElementById('sound-engine');
+if (soundEngineSelect) {
+  const saved = localStorage.getItem('sound-engine');
+  if (saved === 'wav' || saved === 'opna') {
+    soundEngineSelect.value = saved;
+    audioPlayer.engine = saved;
+  }
+  soundEngineSelect.addEventListener('change', () => {
+    localStorage.setItem('sound-engine', soundEngineSelect.value);
+    audioPlayer.setEngine(soundEngineSelect.value);
+  });
+}
+// VGM player test panel: audition vgm/ rips through the OPNA emulator.
+// Self-contained — it wires its own DOM and works without the dev server's
+// /vgm routes via its local file picker.
+initVgmPlayer();
 // Save games persist to IndexedDB (the browser's stand-in for C's on-disk
 // FLAG%02u files); the worker pushes write batches here.
 const saveStore = new SaveStore(callEngine);

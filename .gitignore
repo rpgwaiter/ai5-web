@@ -16,6 +16,8 @@ result
 /frontend/cursors/
 # Pre-extracted BGM/SE tracks (audio_extract example output)
 audio/
+# PC-98 YU-NO music rips (VGM) for OPNA emulator testing
+vgm/
 
 # wrangler files
 .wrangler

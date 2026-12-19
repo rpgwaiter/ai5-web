@@ -51,6 +51,8 @@
 - [-] mobile app
 - [-] human rewrite...
 - [ ] TAS tools i guess (who would want to speedrun this game lol)
+- [-] OPNA emulator instead of .ogg — the YM2608 chip emulator is done and tested (`crates/opna`, ported from ymfm; FM+SSG+ADPCM, 37 unit tests, builds for wasm32), wired into the page as `OpnaChip` (`crates/yuno-web`) with a sound-engine selector (Audio panel: Track WAVs vs OPNA) and a real-time pump (`frontend/opna.js`). Remaining: the PC-98 game drives the chip from its own sound-driver code, so the register sequences aren't extracted yet — until something feeds `OpnaChip.write()`, the OPNA engine renders silence. Also needs master-clock/sample-rate calibration for pitch-accurate music.
+  - Music-data extraction (the hard part): `Games/YUNO-pc98/` has the game in d88/hfe/mfi/scp image formats. Format probe (2026-12-19): `hfe` = HxC "HXCHFEV3", `mfi` = "MAMEFLOPPYIMAGE", `scp` = "SCP" (62 MB), `d88` = "HxCFE" indexed variant. A raw strings scan of the images shows no recognizable FAT directory entries — only repetitive binary patterns — so the payload looks compressed/packed or on a non-standard PC-98 layout. Next steps: parse an image format to a clean sector stream, locate the filesystem, find the music/sound-driver data, and either port the sound driver or pre-resolve OPNA register sequences. The bin+cue audio tracks (2-10) are plain CD-DA PCM, not chip data, so they don't help here.
 
 
 ## bugs

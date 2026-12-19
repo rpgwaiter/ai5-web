@@ -1,0 +1,10 @@
+[package]
+name = "opna"
+description = "Yamaha YM2608 (OPNA) sound chip emulator for the NEC PC-8801/PC-9801"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Pure Rust, no dependencies: the chip emulation must build for wasm32-unknown-unknown
+# alongside yuno-web, so a C++ binding (e.g. ymfm-sys) is deliberately avoided.
+[dependencies]

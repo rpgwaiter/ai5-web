@@ -256,8 +256,11 @@
     .file-badge { color: #8fbc8f; font-size: 11px; text-align: center; }
 
     /* Save manager + save states: slot/snapshot lists with per-row actions. */
-    #save-toolbar, #state-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
-    #save-toolbar button, #state-toolbar button { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
+    #save-toolbar, #state-toolbar, #vgm-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+    #save-toolbar button, #state-toolbar button, #vgm-toolbar button { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
+    #vgm-toolbar button:hover { background: #3d3d4d; border-color: #9cdcfe; }
+    #vgm-toolbar select, #vgm-toolbar input[type="file"] { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 4px; }
+    #vgm-status { font-size: 11px; color: #aaa; margin-top: 4px; }
     #save-list, #state-list { font-size: 12px; max-height: 240px; overflow-y: auto; }
     .save-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; border-bottom: 1px solid #2c2c2c; }
     .save-name { font-weight: bold; }
@@ -418,6 +421,28 @@
           <input type="file" id="state-load-file" hidden>
         </div>
         <div id="state-list">—</div>
+      </details>
+      <details class="panel" open>
+        <summary>Audio</summary>
+        <label class="debug-toggle">Sound engine
+          <select id="sound-engine">
+            <option value="wav" selected>Track WAVs (Web Audio)</option>
+            <option value="opna">OPNA (PC-98 FM synth)</option>
+          </select>
+        </label>
+        <div id="audio-engine-note">OPNA emulates the original sound card; no PC-98 music data is extracted yet, so it renders silence until then.</div>
+      </details>
+      <details class="panel" open>
+        <summary>VGM player (OPNA test)</summary>
+        <div id="vgm-toolbar">
+          <select id="vgm-track" title="Track from the dev server's vgm/ folder"></select>
+          <button id="vgm-play-btn" title="Synthesize the selected track through the OPNA emulator and play it">Play</button>
+          <button id="vgm-stop-btn" title="Stop playback">Stop</button>
+          <label>or pick a local file
+            <input type="file" id="vgm-file" accept=".vgm,.vgz">
+          </label>
+        </div>
+        <div id="vgm-status">Loading track list…</div>
       </details>
       <details class="panel" open>
         <summary>Debug log</summary>

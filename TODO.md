@@ -5,7 +5,7 @@
 - [x] skip-able cutscenes
 - [x] working audio
 - [x] save game management — IndexedDB store overlays/registers FLAG files with the engine; panel lists, downloads, deletes, clears, imports; engine glue (`register_file`/`read_save`/`forget_save`/`take_save_writes`) complete
-- [?] toggle-able voice lines — RE complete, see `docs/voice-lines.md`: stock YU-NO has no voice (subsystem dormant: no MES Voice node, enable bit initialised clear with no setter, `bARCVOICE` unset); the fan pack is an external CreateFileA hook using the author's own clip numbering, so the trigger and mapping this item was missing never exist in the shipped data. Decision left: land the VoiceResolver + gated trigger as a disabled extension, or defer
+- [/] toggle-able voice lines — user wants voice to fully work. Landed: `voice.rs` resolver (hook rewrite rule), voice channels 4/5 with gated `voice_play`/`voice_stop`, `/voice` server route, page toggle. Still missing: the engine-side trigger + clip mapping; RE of `AI5ENG.EXE`'s voice path running (the fan pack's hook is the only known trigger source)
 - [x] save states — whole-VM snapshot codec (`state.rs`, version 2) + IndexedDB store + panel (capture/load/download/clear); round-trip test in `vm.rs` covers memory, graphics, menu/park, fade state
 - [x] fix font rendering. characters look bad — ENG face is now `msgothic.ttc` face 1 (MS PGothic) when the host supplies the collection (ttc extraction in `font.rs`, server route + page wiring), `char_size_p` ported for size-16 advances, Solid-mono blit approximated by a coverage threshold; verified visually against the ai5-sdl2 screenshot (ENG + JP), wasm rebuilt
 

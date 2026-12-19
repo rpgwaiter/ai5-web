@@ -33,6 +33,7 @@ const zoomInBtn = document.getElementById('zoom-in-btn');
 const zoomLabel = document.getElementById('zoom-label');
 const fullscreenBtn = document.getElementById('fullscreen-btn');
 const gameFrameEl = document.getElementById('game-frame');
+const voiceToggle = document.getElementById('voice-toggle');
 const downloader = new GameFileDownloader();
 // BGM/SE playback lives on the main thread (Web Audio); the worker drains
 // the engine's audio events and pushes them here.
@@ -516,6 +517,9 @@ async function runTitleScript() {
     // key or click (as in C).
     streamingActive = true;
     await streamScript(callEngine, drawFramebuffer, 'MES.ARC', 'START.MES');
+    // The VM exists now; re-apply the saved voice-overlay choice (the flag
+    // is per-VM, and the toggle is a no-op before the first run).
+    await callEngine('set_voice_enabled', [voiceToggle.checked]);
     logInput('title script streamed to the menu park');
     await refreshEngineState();
     updatePlayStatus();
@@ -645,6 +649,13 @@ function wireDisplayToolbar() {
   });
   document.addEventListener('fullscreenchange', applyCanvasSize);
   applyCanvasSize();
+  // Fan-pack voice overlay: stock YU-NO has no voice trigger, so playback
+  // is off until this toggle is on (docs/voice-lines.md).
+  voiceToggle.checked = localStorage.getItem('voice-on') === '1';
+  voiceToggle.addEventListener('change', () => {
+    localStorage.setItem('voice-on', voiceToggle.checked ? '1' : '0');
+    callEngine('set_voice_enabled', [voiceToggle.checked]).catch(() => {});
+  });
 }
 
 // ------------------------------------------------------------- save manager

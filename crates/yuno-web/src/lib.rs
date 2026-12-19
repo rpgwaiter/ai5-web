@@ -101,6 +101,17 @@ pub fn set_cursor_pos(x: u32, y: u32) {
     });
 }
 
+/// Toggle the fan-pack voice overlay (docs/voice-lines.md). Stock YU-NO has
+/// no voice trigger, so playback is gated by this flag and off by default.
+#[wasm_bindgen]
+pub fn set_voice_enabled(on: bool) {
+    LAST_VM.with(|slot| {
+        if let Some(vm) = slot.borrow_mut().as_mut() {
+            vm.voice_enabled = on;
+        }
+    });
+}
+
 /// Cursor state line (`loaded= visible= current= frames= animating=`) for the
 /// frontend's CSS cursor: `current` indexes the pre-extracted AI5WIN.EXE
 /// cursor images (see the `cursor_extract` example and `frontend/cursors/`).

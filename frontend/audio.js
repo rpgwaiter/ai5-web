@@ -15,8 +15,9 @@
 // SE playback can end — C's mixer knows that on its own.
 
 // Channel -> extraction directory (`include/audio.h`: BGM, SE0-2, VOICE0-1).
-// Voice channels are not wired yet (the VOICE_A/B/C dirs hold loose WAVs).
+// Voice channels (4/5) play fan-pack clips instead; see `voiceUrl`.
 const CHANNEL_DIRS = ['music', 'effects', 'effects', 'effects'];
+const CH_VOICE0 = 4;
 
 // Decoded tracks are 15-65 MB each; keep the cache small.
 const MAX_CACHED = 2;
@@ -51,14 +52,31 @@ export class AudioPlayer {
   }
 
   urlFor(ev) {
+    // Voice channels play fan-pack clips through the /voice route, which
+    // normalises the hook's lowercased names (docs/voice-lines.md).
+    if (ev.channel >= CH_VOICE0) return this.voiceUrl(ev.name);
     const dir = CHANNEL_DIRS[ev.channel];
     if (!dir) {
-      console.warn(`[audio] channel ${ev.channel} has no track source (voice not wired yet)`);
+      console.warn(`[audio] channel ${ev.channel} has no track source`);
       return null;
     }
     // Engine names match the archive entries; the extractor wrote them
     // upper-case, and C's archive lookup upper-cases too.
     return `/audio/${dir}/${ev.name.toUpperCase()}`;
+  }
+
+  // Fan-pack clips live as lowercase `####.ogg` under uppercase VOICE_*
+  // dirs; the engine emits "VOICE_X/NNNN" and the route fixes the case.
+  voiceUrl(name) {
+    const slash = name.lastIndexOf('/');
+    if (slash < 0) {
+      console.warn(`[audio] voice name ${name} has no VOICE_* directory`);
+      return null;
+    }
+    const dir = name.slice(0, slash).toUpperCase();
+    let file = name.slice(slash + 1);
+    if (!file.toLowerCase().endsWith('.ogg')) file += '.ogg';
+    return `/voice/${dir}/${file.toLowerCase()}`;
   }
 
   play(ev) {

@@ -62,6 +62,7 @@
       font-size: 11px;
     }
     #display-toolbar button { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 8px; cursor: pointer; }
+    #display-toolbar label { display: flex; align-items: center; gap: 4px; color: #888; }
     #zoom-label { color: #888; }
     /* Game-state HUD: fixed height, so state updates never reflow the page. */
     #game-hud {
@@ -267,6 +268,7 @@
           <button id="zoom-in-btn" title="Enlarge the game view">+</button>
           <span id="zoom-label">100%</span>
           <button id="fullscreen-btn" title="Fullscreen the game view">⛶ fullscreen</button>
+          <label><input type="checkbox" id="voice-toggle"> voice lines</label>
         </div>
         <div id="game-hud"></div>
         <div id="game-status-area">

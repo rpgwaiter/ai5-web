@@ -13,7 +13,7 @@
 //! error and stop the run. The trace is the record of which is which.
 
 use crate::anim::{AnimEngine, AnimError, AnimState, AnimType};
-use crate::audio::{AudioEvent, AudioState, fade_time, volume_db, Fade, CH_BGM, CH_SE0};
+use crate::audio::{AudioEvent, AudioState, fade_time, volume_db, Fade, CH_BGM, CH_SE0, CH_VOICE0};
 use crate::font::{sjis_char2unicode, FontLibrary};
 use crate::gp8;
 use crate::graphics::GraphicsState;
@@ -377,6 +377,10 @@ pub struct Vm {
     pub anim: AnimEngine,
     /// Audio channel state + event queue (see `audio.rs`).
     pub audio: AudioState,
+    /// Fan-pack voice overlay gate (docs/voice-lines.md): stock YU-NO never
+    /// asks for voice and the exe's voice bit is initialised clear with no
+    /// setter, so playback is host-gated and off by default.
+    pub voice_enabled: bool,
     ip: Pointer,
     stack: Vec<u32>,
     scope: u32,
@@ -494,6 +498,7 @@ impl Vm {
             fonts: FontLibrary::new(),
             anim: AnimEngine::new(),
             audio: AudioState::new(),
+            voice_enabled: false,
             ip: Pointer::default(),
             stack: Vec::with_capacity(VM_STACK_SIZE),
             scope: 0,
@@ -644,6 +649,24 @@ impl Vm {
     /// repeats and ignores it.
     pub fn audio_set_duration(&mut self, channel: usize, ms: u32) {
         self.audio.set_duration(channel, ms);
+    }
+
+    /// C `audio_voice_play` (src/audio_interface.c:120): play a clip on
+    /// voice channel `ch`. Gated by the fan-pack overlay flag
+    /// (docs/voice-lines.md) — stock YU-NO's voice bit is initialised clear
+    /// with no setter, so playback stays off until the host enables it.
+    pub fn voice_play(&mut self, name: &str, ch: u8) {
+        if !self.voice_enabled {
+            return;
+        }
+        self.audio.play(CH_VOICE0 + ch as usize, name, false, (self.now_ms)());
+    }
+
+    /// C `audio_voice_stop` (src/audio_interface.c:141), same gate.
+    pub fn voice_stop(&mut self, ch: u8) {
+        if self.voice_enabled {
+            self.audio.stop(CH_VOICE0 + ch as usize);
+        }
     }
 
     /// Take (and clear) the pending save-file writes for the host:
@@ -5304,6 +5327,26 @@ mod tests {
             crate::audio::AudioEventKind::Stop
         );
         assert!(!vm.audio.is_playing(CH_BGM, 0));
+    }
+
+    #[test]
+    fn voice_play_gated_by_overlay_flag() {
+        // docs/voice-lines.md: stock YU-NO has no voice trigger, so playback
+        // is host-gated and off until the overlay flag is set.
+        let mut vm = vm_with(&[]);
+        vm.voice_play("VOICE_A/0001", 0);
+        assert!(vm.take_audio_events().is_empty());
+        vm.voice_enabled = true;
+        vm.voice_play("VOICE_A/0001", 0);
+        let evs = vm.take_audio_events();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].channel, crate::audio::CH_VOICE0);
+        assert_eq!(evs[0].kind, crate::audio::AudioEventKind::Play);
+        vm.voice_stop(0);
+        assert_eq!(
+            vm.take_audio_events()[0].kind,
+            crate::audio::AudioEventKind::Stop
+        );
     }
 
     #[test]

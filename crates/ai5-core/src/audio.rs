@@ -18,6 +18,10 @@ pub const CH_BGM: usize = 0;
 /// The first sound-effect channel. `classics_audio` only uses SE0, but the
 /// channel state covers all six like C.
 pub const CH_SE0: usize = 1;
+/// Voice channels (`AUDIO_CH_VOICE0/1`, include/audio.h). The fan-pack voice
+/// overlay plays here; stock YU-NO never touches them (docs/voice-lines.md).
+pub const CH_VOICE0: usize = 4;
+pub const CH_VOICE1: usize = 5;
 
 /// What happened on a channel; the worker drains these after each engine run
 /// and forwards them to the main-thread audio player.

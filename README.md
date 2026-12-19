@@ -22,8 +22,6 @@ Another thing, due to the context size, you can assume all of these docs are ver
 
 **Status:** Game plays, no voice yet. Font rendering still needs work. Needs lots of testing.
 
-See [Milestones](#milestones) for the M1–M4 targets.
-
 ## Goals
 
 see [TODO](/TODO.md)

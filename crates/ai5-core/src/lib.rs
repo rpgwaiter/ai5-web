@@ -17,6 +17,7 @@ pub mod memory;
 pub mod s2u;
 pub mod state;
 pub mod tables;
+pub mod voice;
 pub mod vm;
 pub mod lzss;
 

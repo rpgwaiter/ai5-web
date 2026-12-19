@@ -69,9 +69,7 @@ See [Milestones](#milestones) for the M1–M4 targets.
 
 ## Licensing
 
-`external/ai5-sdl2` is licensed under GPL-2.0-only. A Rust port that follows its
-logic is a derivative work, so this project is licensed GPL-2.0-only as well
-(see `Cargo.toml`). A `LICENSE` file must be added before any public release.
+This project is licensed GPL-2.0-only.
 
 ## Repository layout
 
@@ -146,14 +144,13 @@ yuno-web/
 
 ## Building
 
-Prerequisites: Rust (stable), the `wasm32-unknown-unknown` target, and
-`wasm-pack`.
+Prerequisites: nix
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install wasm-pack
-cargo test -p ai5-core
-wasm-pack build crates/yuno-web --target web --out-dir ../../web/pkg
+nix build .#
+
+## run the dev server (will need your own game files)
+nix run .#dev-server
 ```
 
 Serve `web/` with any static server, for example `python3 -m http.server -d web`.

@@ -14,6 +14,8 @@ Another thing, due to the context size, you can assume all of these docs are ver
 
 /human
 
+![yu-no browser screenshot](/docs/readme-screenshot.png?raw=true)
+
 ## Where we're at
 
 **Status:** Game plays, no voice yet. Font rendering still needs work.

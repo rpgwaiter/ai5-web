@@ -381,6 +381,10 @@ pub struct Vm {
     /// asks for voice and the exe's voice bit is initialised clear with no
     /// setter, so playback is host-gated and off by default.
     pub voice_enabled: bool,
+    /// Placeholder voice trigger: one clip per drawn text line. The pack
+    /// author's real mapping is not in any shipped file (docs/voice-lines.md),
+    /// so this counts lines until a mapping replaces it.
+    voice_line: u32,
     ip: Pointer,
     stack: Vec<u32>,
     scope: u32,
@@ -499,6 +503,7 @@ impl Vm {
             anim: AnimEngine::new(),
             audio: AudioState::new(),
             voice_enabled: false,
+            voice_line: 0,
             ip: Pointer::default(),
             stack: Vec::with_capacity(VM_STACK_SIZE),
             scope: 0,
@@ -667,6 +672,20 @@ impl Vm {
         if self.voice_enabled {
             self.audio.stop(CH_VOICE0 + ch as usize);
         }
+    }
+
+    /// Fan-pack voice trigger (docs/voice-lines.md Q4): the stock exe never
+    /// fires voice, so the overlay supplies the trigger — one clip per drawn
+    /// text line, English build only (the pack targets AI5ENG.EXE). The clip
+    /// numbering is a PLACEHOLDER (`VOICE_B/####`); the author's real mapping
+    /// is not in any shipped file, so swap this scheme when one arrives.
+    fn voice_tick(&mut self) {
+        if !self.voice_enabled || !self.yuno_eng {
+            return;
+        }
+        let name = format!("VOICE_B/{:04}", self.voice_line);
+        self.voice_line += 1;
+        self.voice_play(&name, 0);
     }
 
     /// Take (and clear) the pending save-file writes for the host:
@@ -1707,6 +1726,8 @@ impl Vm {
     /// surface. The cursor math is exact, so the text layout matches the
     /// original.
     fn draw_text(&mut self, text: &[u8]) -> R<()> {
+        // Fan-pack voice overlay: one clip per drawn line (docs/voice-lines.md).
+        self.voice_tick();
         // `yuno_draw_text` (yuno.c): the English build draws through
         // `yuno_eng_draw_text` instead.
         if self.yuno_eng {
@@ -5347,6 +5368,35 @@ mod tests {
             vm.take_audio_events()[0].kind,
             crate::audio::AudioEventKind::Stop
         );
+    }
+
+    #[test]
+    fn voice_tick_plays_placeholder_clips_per_line() {
+        // docs/voice-lines.md Q4: the stock exe never fires voice, so the
+        // overlay triggers one clip per drawn line (English build only).
+        let mut vm = vm_with(&[]);
+        vm.fonts
+            .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
+            .expect("font parses");
+        assert!(vm.fonts.set_size(16, false));
+        vm.yuno_eng = true;
+        vm.voice_enabled = true;
+        vm.draw_text(b"Hello").unwrap();
+        vm.draw_text(b"World").unwrap();
+        let evs = vm.take_audio_events();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].channel, crate::audio::CH_VOICE0);
+        assert_eq!(evs[0].name, "VOICE_B/0000");
+        assert_eq!(evs[1].name, "VOICE_B/0001");
+        // Japanese build never triggers (the pack targets AI5ENG.EXE).
+        let mut jp = vm_with(&[]);
+        jp.fonts
+            .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
+            .expect("font parses");
+        assert!(jp.fonts.set_size(16, false));
+        jp.voice_enabled = true;
+        jp.draw_text(b"Hello").unwrap();
+        assert!(jp.take_audio_events().is_empty());
     }
 
     #[test]

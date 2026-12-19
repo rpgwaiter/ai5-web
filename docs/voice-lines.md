@@ -303,3 +303,29 @@ stay unopened (0 `NtCreateFile` on them). This matches the earlier stall and
 confirms the wine route can't capture voice opens here without (a) defeating
 the comctl32 SxS storm and (b) automating gameplay input to reach dialogue.
 Static analysis above is therefore the operative basis for these conclusions.
+
+## Web-port plumbing landed (2026-12-18)
+
+The user asked for voice to fully work, so the playback side is in place
+ahead of the trigger (which the `AI5ENG.EXE` RE is still chasing):
+
+- `crates/ai5-core/src/voice.rs` — `rewrite_voice_name`, the hook's rule as a
+  pure function (lowercase in place; `"voice"` substring; no `.ogg` substring;
+  splice the extension from the last dot). Unit-tested.
+- `crates/ai5-core/src/audio.rs` — `CH_VOICE0`/`CH_VOICE1` (4/5), mirroring
+  `include/audio.h`'s `AUDIO_CH_VOICE0/1`.
+- `crates/ai5-core/src/vm.rs` — `voice_enabled` flag (off by default, matching
+  the exe's clear voice bit) and gated `voice_play`/`voice_stop` mirroring
+  `audio_voice_play`/`audio_voice_stop`; unit test encodes the gate.
+- `crates/yuno-web/src/lib.rs` — `set_voice_enabled` glue.
+- `frontend/server.js` — `/voice/:dir/:file` route: uppercases the dir,
+  lowercases the file, restricts to `.ogg` inside the three VOICE_* dirs.
+- `frontend/audio.js` — voice channels fetch through that route
+  (`voiceUrl`); the browser decodes OGG natively, so no decoder lib.
+- `frontend/index.html` + `main.js` — a persisted "voice lines" toggle.
+
+Still missing, and blocking "fully works": the trigger (what makes the engine
+request a clip) and the clip mapping. Neither exists in shipped data (Q2), so
+the remaining hope is an in-exe trigger in the English build; if the RE finds
+none, the voice table has to be authored (data-driven), which is a separate
+decision.

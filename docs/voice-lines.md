@@ -329,3 +329,27 @@ request a clip) and the clip mapping. Neither exists in shipped data (Q2), so
 the remaining hope is an in-exe trigger in the English build; if the RE finds
 none, the voice table has to be authored (data-driven), which is a separate
 decision.
+
+## Trigger RE result + placeholder trigger (2026-12-18)
+
+The `AI5ENG.EXE` static RE (and a re-check of `AI5ENG_VOICE.exe`) confirms the
+trigger and mapping do not exist in the shipped binaries:
+
+- `AI5ENG_VOICE.exe` is a launcher/injector only: `.rdata` is strings, `.rsrc`
+  is icon data, `.data` is 80 bytes of madCHook bookkeeping. It has **no
+  dialogue→clip mapping table**. It launches `AI5ENG.EXE` and injects
+  `oggjack.dll`; the DLL's `myCreateFile` is the only "mapping" (the
+  `"voice"`-substring + `.ogg` swap), which the port already mirrors.
+- `AI5ENG.EXE` voice code is byte-identical to `AI5WIN.EXE`; the enable bit
+  (`obj+0xe4e5` bit0) is initialised clear and set by no instruction, the name
+  buffer (`obj+0xf8f6`) and clip number (`obj+0x202c`) have no content writers,
+  and `bARCVOICE=0` keeps the name-building resolver dead. So stock YU-NO can
+  never fire voice on any build.
+
+Because no trigger exists, the port adds one deliberately (the docs' Q4
+proposal): `vm.rs` `voice_tick()` fires one clip per drawn text line when the
+overlay flag is on and the English build is active, using a **placeholder**
+numbering (`VOICE_B/####`). The real clip mapping lives in the pack author's
+unshipped generator, so `voice_tick`'s scheme is a stand-in to be swapped when
+a mapping is supplied. Japanese build never triggers (the pack targets
+`AI5ENG.EXE`).

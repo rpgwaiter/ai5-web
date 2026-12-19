@@ -5,7 +5,7 @@
 - [x] skip-able cutscenes
 - [x] working audio
 - [x] save game management — IndexedDB store overlays/registers FLAG files with the engine; panel lists, downloads, deletes, clears, imports; engine glue (`register_file`/`read_save`/`forget_save`/`take_save_writes`) complete
-- [/] toggle-able voice lines — user wants voice to fully work. Landed: `voice.rs` resolver (hook rewrite rule), voice channels 4/5 with gated `voice_play`/`voice_stop`, `/voice` server route, page toggle. Still missing: the engine-side trigger + clip mapping; RE of `AI5ENG.EXE`'s voice path running (the fan pack's hook is the only known trigger source)
+- [/] toggle-able voice lines — mechanism landed: `voice.rs` resolver, voice channels 4/5, gated `voice_play`/`voice_stop`, `/voice` route, page toggle, and a per-line trigger (`voice_tick`, English build only). The clip numbering is a PLACEHOLDER (`VOICE_B/####`): the real mapping is not in any shipped file (RE of `AI5ENG.EXE`/`AI5ENG_VOICE.exe`/`oggjack.dll` found no dialogue→clip table), so swap `voice_tick`'s scheme when the author's mapping arrives
 - [x] save states — whole-VM snapshot codec (`state.rs`, version 2) + IndexedDB store + panel (capture/load/download/clear); round-trip test in `vm.rs` covers memory, graphics, menu/park, fade state
 - [x] fix font rendering. characters look bad — ENG face is now `msgothic.ttc` face 1 (MS PGothic) when the host supplies the collection (ttc extraction in `font.rs`, server route + page wiring), `char_size_p` ported for size-16 advances, Solid-mono blit approximated by a coverage threshold; verified visually against the ai5-sdl2 screenshot (ENG + JP), wasm rebuilt
 

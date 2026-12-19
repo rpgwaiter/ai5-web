@@ -23,6 +23,16 @@
           targets = [ "wasm32-unknown-unknown" ];
         };
 
+        # Game data archive, pinned from archive.org (yu-no-patched: English
+        # patch + HQ music pack + voice pack, pre-applied for ai5-sdl2). A
+        # flake input has to resolve to a flake, so a 2.5 GB zip can't be one;
+        # it's pinned here as a fixed-output fetch instead — only the hash is
+        # committed, the archive itself is pulled in at deploy/eval time.
+        gameZip = pkgs.fetchurl {
+          url = "https://archive.org/download/yu-no-patched/YU-NO%20(Patched).zip";
+          hash = "sha256-N2+z+wlTNm6D93FBYysm4St+5PnPpG153unSvKnWTfE=";
+        };
+
         # Shared dev shell environment
         devShell = pkgs.mkShell {
           packages = [
@@ -99,6 +109,20 @@
             rm -rf "$out/lib"
           '';
         };
+
+        # Extracted game files for hosting: unzip the pinned archive and hoist
+        # its single top-level YUNO/ dir so $out is the game directory itself
+        # (exactly what server.js's YUNO_GAME_DIR expects). runCommand needs no
+        # output hash — its input (gameZip) is already hash-pinned.
+        packages.gameFiles = pkgs.runCommand "yuno-game-files" {
+          src = gameZip;
+          nativeBuildInputs = [ pkgs.unzip ];
+        } ''
+          unzip -q "$src"
+          mkdir -p $out
+          [ -d YUNO ] || { echo "error: archive has no top-level YUNO/ dir"; exit 1; }
+          cp -a YUNO/. "$out/"
+        '';
 
         devShells.default = devShell;
 

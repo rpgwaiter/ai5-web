@@ -1,12 +1,22 @@
-# yuno-web
+# ai5-web
 
-A browser port of *YU-NO: A Girl Who Chants Love at the Edge of the World*
-(elf Classics), "written" in Rust and compiled to WebAssembly.
+The ai5 engine used for several visual novels from the 90s-2000s, in rust and playable in a browser.
+
+## !!! warning !!!
+
+yo so this is heavily vibecoded. It's all local models (qwen3.8 + qwen4 on strata) on my gaming pc, so the context size sucks and ive had to step in quite a bit and do some parts myself.
+
+My primary goal was for this to exist, as it's very hard for non-tech people to play currently. I do want to learn how ai5 works (the game engine used by yu-no and several other visual novels), and have learned tons while working on this. In general, I dislike the existence of llms and of their coding tools. It's taken most of the fun and community out of open source and LLMs have more-or-less destroyed my passion for tech and coding.
+
+The web ui in this project is intended to be used as a dev tool for my human brain-coded version. I know how things go though, I may never get around to that. At least this version will still exist in that case.
+
+Another thing, due to the context size, you can assume all of these docs are very out of date. like, features are added all the time without being reflected in docs. maybe i could fix that with a skill or something but idrc. this is for normies, normies dont look at github.
+
+/human
 
 ## Where we're at
 
-**Status:** early groundwork. The game does not run yet. No script VM, graphics,
-audio, or saving exists. The web page only shows that the WebAssembly module loads.
+**Status:** Game plays, no voice yet. Font rendering still needs work.
 
 ### Done
 

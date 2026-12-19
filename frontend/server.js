@@ -51,6 +51,19 @@ app.get('/fonts/msgothic.ttc', (_req, res) => {
   if (existsSync(p)) res.sendFile(p);
   else res.status(404).end();
 });
+// Fan-pack voice clips (docs/voice-lines.md): the hook's names are
+// lowercased but the pack's directories are uppercase, so the dir is
+// uppercased and the file lowercased here. Restricted to .ogg inside the
+// three VOICE_* dirs.
+app.get('/voice/:dir/:file', (req, res) => {
+  const dir = req.params.dir.toUpperCase();
+  if (!['VOICE_A', 'VOICE_B', 'VOICE_C'].includes(dir)) return res.status(404).end();
+  const file = req.params.file.toLowerCase();
+  if (!file.endsWith('.ogg')) return res.status(404).end();
+  const p = join(GAMES_DIR, dir, file);
+  if (existsSync(p)) res.sendFile(p);
+  else res.status(404).end();
+});
 
 app.listen(PORT, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);

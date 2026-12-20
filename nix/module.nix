@@ -10,17 +10,11 @@
 #
 #   services.yuno-web = {
 #     enable = true;
+#     gameDir = "/var/lib/yuno-web/game";    # required: game files on disk
 #     audioDir = "/var/lib/yuno-web/audio";  # optional: audio_extract output
 #     enableNginx = true;                    # optional: nginx reverse proxy
 #   };
 #
-# Game files come from the pinned archive.org zip (flake packages.gameFiles,
-# a fixed-output fetch — the zip itself is never committed), extracted into
-# the Nix store and served read-only. Set gameDir to a directory on disk to
-# override that (chown/chgrp it to the service user, or set user/group to
-# your own account). Without any game files the page loads but has no
-# archives to stream; without audioDir there is no BGM/SE; cursor images are
-# optional and the page falls back to the system pointer.
 {self}: {
   config,
   lib,
@@ -28,10 +22,9 @@
   ...
 }: let
   cfg = config.services.yuno-web;
-  # The flake's web/wasm/game-files packages for the system doing the evaluation.
+  # The flake's web/wasm packages for the system doing the evaluation.
   webPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.web;
   wasmPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.wasm;
-  gameFilesPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.gameFiles;
 in {
   options.services.yuno-web = {
     enable = lib.mkEnableOption "the YU-NO web game server (frontend + WASM engine)";
@@ -49,17 +42,13 @@ in {
       description = "Directory with the wasm-pack output (yuno_web.js, yuno_web_bg.wasm), served at /wasm (flake packages.wasm by default).";
     };
 
-    gameFilesPackage = lib.mkOption {
-      type = lib.types.package;
-      default = gameFilesPackage;
-      description = "Game files package, extracted from the pinned archive.org zip (flake packages.gameFiles by default: MES.ARC, DATA.ARC, BG.ARC, FLAG00-99, VOICE_A/B/C). Store paths are world-readable, so the service user needs no special setup.";
-      example = lib.literalExpression "inputs.self.packages.x86_64-linux.gameFiles";
-    };
-
     gameDir = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
-      default = null;
-      description = "Optional explicit directory with the game files, overriding gameFilesPackage (e.g. a local Games/YUNO checkout). Must be readable by the service user.";
+      type = lib.types.path;
+      description = ''
+        Directory with the game files (MES.ARC, DATA.ARC, BG.ARC, FLAG00-99,
+        VOICE_A/B/C, ...). Required, placed on disk by hand — the flake
+        neither packages nor fetches them. Must be readable by user/group.
+      '';
       example = "/var/lib/yuno-web/game";
     };
 
@@ -132,10 +121,7 @@ in {
       # (frontend/server.js), which does not exist in the store.
       environment =
         {
-          YUNO_GAME_DIR =
-            if cfg.gameDir != null
-            then cfg.gameDir
-            else cfg.gameFilesPackage;
+          YUNO_GAME_DIR = cfg.gameDir;
           WASM_DIR = cfg.wasmDir;
           PORT = toString cfg.port;
           # With nginx in front the server binds localhost only; nginx
@@ -167,7 +153,12 @@ in {
     services.nginx = lib.mkIf cfg.enableNginx {
       enable = lib.mkDefault true;
       virtualHosts."yuno-web" = lib.mkIf cfg.enable {
-        listen = [{ addr = "0.0.0.0"; port = cfg.nginxHttpPort; }];
+        listen = [
+          {
+            addr = "0.0.0.0";
+            port = cfg.nginxHttpPort;
+          }
+        ];
         locations."/" = {
           proxyPass = "http://127.0.0.1:${toString cfg.port}";
           proxyWebsockets = true;

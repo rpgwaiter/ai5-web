@@ -8,12 +8,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # English patch + HQ music pack + voice pack + elf classics
-    yuno-patched-zip = {
-      # url = "https://archive.org/download/yu-no-patched/YU-NO%20(Patched).zip";
-      url = "file:/home/robots/git/personal/ai5-web/external/zips/yuno-patched.zip";
-      flake = false;
-    };
   };
 
   outputs = {
@@ -21,7 +15,6 @@
     nixpkgs,
     flake-utils,
     rust-overlay,
-    yuno-patched-zip,
   }:
     flake-utils.lib.eachDefaultSystem (system: let
       pkgs = import nixpkgs {
@@ -96,22 +89,6 @@
       # Frontend bundle for hosting: the source plus its npm deps in $out,
       # so `node $out/server.js` runs standalone (no checkout needed).
       packages.web = import ./nix/frontend.nix {inherit pkgs;};
-
-      # Extracted game files for hosting: unzip the pinned archive and hoist
-      # its single top-level YUNO/ dir so $out is the game directory itself
-      # (exactly what server.js's YUNO_GAME_DIR expects). runCommand needs no
-      # output hash — its input (the yuno-patched-zip flake input) is
-      # hash-pinned in flake.lock.
-      packages.gameFiles =
-        pkgs.runCommand "yuno-game-files" {
-          src = yuno-patched-zip;
-          nativeBuildInputs = [pkgs.unzip];
-        } ''
-          unzip -q "$src"
-          mkdir -p $out
-          [ -d YUNO ] || { echo "error: archive has no top-level YUNO/ dir"; exit 1; }
-          cp -a YUNO/. "$out/"
-        '';
 
       # The PC-98 game's music as VGM rips (the VGMRips pack, pinned
       # track-by-track in nix/vgm-files.nix — the archive.org item behind

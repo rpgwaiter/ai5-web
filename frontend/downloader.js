@@ -658,7 +658,7 @@ export class GameFileDownloader {
 
       // A warm cache shows its state immediately (badge + button label).
       if (this.cached.has(file.name)) {
-        badge.textContent = 'cached ✓';
+        badge.textContent = 'cached';
         btn.textContent = 'redownload';
         btn.classList.add('cached');
       }
@@ -724,12 +724,12 @@ export class GameFileDownloader {
       bar.textContent = complete ? '' : `${ds.doneFiles}/${ds.count}`;
       bar.classList.toggle('done', complete);
     }
-    if (badge) badge.textContent = complete ? 'cached ✓' : (ds.doneFiles ? `${ds.doneFiles}/${ds.count}` : '');
+    if (badge) badge.textContent = complete ? 'cached' : (ds.doneFiles ? `${ds.doneFiles}/${ds.count}` : '');
   }
 
   markRowCached(name) {
     const badge = document.getElementById(`badge-${name}`);
-    if (badge) badge.textContent = 'cached ✓';
+    if (badge) badge.textContent = 'cached';
     const row = document.getElementById(`file-row-${name}`);
     const btn = row?.querySelector('.download-btn');
     if (btn) {

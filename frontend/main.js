@@ -619,7 +619,7 @@ async function loadEngine() {
 function updateDownloadButton() {
   const allDone = downloader.allDone();
   downloadAllBtn.disabled = allDone;
-  downloadAllBtn.textContent = allDone ? 'All files cached ✓' : 'Download all';
+  downloadAllBtn.textContent = allDone ? 'All files cached' : 'Download all';
   // Once everything is cached again, a pending game-files fingerprint (set
   // when the server's version changed and stale entries were invalidated)
   // becomes the one the cache matches.
@@ -633,7 +633,7 @@ function updateDownloadButton() {
   voiceDlBtn.hidden = voice.count === 0;
   voiceDlBtn.disabled = voice.count === 0 || voiceDone;
   voiceDlBtn.textContent = voiceDone
-    ? 'Voice lines cached ✓'
+    ? 'Voice lines cached'
     : `Download voice lines (${downloader.formatSize(voice.size)})`;
 }
 

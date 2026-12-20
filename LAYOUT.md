@@ -183,9 +183,10 @@ missing, the submodule isn't initialised.
 - NixOS hosting: `nix/module.nix`, exposed as `nixosModules.default`.
   Two flake packages feed it: `packages.web` (frontend + npm deps via
   buildNpmPackage, flattened so `$out/server.js` runs standalone) and
-  `packages.wasm` (wasm-pack build). `services.yuno-web` takes optional
-  `gameDir`/`audioDir` (game files default to the pinned archive package),
-  `port`/`host`, `enableNginx`/`nginxHttpPort` (nginx fronts the page and the
+  `packages.wasm` (wasm-pack build). `services.yuno-web` takes a required
+  `gameDir` (game files are placed on disk by hand — never a flake input) plus
+  optional `audioDir`, `port`/`host`, `enableNginx`/`nginxHttpPort` (nginx fronts
+  the page and the
   `/ws` upgrade on one port; node then binds 127.0.0.1), and `user`/`group`.
   The wasm package's `buildPhase` needs
   two workarounds: a writable HOME (wasm-pack caches there; nix builds run

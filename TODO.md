@@ -16,7 +16,7 @@
 - [ ] tools to edit game files and scenes to rearrange orders, remove scenes, edit text, etc
 - [-] make a "censored" variant of the game that loads by default
 - [x] resizable and fullscreen options — zoom buttons (25%–200%, true 8:5 aspect) + fullscreen toggle on the game frame; canvas is no longer stretched to 640x480
-- [-] download from archive.org instead of me
+- [x] download from archive.org instead of me — decided against (2026-12-20): the ~1.7 GB game zip as a flake input caused problems; game files are placed on disk by hand and the NixOS service's required `gameDir` points at them (`packages.gameFiles` + the `yuno-patched-zip` input removed from the flake)
 - [-] content warnings and game info on page load
 - [-] lots of manual play testing
 - [-] deploying to a live site

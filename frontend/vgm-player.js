@@ -72,6 +72,8 @@ export class VgmPlayerTool {
     this.playedFrames = 0;  // output frames since play (status line)
     this.ratio = 1;         // source frames consumed per output frame
     this.need = CHUNK + 8;  // source frames to keep buffered
+    this.target = 0;        // source frames buffered ahead (set on play)
+    this.topUpTimer = null; // async buffer top-up loop handle
     this.ended = false;
     this.onEnded = null;    // status callback when the stream runs out
     this.gains = {};        // per-unit mixer percent, reapplied on every load
@@ -113,18 +115,45 @@ export class VgmPlayerTool {
     if (ctx.state === 'suspended') ctx.resume();
     this.ratio = this.player.rate() / ctx.sampleRate;
     this.need = Math.ceil(2048 * Math.max(this.ratio, 1)) + 8;
+    // Keep ~0.5 s of source buffered up front and refill it from a separate
+    // loop, so the audio callback never has to run the (slow) chip generator
+    // itself — that is what used to stall the pump and drop audio.
+    this.target = Math.ceil(this.player.rate() * 0.5);
+    while (this.srcLen - this.srcPos < this.target && !this.player.done()) this.refill();
     this.processor = ctx.createScriptProcessor(2048, 2, 2);
     this.processor.onaudioprocess = (e) => this.render(e);
     this.processor.connect(ctx.destination);
+    this.startTopUp();
   }
 
   // Stop the pump. The loaded track is kept; Play restarts it from the top.
   stop() {
+    this.stopTopUp();
     if (this.processor) {
       try { this.processor.disconnect(); } catch { /* already gone */ }
       this.processor.onaudioprocess = null;
       this.processor = null;
     }
+  }
+
+  // Keep the source buffer filled to `target` frames without ever running the
+  // chip generator inside the audio callback. Each tick tops up a little and
+  // then yields, so generation shares the main thread instead of blocking the
+  // pump. Runs only while a pump exists.
+  startTopUp() {
+    const tick = () => {
+      if (!this.processor) return; // stopped
+      let guard = 4;
+      while (this.srcLen - this.srcPos < this.target && !this.player.done() && guard-- > 0) {
+        this.refill();
+      }
+      this.topUpTimer = setTimeout(tick, 25);
+    };
+    this.topUpTimer = setTimeout(tick, 0);
+  }
+
+  stopTopUp() {
+    if (this.topUpTimer) { clearTimeout(this.topUpTimer); this.topUpTimer = null; }
   }
 
   reset() {
@@ -168,18 +197,16 @@ export class VgmPlayerTool {
 
     let w = 0;
     while (w < n) {
-      if (this.srcLen - this.srcPos < this.need) {
-        if (!this.player || this.player.done()) {
-          // Stream over: silence the rest of this block and flag the UI.
-          for (; w < n; w++) { left[w] = 0; right[w] = 0; }
-          if (!this.ended) {
-            this.ended = true;
-            if (this.onEnded) this.onEnded();
-          }
-          return;
+      if (this.srcLen - this.srcPos < 1) {
+        // Buffer ran dry — the top-up loop is refilling it. Silence the rest
+        // of this block; the callback stays fast because it never runs the
+        // chip generator here.
+        for (; w < n; w++) { left[w] = 0; right[w] = 0; }
+        if (this.player && this.player.done() && !this.ended) {
+          this.ended = true;
+          if (this.onEnded) this.onEnded();
         }
-        this.refill();
-        if (this.srcLen - this.srcPos < 1) continue; // defensive: nothing came
+        return;
       }
       const i0 = Math.floor(this.srcPos);
       const i1 = Math.min(i0 + 1, this.srcLen - 1);

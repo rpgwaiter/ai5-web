@@ -34,6 +34,31 @@ function fmtTime(sec) {
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
+// Mixer units the page exposes: FM1-6, ADPCM-A/B, SSG (one gain for all
+// twelve SSG channels). `ch` is the FM channel argument for the wasm
+// setters; null for the single-gain units.
+const MIXER_UNITS = [
+  { id: 'fm1', label: 'FM1', method: 'set_fm_gain', ch: 0 },
+  { id: 'fm2', label: 'FM2', method: 'set_fm_gain', ch: 1 },
+  { id: 'fm3', label: 'FM3', method: 'set_fm_gain', ch: 2 },
+  { id: 'fm4', label: 'FM4', method: 'set_fm_gain', ch: 3 },
+  { id: 'fm5', label: 'FM5', method: 'set_fm_gain', ch: 4 },
+  { id: 'fm6', label: 'FM6', method: 'set_fm_gain', ch: 5 },
+  { id: 'adpcma', label: 'ADPCM-A', method: 'set_adpcm_a_gain', ch: null },
+  { id: 'adpcmb', label: 'ADPCM-B', method: 'set_adpcm_b_gain', ch: null },
+  { id: 'ssg', label: 'SSG', method: 'set_ssg_gain', ch: null },
+];
+
+const GAIN_KEY = 'ai5.vgmGains'; // remembered across sessions
+
+function loadStoredGains() {
+  try {
+    return JSON.parse(localStorage.getItem(GAIN_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 export class VgmPlayerTool {
   constructor() {
     this.player = null;     // wasm VgmPlayerWasm
@@ -49,6 +74,17 @@ export class VgmPlayerTool {
     this.need = CHUNK + 8;  // source frames to keep buffered
     this.ended = false;
     this.onEnded = null;    // status callback when the stream runs out
+    this.gains = {};        // per-unit mixer percent, reapplied on every load
+  }
+
+  // Set one mixer unit's gain (percent). Stored on the tool so every load
+  // (Play reloads the bytes) re-applies it to the fresh wasm player.
+  setGain(unit, pct) {
+    this.gains[unit] = pct;
+    const spec = MIXER_UNITS.find((u) => u.id === unit);
+    if (!spec || !this.player) return;
+    if (spec.ch === null) this.player[spec.method](pct);
+    else this.player[spec.method](spec.ch, pct);
   }
 
   // Load VGM bytes (raw .vgm or gzipped .vgz). Throws on bad data.
@@ -61,6 +97,7 @@ export class VgmPlayerTool {
     this.bytes = bytes;
     this.name = name;
     this.reset();
+    for (const u of MIXER_UNITS) this.setGain(u.id, this.gains[u.id] ?? 100);
   }
 
   // Play from the top. `ctx` should already exist (created synchronously in
@@ -181,6 +218,44 @@ export function initVgmPlayer() {
   tool.onEnded = () => {
     status.textContent = `${tool.name}: ended (${fmtTime(tool.elapsed())})`;
   };
+
+  // Channel mixer: one slider per unit, seeded from localStorage and
+  // applied live (the tool re-applies them on every load, including the
+  // reload Play does).
+  const mixer = document.getElementById('vgm-mixer');
+  const resetBtn = document.getElementById('vgm-gain-reset-btn');
+  const stored = loadStoredGains();
+  const sliders = {};
+  for (const u of MIXER_UNITS) {
+    const pct = stored[u.id] ?? 100;
+    tool.setGain(u.id, pct);
+    const label = document.createElement('label');
+    label.textContent = u.label;
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '100';
+    slider.value = String(pct);
+    slider.title = `${u.label} output level (100% = chip's original level)`;
+    slider.addEventListener('input', () => {
+      const v = Number(slider.value);
+      tool.setGain(u.id, v);
+      const all = loadStoredGains();
+      all[u.id] = v;
+      localStorage.setItem(GAIN_KEY, JSON.stringify(all));
+    });
+    label.append(slider);
+    mixer?.append(label);
+    sliders[u.id] = slider;
+  }
+  resetBtn?.addEventListener('click', () => {
+    for (const u of MIXER_UNITS) {
+      tool.setGain(u.id, 100);
+      sliders[u.id].value = '100';
+    }
+    localStorage.removeItem(GAIN_KEY);
+    status.textContent = 'gains reset to 100%';
+  });
 
   // Track list from the dev server; the file picker covers other setups.
   fetch('/api/vgm-list')

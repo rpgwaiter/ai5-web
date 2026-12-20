@@ -6,12 +6,20 @@
   <title>YU-NO WASM dev tools</title>
   <style>
     * { box-sizing: border-box; }
+    /* The game's font: ai5-sdl2 ships msgothic.ttc and hands its faces to
+     * gfx_text_init (main.c); a CSS font collection loads its first face,
+     * the same one C uses for small/large text. The dev server serves the
+     * user's copy from Games/YUNO; monospace is the fallback when absent. */
+    @font-face {
+      font-family: msgothic;
+      src: url('/fonts/msgothic.ttc');
+    }
     body {
       margin: 0;
       padding: 16px;
       background: #1a1a1a;
       color: #eee;
-      font-family: monospace;
+      font-family: msgothic, monospace;
       min-height: 100vh;
     }
     h1 { font-size: 20px; margin: 0 0 12px 0; }
@@ -261,6 +269,9 @@
     #vgm-toolbar button:hover { background: #3d3d4d; border-color: #9cdcfe; }
     #vgm-toolbar select, #vgm-toolbar input[type="file"] { font-family: inherit; font-size: 11px; color: #eee; background: #333; border: 1px solid #555; border-radius: 3px; padding: 2px 4px; }
     #vgm-status { font-size: 11px; color: #aaa; margin-top: 4px; }
+    #vgm-mixer { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; align-items: flex-end; }
+    #vgm-mixer label { display: flex; flex-direction: column; align-items: center; gap: 3px; width: 58px; font-size: 11px; color: #aaa; }
+    #vgm-mixer input[type="range"] { width: 100%; accent-color: #9cdcfe; }
     #save-list, #state-list { font-size: 12px; max-height: 240px; overflow-y: auto; }
     .save-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; border-bottom: 1px solid #2c2c2c; }
     .save-name { font-weight: bold; }
@@ -357,6 +368,7 @@
     <div id="game-column">
       <div id="game-frame">
         <canvas id="game-canvas" width="640" height="400"></canvas>
+        </div>
         <div id="display-toolbar">
           <button id="zoom-out-btn" title="Shrink the game view">–</button>
           <button id="zoom-in-btn" title="Enlarge the game view">+</button>
@@ -374,7 +386,7 @@
           <button id="fx-shot-btn" title="Save what the canvas shows as a PNG">📸 screenshot</button>
           <button id="debug-dump-btn" title="Dump the raw framebuffer, engine state and syscall trace as JSON">🐞 dump debug</button>
         </div>
-      </div>
+      
       <div id="syscall-panel">
         <details open>
           <summary>Syscall trace</summary>
@@ -441,7 +453,9 @@
           <label>or pick a local file
             <input type="file" id="vgm-file" accept=".vgm,.vgz">
           </label>
+          <button id="vgm-gain-reset-btn" title="Reset all channel gains to 100%">Reset</button>
         </div>
+        <div id="vgm-mixer" title="Per-channel output gains: FM1-6, ADPCM-A/B, SSG. 100% is the chip's original level; changes apply live and are remembered."></div>
         <div id="vgm-status">Loading track list…</div>
       </details>
       <details class="panel" open>

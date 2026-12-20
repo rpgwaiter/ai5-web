@@ -20,6 +20,10 @@
 //!   units (one FM sample == `OPERATORS * prescale` master ticks).
 //! - The chip "busy" flag (`ymfm_is_busy`) is not tracked; it is never
 //!   observable through the status register for our purposes.
+//! - ymfm gates FM channels 3-5 on IRQ-enable bit 7; here all six channels
+//!   are always output (the YU-NO VGM rips never set that bit, which left
+//!   the guitar channels silent). The chip also carries per-unit output
+//!   gains for the page's channel mixer — no ymfm counterpart.
 
 #![forbid(unsafe_code)]
 
@@ -255,6 +259,13 @@ pub struct Opna {
     sample_rate: u32,
     /// Reusable scratch for native-rate samples during [`Opna::generate`].
     native_buf: Vec<i16>,
+    /// Per-unit output gains, percent (0-100, 100 = unity). Divergence: ymfm
+    /// has no such control; the page's VGM player mixer drives these
+    /// (see [`Opna::set_fm_gain`] and friends).
+    fm_gains: [u8; fm::CHANNELS],
+    adpcm_a_gain: u8,
+    adpcm_b_gain: u8,
+    ssg_gain: u8,
 }
 
 impl Opna {
@@ -274,6 +285,10 @@ impl Opna {
             fm_samples_per_output: 0,
             sample_rate: DEFAULT_SAMPLE_RATE,
             native_buf: Vec::new(),
+            fm_gains: [100; fm::CHANNELS],
+            adpcm_a_gain: 100,
+            adpcm_b_gain: 100,
+            ssg_gain: 100,
         };
         opna.reset();
         opna.update_prescale(DEFAULT_PRESCALE);
@@ -320,6 +335,31 @@ impl Opna {
         if (1..=192_000).contains(&rate) {
             self.sample_rate = rate;
         }
+    }
+
+    /// Mixer gain for FM channel `ch` (0-5), in percent (0 = silent,
+    /// 100 = unity). Divergence: no ymfm counterpart — added for the page's
+    /// VGM player channel controls. Values above 100 are clamped.
+    pub fn set_fm_gain(&mut self, ch: usize, pct: u8) {
+        if ch < fm::CHANNELS {
+            self.fm_gains[ch] = pct.min(100);
+        }
+    }
+
+    /// Mixer gain for ADPCM-A (the percussion/sample engine), in percent.
+    pub fn set_adpcm_a_gain(&mut self, pct: u8) {
+        self.adpcm_a_gain = pct.min(100);
+    }
+
+    /// Mixer gain for ADPCM-B, in percent.
+    pub fn set_adpcm_b_gain(&mut self, pct: u8) {
+        self.adpcm_b_gain = pct.min(100);
+    }
+
+    /// Mixer gain for the SSG channels (all twelve share this one control),
+    /// in percent.
+    pub fn set_ssg_gain(&mut self, pct: u8) {
+        self.ssg_gain = pct.min(100);
     }
 
     /// `ym2608::write` in ymfm_opn.cpp. `addr_offset & 3` selects the port:
@@ -486,13 +526,12 @@ impl Opna {
     }
 
     /// `ym2608::clock_fm_and_adpcm` in ymfm_opn.cpp.
+    ///
+    /// Divergences: ymfm gates FM channels 3-5 on IRQ-enable bit 7
+    /// (`fmmask`); here all six channels are always output — the YU-NO VGM
+    /// rips never set that bit, which left the guitar channels (3-5) silent.
+    /// The per-unit output gains (the page's mixer) have no ymfm counterpart.
     fn clock_fm_and_adpcm(&mut self) {
-        // top bit of the IRQ enable flags controls 3-channel vs 6-channel mode
-        let fmmask = if bitfield(self.irq_enable as u32, 7, 1) != 0 {
-            0x3f
-        } else {
-            0x07
-        };
         // clock the system
         let env_counter = self.fm.clock(ALL_CHANNELS);
         // clock the ADPCM-A engine on every envelope cycle (channels 4 and 5
@@ -503,12 +542,27 @@ impl Opna {
         }
         // clock the ADPCM-B engine every cycle
         self.adpcm_b.clock(&mut self.sample_memory);
-        // update the FM content; OPNA is 13-bit with no intermediate clipping
+        // update the FM content; OPNA is 13-bit with no intermediate clipping.
+        // One output call per channel so each can carry its mixer gain.
         self.last_fm.clear();
-        self.fm.output(&mut self.last_fm, 1, 32767, fmmask);
-        // mix in the ADPCM and clamp
-        self.adpcm_a.output(&mut self.last_fm, 0x3f);
-        self.adpcm_b.output(&mut self.last_fm, 1);
+        for ch in 0..fm::CHANNELS {
+            let mut per_ch = FmOutput::default();
+            self.fm.output(&mut per_ch, 1, 32767, 1 << ch);
+            let gain = i32::from(self.fm_gains[ch]);
+            self.last_fm.data[0] += per_ch.data[0] * gain / 100;
+            self.last_fm.data[1] += per_ch.data[1] * gain / 100;
+        }
+        // mix in the ADPCM (each engine through its own gain) and clamp
+        let mut per_ad = FmOutput::default();
+        self.adpcm_a.output(&mut per_ad, 0x3f);
+        let gain_a = i32::from(self.adpcm_a_gain);
+        self.last_fm.data[0] += per_ad.data[0] * gain_a / 100;
+        self.last_fm.data[1] += per_ad.data[1] * gain_a / 100;
+        per_ad.clear();
+        self.adpcm_b.output(&mut per_ad, 1);
+        let gain_b = i32::from(self.adpcm_b_gain);
+        self.last_fm.data[0] += per_ad.data[0] * gain_b / 100;
+        self.last_fm.data[1] += per_ad.data[1] * gain_b / 100;
         self.last_fm.clamp16();
     }
 
@@ -550,8 +604,10 @@ impl Opna {
                     fm_r = (prev_r + self.last_fm.data[1]) / 2;
                 }
             }
-            // resample the SSG by one output sample and mix it in
+            // resample the SSG by one output sample and mix it in (through
+            // the mixer's SSG gain)
             let ssg = self.resampler.resample_one(&mut self.ssg);
+            let ssg = ssg * i32::from(self.ssg_gain) / 100;
             let li = (samp * 2) as usize;
             let ri = li + 1;
             output[li] = clamp16(fm_l + ssg);
@@ -704,6 +760,96 @@ mod tests {
         opna.generate(&mut buf, 128);
         let any_nonzero = buf.iter().any(|&s| s != 0);
         assert!(any_nonzero, "FM key-on should produce audible output");
+    }
+
+    #[test]
+    fn fm_channels_3_to_5_output_without_irq_bit7() {
+        // Regression guard: ymfm masks FM ch3-5 unless IRQ-enable bit 7 is
+        // set, and the YU-NO VGM rips never set it — the guitar channels
+        // came out silent. The port now always outputs all six channels.
+        // Key on ch3 (bank bit 2 set, channel bits 0b00 -> 0 + 3) and
+        // verify generate() produces sound.
+        let mut opna = Opna::new();
+        // ch3's registers live in the 0x100+ address space
+        // (channel_offset(3) == 0x100): port 2 sets the upper address
+        // (ORed with 0x100), port 3 writes the upper data.
+        opna.write(2, 0xa4);
+        opna.write(3, 0x3f); // block 7, fnum high bits
+        opna.write(2, 0xa0);
+        opna.write(3, 0x08); // fnum low bits
+        for i in 0..4 {
+            let off = fm::operator_offset(fm::OPNA_OPERATOR_MAP[3][i] as u32);
+            opna.write(2, ((0x40 + off) & 0xff) as u8);
+            opna.write(3, 0x00); // total level
+            opna.write(2, ((0x50 + off) & 0xff) as u8);
+            opna.write(3, 0x1f); // attack rate
+        }
+        opna.write(2, 0xb0);
+        opna.write(3, 0x00); // algorithm 0, feedback 0
+        opna.write(2, 0xb4);
+        opna.write(3, 0xc0); // left+right output
+        opna.write(0, 0x28);
+        opna.write(1, 0xf4); // key on channel 3, all operators
+        // IRQ-enable bit 7 stays clear (the games never set it).
+        assert_eq!(opna.irq_enable & 0x80, 0);
+        let mut buf = [0i16; 256];
+        opna.generate(&mut buf, 128);
+        assert!(
+            buf.iter().any(|&s| s != 0),
+            "FM ch3 should output even with IRQ-enable bit 7 clear"
+        );
+    }
+
+    #[test]
+    fn fm_gain_scales_output() {
+        // The mixer gains: 0 silences a channel, 50 halves its peak, and
+        // values above 100 clamp to 100. Each measurement runs on a fresh
+        // chip: FM output is only refreshed every 18 native samples, so a
+        // value carried over from a previous window would leak into the
+        // next one's first samples. Same key-on patch as
+        // `fm_keyon_produces_sound` (channel 0).
+        fn chip_with_keyon() -> Opna {
+            let mut opna = Opna::new();
+            opna.write(0, 0xa4);
+            opna.write(1, 0x3f); // block 7, fnum high bits
+            opna.write(0, 0xa0);
+            opna.write(1, 0x08); // fnum low bits
+            for i in 0..4 {
+                let off = fm::operator_offset(fm::OPNA_OPERATOR_MAP[0][i] as u32);
+                opna.write(0, (0x40 + off) as u8);
+                opna.write(1, 0x00); // total level
+                opna.write(0, (0x50 + off) as u8);
+                opna.write(1, 0x1f); // attack rate
+            }
+            opna.write(0, 0xb0);
+            opna.write(1, 0x00); // algorithm 0, feedback 0
+            opna.write(0, 0xb4);
+            opna.write(1, 0xc0); // left+right output
+            opna.write(0, 0x28);
+            opna.write(1, 0xf0); // key on channel 0
+            opna
+        }
+        let mut full = [0i16; 256];
+        chip_with_keyon().generate(&mut full, 128);
+        let full_max = i32::from(full.iter().map(|s| s.abs()).max().unwrap());
+        assert!(full_max > 0, "baseline must sound");
+        // The window (~8.8 periods at ~3 kHz) contains the peak, so the
+        // halved peak lands within a rounding step of half the baseline.
+        let mut half = [0i16; 256];
+        let mut opna = chip_with_keyon();
+        opna.set_fm_gain(0, 50);
+        opna.generate(&mut half, 128);
+        let half_max = i32::from(half.iter().map(|s| s.abs()).max().unwrap());
+        assert!((full_max - 2..=full_max + 2).contains(&(half_max * 2)));
+        // Gain 0: silent.
+        let mut muted = [0i16; 256];
+        let mut opna = chip_with_keyon();
+        opna.set_fm_gain(0, 0);
+        opna.generate(&mut muted, 128);
+        assert!(muted.iter().all(|&s| s == 0), "gain 0 must silence the channel");
+        // Out-of-range gains clamp to 100 (unity), not overflow.
+        opna.set_fm_gain(0, 255);
+        assert_eq!(opna.fm_gains[0], 100);
     }
 
     #[test]

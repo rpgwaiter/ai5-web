@@ -194,6 +194,25 @@ impl VgmPlayer {
         self.done
     }
 
+    /// Mixer gain pass-throughs (see `Opna::set_fm_gain` and friends). The
+    /// page's channel controls call these mid-playback; the gains apply to
+    /// every frame generated from now on.
+    pub fn set_fm_gain(&mut self, ch: u32, pct: u8) {
+        self.chip.set_fm_gain(ch as usize, pct);
+    }
+
+    pub fn set_adpcm_a_gain(&mut self, pct: u8) {
+        self.chip.set_adpcm_a_gain(pct);
+    }
+
+    pub fn set_adpcm_b_gain(&mut self, pct: u8) {
+        self.chip.set_adpcm_b_gain(pct);
+    }
+
+    pub fn set_ssg_gain(&mut self, pct: u8) {
+        self.chip.set_ssg_gain(pct);
+    }
+
     /// Fill `output` with up to `frames` stereo samples (interleaved i16),
     /// applying VGM register writes and waits in order. Returns the number of
     /// frames actually produced (may be less at end of stream).

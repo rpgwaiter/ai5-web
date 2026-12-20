@@ -770,6 +770,37 @@ impl VgmPlayerWasm {
         self.finished
     }
 
+    /// Mixer gain for FM channel `ch` (0-5), in percent (0 = silent,
+    /// 100 = unity; values above 100 clamp). Takes effect immediately —
+    /// the next `generate()` uses it. No effect with nothing loaded.
+    pub fn set_fm_gain(&mut self, ch: u32, pct: u32) {
+        if let Some(player) = self.player.as_mut() {
+            player.set_fm_gain(ch, pct.min(100) as u8);
+        }
+    }
+
+    /// Mixer gain for ADPCM-A (the percussion/sample engine), in percent.
+    pub fn set_adpcm_a_gain(&mut self, pct: u32) {
+        if let Some(player) = self.player.as_mut() {
+            player.set_adpcm_a_gain(pct.min(100) as u8);
+        }
+    }
+
+    /// Mixer gain for ADPCM-B, in percent.
+    pub fn set_adpcm_b_gain(&mut self, pct: u32) {
+        if let Some(player) = self.player.as_mut() {
+            player.set_adpcm_b_gain(pct.min(100) as u8);
+        }
+    }
+
+    /// Mixer gain for the SSG channels (all twelve share this one control),
+    /// in percent.
+    pub fn set_ssg_gain(&mut self, pct: u32) {
+        if let Some(player) = self.player.as_mut() {
+            player.set_ssg_gain(pct.min(100) as u8);
+        }
+    }
+
     /// Render `frames` stereo frames (interleaved i16 L/R), applying the
     /// VGM's register writes and waits in order. Returns only the frames
     /// actually produced (`produced * 2` values), so the caller can tell

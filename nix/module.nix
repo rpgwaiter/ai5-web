@@ -11,6 +11,7 @@
 #   services.yuno-web = {
 #     enable = true;
 #     audioDir = "/var/lib/yuno-web/audio";  # optional: audio_extract output
+#     enableNginx = true;                    # optional: nginx reverse proxy
 #   };
 #
 # Game files come from the pinned archive.org zip (flake packages.gameFiles,
@@ -20,18 +21,18 @@
 # your own account). Without any game files the page loads but has no
 # archives to stream; without audioDir there is no BGM/SE; cursor images are
 # optional and the page falls back to the system pointer.
-
-{ self }:
-{ config, lib, pkgs, ... }:
-
-let
+{self}: {
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
   cfg = config.services.yuno-web;
   # The flake's web/wasm/game-files packages for the system doing the evaluation.
   webPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.web;
   wasmPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.wasm;
   gameFilesPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.gameFiles;
-in
-{
+in {
   options.services.yuno-web = {
     enable = lib.mkEnableOption "the YU-NO web game server (frontend + WASM engine)";
 
@@ -72,19 +73,38 @@ in
     host = lib.mkOption {
       type = lib.types.str;
       default = "0.0.0.0";
-      description = "Address the HTTP and WebSocket servers bind (0.0.0.0 by default, as the dev server does).";
+      description = ''
+        Address the servers bind (0.0.0.0 by default, as the dev server does).
+        When enableNginx is true the node server always binds 127.0.0.1 and
+        this option instead picks where nginx listens.
+      '';
     };
 
     port = lib.mkOption {
       type = lib.types.port;
       default = 8081;
-      description = "HTTP port: the page, /wasm, /audio, /voice, and the game-files version API.";
+      description = "HTTP port: the page, /wasm, /audio, /voice, and the game-files version API. With enableNginx this is nginx's backend, not the public port.";
     };
 
     wsPort = lib.mkOption {
       type = lib.types.port;
       default = 8082;
-      description = "WebSocket port: game-file listing and binary streaming.";
+      description = ''
+        WebSocket port: game-file listing and binary streaming. The page
+        connects to ws://<host>:8082 directly (frontend/downloader.js), so
+        with enableNginx nginx listens on this port and the node server
+        moves to wsBackendPort.
+      '';
+    };
+
+    wsBackendPort = lib.mkOption {
+      type = lib.types.port;
+      default = 18082;
+      description = ''
+        Port the node WebSocket server binds when enableNginx is true;
+        nginx forwards wsPort to it. Unused when nginx is off (the server
+        then binds wsPort directly).
+      '';
     };
 
     user = lib.mkOption {
@@ -105,24 +125,39 @@ in
       isSystemUser = true;
       group = cfg.group;
     };
-    users.groups.${cfg.group} = lib.mkIf cfg.enable { };
+    users.groups.${cfg.group} = lib.mkIf cfg.enable {};
 
     systemd.services.yuno-web = lib.mkIf cfg.enable {
       description = "YU-NO web game server";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
+      wantedBy = ["multi-user.target"];
+      after = ["network.target"];
 
       # server.js reads these; unset ones fall back to the in-repo layout
       # (frontend/server.js), which does not exist in the store.
-      environment = {
-        YUNO_GAME_DIR = if cfg.gameDir != null then cfg.gameDir else cfg.gameFilesPackage;
-        WASM_DIR = cfg.wasmDir;
-        PORT = toString cfg.port;
-        WS_PORT = toString cfg.wsPort;
-        HOST = cfg.host;
-      } // lib.optionalAttrs (cfg.audioDir != null) {
-        AUDIO_DIR = cfg.audioDir;
-      };
+      environment =
+        {
+          YUNO_GAME_DIR =
+            if cfg.gameDir != null
+            then cfg.gameDir
+            else cfg.gameFilesPackage;
+          WASM_DIR = cfg.wasmDir;
+          PORT = toString cfg.port;
+          # With nginx in front, the page hardcodes ws://<host>:8082, so nginx
+          # takes the public wsPort and the node WS server moves to a
+          # localhost-only port. The node server binds 127.0.0.1 only then.
+          WS_PORT = toString (
+            if cfg.enableNginx
+            then cfg.wsBackendPort
+            else cfg.wsPort
+          );
+          HOST =
+            if cfg.enableNginx
+            then "127.0.0.1"
+            else cfg.host;
+        }
+        // lib.optionalAttrs (cfg.audioDir != null) {
+          AUDIO_DIR = cfg.audioDir;
+        };
 
       serviceConfig = {
         ExecStart = "${pkgs.nodejs}/bin/node ${cfg.package}/server.js";

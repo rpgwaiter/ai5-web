@@ -38,7 +38,8 @@
       "inputs": {
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay",
+        "yuno-patched-zip": "yuno-patched-zip"
       }
     },
     "rust-overlay": {
@@ -74,6 +75,19 @@
         "owner": "nix-systems",
         "repo": "default",
         "type": "github"
+      }
+    },
+    "yuno-patched-zip": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1530929276,
+        "narHash": "sha256-FJ8/AFDWzslhfXWV0aV+Gz3fJfl5AIK5JkLGM9dpvT0=",
+        "type": "tarball",
+        "url": "file:/home/robots/git/personal/ai5-web/external/zips/yuno-patched.zip"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "file:/home/robots/git/personal/ai5-web/external/zips/yuno-patched.zip"
       }
     }
   },

@@ -178,7 +178,7 @@ missing, the submodule isn't initialised.
   behind a debug-mode checkbox.
 - `nix run .#dev-server` starts it; the flake app injects nodejs+git onto PATH
   because flake apps run in an isolated environment.
-- NixOS hosting: `nix/nixos-module.nix`, exposed as `nixosModules.default`.
+- NixOS hosting: `nix/module.nix`, exposed as `nixosModules.default`.
   Two flake packages feed it: `packages.web` (frontend + npm deps via
   buildNpmPackage, flattened so `$out/server.js` runs standalone) and
   `packages.wasm` (wasm-pack build). `services.yuno-web` takes a required

@@ -26,7 +26,7 @@ import { dirname, join, resolve, sep } from 'path';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 // Locations and ports default to the in-repo layout; the NixOS service
-// (nix/nixos-module.nix) overrides them via environment.
+// (nix/module.nix) overrides them via environment.
 const GAMES_DIR = process.env.YUNO_GAME_DIR ?? join(__dirname, '..', 'Games', 'YUNO');
 const WASM_DIR = process.env.WASM_DIR ?? join(__dirname, '..', 'wasm');
 const AUDIO_DIR = process.env.AUDIO_DIR ?? join(__dirname, '..', 'audio');

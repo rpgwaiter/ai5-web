@@ -65,6 +65,6 @@
 
 ## nix
 
-- [ ] add enableNginx option to the module with proper websocket hookups
-- [ ] make a package that extracts the .vgm files from the [original game](https://archive.org/download/yu-no-pc9801). This should be added to the flake input.
-- [ ] look into security options. like, nspawn container or something.
+- [x] add enableNginx option to the module with proper websocket hookups — `enableNginx`, `nginxHttpPort`, `wsBackendPort`; nginx fronts the page + the game-files WebSocket (`proxyWebsockets`), node binds 127.0.0.1 only
+- [x] make a package that extracts the .vgm files from the original game — `nix/vgm-files.nix` → `.#vgm`; the archive.org item is disk images, so the rips come from the VGMRips pack, pinned track-by-track
+- [-] look into security options. like, nspawn container or something.

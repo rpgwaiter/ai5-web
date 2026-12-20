@@ -260,7 +260,7 @@ export class GameFileDownloader {
   // ---------------------------------------------------------------- WebSocket
 
   connect() {
-    const url = `ws://${location.hostname}:8082`;
+    const url = `ws://${location.hostname}/ws`;
     this.log(`Connecting to ${url} ...`);
     this.ws = new WebSocket(url);
     this.ws.binaryType = 'arraybuffer';

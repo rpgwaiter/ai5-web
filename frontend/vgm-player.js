@@ -1,19 +1,19 @@
 // VGM player test tool: audition .vgm/.vgz rips through the OPNA chip
 // emulator without waiting for the PC-98 music-data extraction.
 //
-// The wasm side (`VgmPlayerWasm` in crates/yuno-web) parses a VGM and
-// replays its YM2608 register-write log; this module fetches the bytes
-// (dev-server /vgm route, or a locally picked file), gunzips .vgz with
-// DecompressionStream, and pumps generated stereo frames into Web Audio
-// through a ScriptProcessor — the same pattern as opna.js.
+// The chip emulator (`VgmPlayerWasm` in crates/yuno-web) runs in a dedicated
+// worker (`vgm-worker.js`), so the heavy `generate()` work never blocks the
+// main thread. This module fetches the bytes (dev-server /vgm route, or a
+// locally picked file), gunzips .vgz with DecompressionStream, ships them to
+// the worker, and pumps the stereo frames it sends back into Web Audio
+// through a ScriptProcessor. The audio callback only resamples from a
+// pre-buffered source — it never waits on the chip.
 //
 // Resampling: the player emits at the recording's header rate (normally
 // 44 100); AudioContexts are usually 48 000. Output frames advance the
 // source position by rate/ctxRate and linearly interpolate, so pitch and
 // tempo stay correct at any context rate. The source buffer is bounded:
 // consumed frames are dropped each callback, so long tracks stay in KB.
-
-import { loadWasm } from './opna.js';
 
 const CHUNK = 4096;     // frames generated per refill
 const BUF_CAP = 16384;  // initial source-buffer capacity, in frames
@@ -61,45 +61,137 @@ function loadStoredGains() {
 
 export class VgmPlayerTool {
   constructor() {
-    this.player = null;     // wasm VgmPlayerWasm
-    this.bytes = null;      // raw .vgm bytes (Play restarts from these)
+    this.worker = null;      // chip-generation worker (created on first load)
+    this._readyResolve = null; // resolves when the worker's wasm is up
+    this.bytes = null;       // raw .vgm bytes (Play restarts from these)
     this.name = '';
-    this.ctx = null;        // AudioContext (created on first play)
-    this.processor = null;  // ScriptProcessor pump
+    this.ctx = null;         // AudioContext (created on first play)
+    this.processor = null;   // ScriptProcessor pump
     this.src = new Float32Array(BUF_CAP * 2); // stereo interleaved f32
-    this.srcLen = 0;        // frames currently in src
-    this.srcPos = 0;        // float read position, in frames
-    this.playedFrames = 0;  // output frames since play (status line)
-    this.ratio = 1;         // source frames consumed per output frame
-    this.need = CHUNK + 8;  // source frames to keep buffered
-    this.target = 0;        // source frames buffered ahead (set on play)
-    this.topUpTimer = null; // async buffer top-up loop handle
+    this.srcLen = 0;         // frames currently in src
+    this.srcPos = 0;         // float read position, in frames
+    this.playedFrames = 0;   // output frames since play (status line)
+    this.ratio = 1;          // source frames consumed per output frame
+    this.need = CHUNK + 8;   // source frames to keep buffered
+    this.target = 0;         // source frames buffered ahead (set on play)
+    this.topUpTimer = null;  // async buffer top-up loop handle
     this.ended = false;
-    this.onEnded = null;    // status callback when the stream runs out
-    this.gains = {};        // per-unit mixer percent, reapplied on every load
+    this.onEnded = null;     // status callback when the stream runs out
+    this.gains = {};         // per-unit mixer percent, reapplied on every load
+    // worker plumbing
+    this.reqSeq = 0;         // id counter for request/response correlation
+    this.awaiters = new Map(); // id -> { resolve, reject } for awaited replies
+    this.pendingGen = 0;     // generate requests in flight in the worker
+    this.streamDone = false; // worker reported the VGM stream exhausted
+    this.rate = 0;           // header rate, reported by the worker on load
+    this.totalSamples = 0;   // total source samples, for duration()
   }
 
   // Set one mixer unit's gain (percent). Stored on the tool so every load
-  // (Play reloads the bytes) re-applies it to the fresh wasm player.
+  // (Play reloads the bytes) re-applies it to the worker's fresh player.
   setGain(unit, pct) {
     this.gains[unit] = pct;
     const spec = MIXER_UNITS.find((u) => u.id === unit);
-    if (!spec || !this.player) return;
-    if (spec.ch === null) this.player[spec.method](pct);
-    else this.player[spec.method](spec.ch, pct);
+    if (!spec || !this.worker) return;
+    this.worker.postMessage({ type: 'gain', method: spec.method, ch: spec.ch, pct });
   }
 
-  // Load VGM bytes (raw .vgm or gzipped .vgz). Throws on bad data.
+  // Start the chip worker on first use and resolve once its wasm is up.
+  ensureWorker() {
+    if (this.worker) return Promise.resolve();
+    this.worker = new Worker(new URL('./vgm-worker.js', import.meta.url), { type: 'module' });
+    this.worker.onmessage = (ev) => this.onWorkerMessage(ev.data);
+    return new Promise((resolve, reject) => {
+      this._readyResolve = resolve;
+      this._readyReject = reject;
+      this.worker.onerror = (e) => {
+        console.error('[vgm-worker]', e.message || e);
+        this._readyResolve = null;
+        const rj = this._readyReject; this._readyReject = null;
+        if (rj) rj(new Error(`chip worker failed: ${e.message || e}`));
+      };
+    });
+  }
+
+  // Route a worker reply. `ready` releases ensureWorker; `error` rejects the
+  // matching awaited request (or just logs); `loaded` records the track info;
+  // anything else is a `generate` reply and is appended to the source buffer.
+  onWorkerMessage(msg) {
+    if (msg.type === 'ready') {
+      const r = this._readyResolve; this._readyResolve = null;
+      if (r) r();
+      return;
+    }
+    if (msg.type === 'error') {
+      const a = this.awaiters.get(msg.id);
+      if (a) { this.awaiters.delete(msg.id); a.reject(new Error(msg.message)); }
+      else if (this._readyReject) { // worker failed before it was ready
+        const rj = this._readyReject; this._readyReject = null; this._readyResolve = null;
+        rj(new Error(msg.message));
+      } else console.error('[vgm-worker error]', msg.message);
+      return;
+    }
+    if (msg.type === 'loaded') {
+      this.rate = msg.rate;
+      this.totalSamples = msg.totalSamples;
+      const a = this.awaiters.get(msg.id);
+      if (a) { this.awaiters.delete(msg.id); a.resolve(msg); }
+      return;
+    }
+    // generate reply: { id, audio (transferable ArrayBuffer|null), done }
+    this.pendingGen--;
+    this.streamDone = msg.done;
+    if (msg.audio) this.appendAudio(new Int16Array(msg.audio));
+    const a = this.awaiters.get(msg.id);
+    if (a) { this.awaiters.delete(msg.id); a.resolve(msg); }
+  }
+
+  // Post a message that expects a correlated reply, and promise it.
+  requestAwaited(msg) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.reqSeq;
+      msg.id = id;
+      this.awaiters.set(id, { resolve, reject });
+      this.worker.postMessage(msg);
+    });
+  }
+
+  // Ask the worker to render `frames` stereo frames. `awaited` requests return
+  // a promise (used for the pre-play pre-buffer); fire-and-forget requests just
+  // append when their reply lands. Either way pendingGen bounds in-flight work.
+  requestGenerate(frames, awaited = false) {
+    this.pendingGen++;
+    if (awaited) return this.requestAwaited({ type: 'generate', frames });
+    const id = ++this.reqSeq;
+    this.worker.postMessage({ type: 'generate', id, frames });
+  }
+
+  // Append freshly generated frames to the source buffer (growth-guarded;
+  // the capacity in practice is never exceeded).
+  appendAudio(chunk) {
+    const frames = chunk.length >> 1;
+    if (this.srcLen + frames + 1 > (this.src.length >> 1)) {
+      const grown = new Float32Array((this.srcLen + frames + 1 + CHUNK) * 2);
+      grown.set(this.src.subarray(0, this.srcLen * 2));
+      this.src = grown;
+    }
+    for (let i = 0; i < chunk.length; i++) {
+      this.src[(this.srcLen << 1) + i] = chunk[i] / 32768;
+    }
+    this.srcLen += frames;
+  }
+
+  // Load VGM bytes (raw .vgm or gzipped .vgz) into the worker. Throws on bad
+  // data. The worker builds a fresh player, so Play always restarts the track.
   async load(bytes, name) {
     if (isGzip(bytes)) bytes = await gunzip(bytes);
-    const mod = await loadWasm();
-    const player = new mod.VgmPlayerWasm();
-    player.load(bytes); // throws (JsValue) when the bytes are not a VGM
-    this.player = player;
-    this.bytes = bytes;
+    await this.ensureWorker();
     this.name = name;
-    this.reset();
+    this.bytes = bytes;
+    await this.requestAwaited({ type: 'load', bytes });
+    // The worker's player is brand new; re-apply the mixer gains to it.
     for (const u of MIXER_UNITS) this.setGain(u.id, this.gains[u.id] ?? 100);
+    this.reset();
   }
 
   // Play from the top. `ctx` should already exist (created synchronously in
@@ -113,13 +205,13 @@ export class VgmPlayerTool {
     if (!ctx) ctx = this.ctx = new AudioContext();
     this.ctx = ctx;
     if (ctx.state === 'suspended') ctx.resume();
-    this.ratio = this.player.rate() / ctx.sampleRate;
+    this.ratio = this.rate / ctx.sampleRate;
     this.need = Math.ceil(2048 * Math.max(this.ratio, 1)) + 8;
-    // Keep ~0.5 s of source buffered up front and refill it from a separate
-    // loop, so the audio callback never has to run the (slow) chip generator
-    // itself — that is what used to stall the pump and drop audio.
-    this.target = Math.ceil(this.player.rate() * 0.5);
-    while (this.srcLen - this.srcPos < this.target && !this.player.done()) this.refill();
+    // Pre-buffer ~0.5 s in the worker before the pump starts, so the audio
+    // callback never has to wait on generation — that is what used to stall
+    // the pump and drop audio.
+    this.target = Math.ceil(this.rate * 0.5);
+    await this.requestGenerate(this.target, true);
     this.processor = ctx.createScriptProcessor(2048, 2, 2);
     this.processor.onaudioprocess = (e) => this.render(e);
     this.processor.connect(ctx.destination);
@@ -136,16 +228,16 @@ export class VgmPlayerTool {
     }
   }
 
-  // Keep the source buffer filled to `target` frames without ever running the
-  // chip generator inside the audio callback. Each tick tops up a little and
-  // then yields, so generation shares the main thread instead of blocking the
-  // pump. Runs only while a pump exists.
+  // Keep the source buffer filled to `target` frames. Each tick asks the
+  // worker for a few more chunks — bounded by `pendingGen` so we never flood
+  // it — and then yields; the audio callback only resamples. Runs while a
+  // pump exists.
   startTopUp() {
     const tick = () => {
       if (!this.processor) return; // stopped
       let guard = 4;
-      while (this.srcLen - this.srcPos < this.target && !this.player.done() && guard-- > 0) {
-        this.refill();
+      while (this.srcLen - this.srcPos < this.target && !this.streamDone && this.pendingGen < 3 && guard-- > 0) {
+        this.requestGenerate(CHUNK);
       }
       this.topUpTimer = setTimeout(tick, 25);
     };
@@ -161,22 +253,6 @@ export class VgmPlayerTool {
     this.srcPos = 0;
     this.playedFrames = 0;
     this.ended = false;
-  }
-
-  // Append freshly generated frames to the source buffer (growth-guarded;
-  // the capacity in practice is never exceeded).
-  refill() {
-    const chunk = this.player.generate(CHUNK); // interleaved i16
-    const frames = chunk.length >> 1;
-    if (this.srcLen + frames + 1 > (this.src.length >> 1)) {
-      const grown = new Float32Array((this.srcLen + frames + 1 + CHUNK) * 2);
-      grown.set(this.src.subarray(0, this.srcLen * 2));
-      this.src = grown;
-    }
-    for (let i = 0; i < chunk.length; i++) {
-      this.src[(this.srcLen << 1) + i] = chunk[i] / 32768;
-    }
-    this.srcLen += frames;
   }
 
   // One pump callback: resample `src` into the output buffer at the
@@ -202,7 +278,7 @@ export class VgmPlayerTool {
         // of this block; the callback stays fast because it never runs the
         // chip generator here.
         for (; w < n; w++) { left[w] = 0; right[w] = 0; }
-        if (this.player && this.player.done() && !this.ended) {
+        if (this.streamDone && !this.ended) {
           this.ended = true;
           if (this.onEnded) this.onEnded();
         }
@@ -227,7 +303,7 @@ export class VgmPlayerTool {
 
   // Declared track length at the recording's rate, in seconds.
   duration() {
-    return this.player ? this.player.total_samples() / this.player.rate() : 0;
+    return this.rate ? this.totalSamples / this.rate : 0;
   }
 }
 

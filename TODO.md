@@ -62,3 +62,9 @@
 - [/] when text wraps to a third line, the text on that line persists until reboot — same root cause; needs a browser check
 - [?] sometimes launching the game gets stuck on "registering english game files" — user will trace if it happens again
 - [ ] screenshot button doesnt work on firefox
+
+## nix
+
+- [ ] add enableNginx option to the module with proper websocket hookups
+- [ ] make a package that extracts the .vgm files from the [original game](https://archive.org/download/yu-no-pc9801). This should be added to the flake input.
+- [ ] look into security options. like, nspawn container or something.

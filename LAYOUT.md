@@ -131,15 +131,17 @@ missing, the submodule isn't initialised.
 
 ## Frontend / dev-server architecture
 
-- `frontend/server.js`: Express static server on **8081** + `ws` WebSocket file
-  server on **8082**. Both bind all interfaces by default, so the dev server is
-  reachable from other devices on the LAN (e.g. `http://<lan-ip>:8081`) and via
-  Tailscale. The client builds its WS URL from `location.hostname`, so it follows
-  whichever address the page was loaded from. It also serves
-  `GET /api/game-files-version` (see below). Ports, bind host, and the
-  `Games/YUNO`, `wasm/`, and `audio/` locations default to the in-repo layout
-  but are environment-overridable (`PORT`, `WS_PORT`, `HOST`, `YUNO_GAME_DIR`,
-  `WASM_DIR`, `AUDIO_DIR`) — that's how the NixOS service below drives it.
+- `frontend/server.js`: Express static server on **8081**, with the game-files
+  WebSocket at **`/ws` on the same port** (the HTTP server is upgraded there,
+  so one proxy — e.g. nginx — fronts both). Binds all interfaces by default,
+  so the dev server is reachable from other devices on the LAN (e.g.
+  `http://<lan-ip>:8081`) and via Tailscale. The client builds its WS URL from
+  `location.host` + protocol, so it follows whichever address the page was
+  loaded from. It also serves `GET /api/game-files-version` (see below). Port,
+  bind host, and the `Games/YUNO`, `wasm/`, and `audio/` locations default to
+  the in-repo layout but are environment-overridable (`PORT`, `HOST`,
+  `YUNO_GAME_DIR`, `WASM_DIR`, `AUDIO_DIR`) — that's how the NixOS service
+  below drives it.
 - WS protocol (JSON control frames + raw binary frames on one socket):
   `{type:'list'}` → `{type:'list', files:[{name,size}], dirs:[{name,count,size}]}`;
   `{type:'download', name}` → `download-start` + binary chunks + `progress`* +
@@ -181,10 +183,11 @@ missing, the submodule isn't initialised.
 - NixOS hosting: `nix/module.nix`, exposed as `nixosModules.default`.
   Two flake packages feed it: `packages.web` (frontend + npm deps via
   buildNpmPackage, flattened so `$out/server.js` runs standalone) and
-  `packages.wasm` (wasm-pack build). `services.yuno-web` takes a required
-  `gameDir` plus optional `audioDir`, `port`/`wsPort`/`host`, and
-  `user`/`group`; game files never enter the store — point `gameDir` at a
-  directory the service user can read. The wasm package's `buildPhase` needs
+  `packages.wasm` (wasm-pack build). `services.yuno-web` takes optional
+  `gameDir`/`audioDir` (game files default to the pinned archive package),
+  `port`/`host`, `enableNginx`/`nginxHttpPort` (nginx fronts the page and the
+  `/ws` upgrade on one port; node then binds 127.0.0.1), and `user`/`group`.
+  The wasm package's `buildPhase` needs
   two workarounds: a writable HOME (wasm-pack caches there; nix builds run
   with `/homeless-shelter`) and `RUSTC` forced to the flake toolchain, whose
   rustc links wasm32 internally while buildRustPackage's wants an external

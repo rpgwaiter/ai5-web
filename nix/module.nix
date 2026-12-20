@@ -74,9 +74,9 @@ in {
       type = lib.types.str;
       default = "0.0.0.0";
       description = ''
-        Address the servers bind (0.0.0.0 by default, as the dev server does).
+        Address the server binds (0.0.0.0 by default, as the dev server does).
         When enableNginx is true the node server always binds 127.0.0.1 and
-        this option instead picks where nginx listens.
+        nginx listens on nginxHttpPort instead.
       '';
     };
 
@@ -86,25 +86,21 @@ in {
       description = "HTTP port: the page, /wasm, /audio, /voice, and the game-files version API. With enableNginx this is nginx's backend, not the public port.";
     };
 
-    wsPort = lib.mkOption {
-      type = lib.types.port;
-      default = 8082;
+    enableNginx = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
       description = ''
-        WebSocket port: game-file listing and binary streaming. The page
-        connects to ws://<host>:8082 directly (frontend/downloader.js), so
-        with enableNginx nginx listens on this port and the node server
-        moves to wsBackendPort.
+        Front the site with nginx. The node server then binds 127.0.0.1
+        only and nginx listens on nginxHttpPort; the game-files WebSocket
+        lives at /ws on that same port (the node server upgrades the HTTP
+        server there), so a single proxy location covers page and WS.
       '';
     };
 
-    wsBackendPort = lib.mkOption {
+    nginxHttpPort = lib.mkOption {
       type = lib.types.port;
-      default = 18082;
-      description = ''
-        Port the node WebSocket server binds when enableNginx is true;
-        nginx forwards wsPort to it. Unused when nginx is off (the server
-        then binds wsPort directly).
-      '';
+      default = 80;
+      description = "Port nginx listens on when enableNginx is true.";
     };
 
     user = lib.mkOption {
@@ -142,14 +138,8 @@ in {
             else cfg.gameFilesPackage;
           WASM_DIR = cfg.wasmDir;
           PORT = toString cfg.port;
-          # With nginx in front, the page hardcodes ws://<host>:8082, so nginx
-          # takes the public wsPort and the node WS server moves to a
-          # localhost-only port. The node server binds 127.0.0.1 only then.
-          WS_PORT = toString (
-            if cfg.enableNginx
-            then cfg.wsBackendPort
-            else cfg.wsPort
-          );
+          # With nginx in front the server binds localhost only; nginx
+          # proxies everything, including the /ws upgrade.
           HOST =
             if cfg.enableNginx
             then "127.0.0.1"
@@ -169,6 +159,19 @@ in {
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         PrivateTmp = true;
+      };
+    };
+
+    # One proxy location covers the page and the /ws WebSocket upgrade
+    # (proxyWebsockets sets the Upgrade/Connection headers).
+    services.nginx = lib.mkIf cfg.enableNginx {
+      enable = lib.mkDefault true;
+      virtualHosts."yuno-web" = lib.mkIf cfg.enable {
+        listen = [{ addr = "0.0.0.0"; port = cfg.nginxHttpPort; }];
+        locations."/" = {
+          proxyPass = "http://127.0.0.1:${toString cfg.port}";
+          proxyWebsockets = true;
+        };
       };
     };
   };

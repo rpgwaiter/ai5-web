@@ -260,7 +260,8 @@ export class GameFileDownloader {
   // ---------------------------------------------------------------- WebSocket
 
   connect() {
-    const url = `ws://${location.hostname}/ws`;
+    // Same-origin /ws (the server upgrades the HTTP port); wss under https.
+    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
     this.log(`Connecting to ${url} ...`);
     this.ws = new WebSocket(url);
     this.ws.binaryType = 'arraybuffer';

@@ -1,6 +1,7 @@
 // YU-NO Web Engine dev server
 // - HTTP (8081): static frontend + wasm output + game-files version API
-// - WebSocket (8082): game file listing and binary streaming from Games/YUNO/
+// - WebSocket at /ws on the same port: game file listing and binary
+//   streaming from Games/YUNO/
 //
 // Protocol (client -> server, JSON text frames):
 //   {type:'list'}                -> {type:'list', files:[{name,size}], dirs:[{name,count,size}]}
@@ -33,7 +34,6 @@ const AUDIO_DIR = process.env.AUDIO_DIR ?? join(__dirname, '..', 'audio');
 // YU-NO VGM rips for the on-page OPNA player test tool (vgm/, git-ignored).
 const VGM_DIR = process.env.VGM_DIR ?? join(__dirname, '..', 'vgm');
 const PORT = Number(process.env.PORT ?? 8081);
-const WS_PORT = Number(process.env.WS_PORT ?? 8082);
 const HOST = process.env.HOST ?? '0.0.0.0';
 
 // Backpressure thresholds for streaming large archives
@@ -128,9 +128,9 @@ app.get('/api/game-files-version', async (_req, res) => {
   }
 });
 
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);
-  console.log(`WebSocket file server: ws://localhost:${WS_PORT}`);
+  console.log(`Game-files WebSocket: ws://localhost:${PORT}/ws`);
   console.log(`Game files: ${GAMES_DIR}`);
 });
 
@@ -161,7 +161,9 @@ async function dirStats(dirPath) {
   return { count, size };
 }
 
-const wss = new WebSocketServer({ port: WS_PORT, host: HOST });
+// Same HTTP server, upgraded at /ws (the page connects to /ws on the
+// origin, so nginx can front both with one proxy).
+const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', (ws) => {
   console.log('[ws] client connected');

@@ -65,6 +65,6 @@
 
 ## nix
 
-- [x] add enableNginx option to the module with proper websocket hookups — `enableNginx`, `nginxHttpPort`, `wsBackendPort`; nginx fronts the page + the game-files WebSocket (`proxyWebsockets`), node binds 127.0.0.1 only
+- [x] add enableNginx option to the module with proper websocket hookups — WS moved to `/ws` on the main HTTP port (server.js upgrades the same server; downloader connects same-origin), so `enableNginx` + `nginxHttpPort` suffice: one `proxyPass` location with `proxyWebsockets`, node binds 127.0.0.1 only
 - [x] make a package that extracts the .vgm files from the original game — `nix/vgm-files.nix` → `.#vgm`; the archive.org item is disk images, so the rips come from the VGMRips pack, pinned track-by-track
 - [-] look into security options. like, nspawn container or something.

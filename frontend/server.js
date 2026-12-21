@@ -67,7 +67,11 @@ app.get('/voice/:dir/:file', (req, res) => {
   if (!['VOICE_A', 'VOICE_B', 'VOICE_C'].includes(dir)) return res.status(404).end();
   const file = req.params.file.toLowerCase();
   if (!file.endsWith('.ogg')) return res.status(404).end();
-  const p = join(GAMES_DIR, dir, file);
+  // Express decodes params after matching, so %2F in the raw path becomes
+  // a separator here; keep the joined path inside the voice dir.
+  const root = join(GAMES_DIR, dir);
+  const p = join(root, file);
+  if (!resolve(p).startsWith(root + sep)) return res.status(404).end();
   if (existsSync(p)) res.sendFile(p);
   else res.status(404).end();
 });

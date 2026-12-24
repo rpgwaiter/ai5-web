@@ -10,6 +10,8 @@
 //   {type:'download-dir', name}  -> streams every file in a top-level directory,
 //                                    one at a time, using the per-file messages above
 //                                    (names are "DIR/FILE"), ending with {type:'dir-complete',name}
+//   {type:'cancel'}              -> aborts the in-flight file and drops anything
+//                                    still queued on this connection
 //
 // Downloads are serialized per connection: one file at a time, so binary chunks
 // can be unambiguously attributed by the client. Backpressure uses a polling
@@ -300,6 +302,9 @@ wss.on('connection', (ws) => {
 
   async function processQueue() {
     if (streaming) return;
+    // The flag only guards an in-flight stream; a cancel that arrived while
+    // idle must not poison the next batch.
+    abortCurrent = false;
     streaming = true;
     while (queue.length > 0 && ws.readyState === ws.OPEN && !abortCurrent) {
       const item = queue.shift();
@@ -309,7 +314,6 @@ wss.on('connection', (ws) => {
         await streamFile(item.name);
       }
     }
-    if (queue.length === 0) abortCurrent = false;
     streaming = false;
   }
 
@@ -331,7 +335,10 @@ wss.on('connection', (ws) => {
       queue.push({ dir: true, name: String(msg.name) });
       processQueue();
     } else if (msg.type === 'cancel') {
+      // Drop the pending queue too, so the connection isn't left with items
+      // no stream will ever pick up.
       abortCurrent = true;
+      queue.length = 0;
     } else {
       sendJson({ type: 'error', message: `unknown request type: ${msg.type}` });
     }

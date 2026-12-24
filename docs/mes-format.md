@@ -390,6 +390,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 28 | Game-cursor bitmaps are pre-extracted from AI5WIN.EXE's PE resources (`cursor.rs`, a port of `cursor_init`/`read_cursors`/`read_cursor` in `src/cursor.c`) by the `cursor_extract` example into `frontend/cursors/` (git-ignored) and shown as a CSS `cursor: url(...)` on the canvas, driven by `get_cursor_state` (`loaded/visible/current/frames/animating`). The VM tracks the active image index (`cursor_current`, set by `System.Cursor.function[4]`); the frontend alternates the two animation frames every 500 ms while animating | C hands bitmaps to the OS as hardware cursors (`SDL_CreateColorCursor`/`SDL_CreateCursor`) and alternates frames on an SDL timer (`anim_cb`, `cursor.c`). The browser has no in-page hardware cursor, so the CSS cursor is the equivalent. `cursor_load`'s `nr_cursors` bounds check is not reproducible at runtime (no exe in wasm); unknown indices fall back to the system pointer. Palette indices past `colors_used` read as black instead of C's uninitialized stack |
 | 29 | Audio playback is host-driven: the VM tracks channel state (game volume 0-31, fades, `is_playing`/`is_fading`) and records play/stop/volume/fade events (`audio.rs`, port of `channel_*` in `src/audio_sdl_mixer.c` + `classics_audio`'s volume helpers); the worker drains them after each run and forwards them to the main-thread Web Audio player (`frontend/audio.js`), which fetches pre-extracted track WAVs (`audio_extract` on MUSIC.ARC/EFFECT.ARC into `audio/`, git-ignored) and decodes them with `decodeAudioData`. One-shot SE lengths go back to the engine via `audio_set_duration` so playback can end. C's two fade flavours (`channel_fade` ramps the chunk volume, `channel_mixer_fade` the channel volume) collapse into one gain ramp | C plays through SDL_mixer inside the engine; Web Audio needs the main thread and the 1.8 GB MUSIC.ARC must never enter the page. The entries are plain PCM WAV (C opens the archives `ARCHIVE_RAW` — asset.c — and hands them to `Mix_LoadWAV_RW`), so the browser decodes them natively; C's `pack_wav`/AWD-PCM path only applies to `.awd` archives, which YU-NO has none of. A track that fails to fetch leaves the engine thinking it still plays (logged, not fatal). C's `audio_update` fade throttle uses a `prev_fade_t` that is never assigned after init, so it never actually skips; the port runs the fade checks every call (same behaviour, no dead static) |
 | 30 | Emulator-style save states: `Vm::save_state`/`Vm::load_state` (`state.rs`) snapshot the whole VM — memory, surfaces + palette, animation streams, audio channel state, ip/stack/procedures/mes/call stacks, menu and park state, input queue, save overlay/writes, cursor and rng/clock state — as a versioned hand-rolled little-endian codec; wasm exports `save_state`/`load_state` and the frontend's "Save states" panel captures into IndexedDB, restores and exports files | C has no counterpart: it restarts from the script. Port-only debug feature for jumping between game states. Host-owned pieces are excluded: `GameFiles`, the `now_ms` clock, the step budget, the font caches (re-rasterised on demand) and the audio event queue (dropped on restore so stale notifications never replay) |
+| 31 | Image effects (`util_blink_fade`/`util_fade`/`util_copy_progressive`/`util_fade_progressive`, UTIL 5/10/20/21, `src/effect.c`) run as C does — a loop of pixel steps with `transition_update` waits between them — via `anim_execute` + `wait_real(step_ms)`, budget-parkable through `pending_effect` so a parked run re-applies the same idempotent step on resume. Dither-fill source reads and destination writes are clipped to surface bounds, and `config.transition_speed` is taken as 1 | C's `gfx_fade_down`/`gfx_fade_right` copy and sample whole rows of the clipped width from the source surface with no bounds check (and `gfx_blink_fade` memsets its top four rows unconditionally), so the reference can read or write past a smaller surface; the port clips rather than mirror the overrun. `transition_update` scales each step by `config.transition_speed`, which is 1.0 in `src/main.c`, so the port waits the raw 4 ms (progressive) / 10 ms (dither) values. These UTIL paths animate like C, unlike SYS 10 fn 20, which still completes immediately (divergence 19) |
 
 ---
 
@@ -428,7 +429,8 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | --- | --- | --- |
 | 1 | classics_get_text_colors | STUB |
 | 3 | util_noop | OK |
-| 5, 6, 10, 12, 20, 21 | blink, scale, fade, pixelate, copy_progressive, fade_progressive | STUB |
+| 5, 10, 20, 21 | blink, fade, copy_progressive, fade_progressive | OK (background transition effects ported from `src/effect.c` — animated pixel-step loops with `transition_update` waits, budget-parkable via `pending_effect`; see divergence 31) |
+| 6, 12 | scale, pixelate | STUB |
 | 8 | util_invert_colors | OK (XOR 0xF on surface 0 with raw pixel params — the same `gfx_invert_colors` as SYS 10 fn 6) |
 | 11 | util_savedata_stash_name | OK |
 | 14 | util_get_time | OK (stopwatch: param 0 records the start tick, later calls write elapsed hours/minutes/seconds to var16[7]/[12]/[18]) |
@@ -437,7 +439,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | 16 | util_delay | OK (waited; real-time wait pumping `anim_execute` each pass, like C's `vm_timer_tick` loop) |
 | 19, 22 | anim_save_running, anim_running | OK (var16[18] reflects the animation engine; the save-side per-stream flag array is not stored) |
 | 26 | util_yume | ERROR (not ported) |
-| 200 | util_copy | STUB |
+| 200 | util_copy | OK (plain `gfx_copy` of the raw-pixel rect — no 8x scaling, unlike SYS 10) |
 | 201 | util_bgm_play | OK (bgm play). MUSICMODE.MES forces the BGM to full volume first, like C |
 | 202, 203 | bgm / se is_playing | OK — var16[18] from the VM's channel state; one-shot SE playback ends when the host reports the track length |
 | 210 | util_get_ticks | OK (virtual clock) |
@@ -458,8 +460,11 @@ input. START.MES reaches it and waits.
    a Kosugi fallback (§7 rows 15-16).
 2. **Glyph rendering.** The font lives in the executable or a data file. Find
    the source (`src/text.c`, `gfx_text_draw_glyph`).
-3. **Graphics operations** (SYS 10, UTIL 5-21, 200). Port `gfx.c` copy, mask,
-   fill, swap, and fade.
+3. **Graphics operations** (SYS 10, UTIL 5-21, 200). Mostly ported: copy,
+   mask, fill, swap and invert (SYS 10), the background transition effects —
+   blink, fade, copy_progressive, fade_progressive (UTIL 5/10/20/21,
+   `src/effect.c`, §7 row 31) — and plain copy (UTIL 200). Remaining:
+   horizontal scale and pixelate (UTIL 6/12).
 4. **Audio.** Out of scope until the title screen is interactive. Animation is
    ported (`anim.rs`, S4); progressive per-frame presentation is wired
    (section 7, rows 22/27).

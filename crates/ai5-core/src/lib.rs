@@ -8,6 +8,7 @@ pub mod arc;
 pub mod audio;
 pub mod config;
 pub mod cursor;
+pub mod effects;
 pub mod font;
 pub mod gp8;
 pub mod graphics;

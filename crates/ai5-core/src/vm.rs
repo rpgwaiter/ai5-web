@@ -14,6 +14,7 @@
 
 use crate::anim::{AnimEngine, AnimError, AnimState, AnimType};
 use crate::audio::{AudioEvent, AudioState, fade_time, volume_db, Fade, CH_BGM, CH_SE0, CH_VOICE0};
+use crate::effects::Effect;
 use crate::font::{sjis_char2unicode, FontLibrary};
 use crate::gp8;
 use crate::graphics::GraphicsState;
@@ -478,6 +479,12 @@ pub struct Vm {
     /// Like `pending_wait`, consumed on statement re-dispatch so the fade
     /// resumes mid-interpolation instead of restarting (docs §7).
     pending_fade: Option<([[u8; 4]; 256], Vec<[u8; 4]>, u32, u32)>,
+    /// Image-effect step (`Effect::apply`) interrupted by a budget park: the
+    /// effect `kind()` tag and the step index already applied. Like
+    /// `pending_wait`/`pending_fade`, consumed on statement re-dispatch so the
+    /// effect re-applies that one idempotent step and continues instead of
+    /// restarting (docs §7).
+    pending_effect: Option<(u8, u32)>,
     trace: Vec<String>,
 }
 
@@ -553,6 +560,7 @@ impl Vm {
             budget_deadline: None,
             pending_wait: None,
             pending_fade: None,
+            pending_effect: None,
             trace: Vec::new(),
         }
     }
@@ -3421,6 +3429,46 @@ impl Vm {
         Ok("OK")
     }
 
+    /// Run an image effect: the `gfx_*` dissolve loops of `src/effect.c`,
+    /// reached from `util_blink_fade` / `util_fade` / `util_copy_progressive`
+    /// / `util_fade_progressive` in `src/yuno.c`. C runs each effect as a
+    /// loop of pixel steps with `transition_update` between them — pump
+    /// `vm_peek`, then wait a few ms of real time — so the host renders the
+    /// dissolve as it progresses. The port mirrors that with `anim_execute` +
+    /// `wait_real` per step. A budget park inside `wait_real` re-dispatches
+    /// this statement; the stashed `(kind, step)` makes it re-apply the one
+    /// idempotent step it was on and carry on rather than restart, the shape
+    /// `palette_crossfade` already uses (docs §7).
+    fn run_image_effect(&mut self, effect: Effect) -> R<&'static str> {
+        // C's gfx_* entry points clip first and warn "Invalid ..." without
+        // drawing when nothing would be visible.
+        if !effect.valid(&self.graphics) {
+            return Ok("OK (clipped away)");
+        }
+        let kind = effect.kind();
+        let total = effect.total_steps(&self.graphics);
+        let step_ms = effect.step_ms();
+        // Resume where a budget park left off; otherwise start at step 0.
+        let resume = match self.pending_effect.take() {
+            Some((k, s)) if k == kind => s,
+            _ => 0,
+        };
+        let mut step = resume;
+        while step < total {
+            effect.apply(&mut self.graphics, step);
+            // Stash before waiting: a park here re-dispatches onto this step,
+            // which `apply` repeats idempotently.
+            self.pending_effect = Some((kind, step));
+            // C `transition_update`: mark the surface dirty (the port
+            // redraws it each frame anyway), pump animation, wait step_ms.
+            self.anim_execute();
+            self.wait_real(step_ms)?;
+            step += 1;
+        }
+        self.pending_effect = None;
+        Ok("OK")
+    }
+
     /// `classics_palette` function 0: set the 256-colour display palette from
     /// `memory.palette`, or from a 12-bit RGB value when a colour parameter
     /// is given (`check_rgb_param`: r = bits 4-7, g = bits 8-11, b = bits 0-3,
@@ -3776,13 +3824,58 @@ impl Vm {
                 let ok = self.graphics.invert_colors(dst, x, y, w, h);
                 Ok(if ok { "OK (colors inverted)" } else { "OK (clipped away)" })
             }
-            YunoUtil::BlinkFade
-            | YunoUtil::ScaleH
-            | YunoUtil::Fade
-            | YunoUtil::Pixelate
-            | YunoUtil::CopyProgressive
-            | YunoUtil::FadeProgressive
-            | YunoUtil::Copy => Ok("STUB: image effect not ported"),
+            // Ported from `util_blink_fade` in `src/yuno.c`: no parameters,
+            // fills the background rect with colour 7 then clears it inward
+            // (`gfx_blink_fade(64, 0, 512, 288, 0)`).
+            YunoUtil::BlinkFade => self.run_image_effect(Effect::BlinkFade),
+            // Ported from `util_fade` in `src/yuno.c`: x/w are in 8-pixel
+            // cells (C scales them by 8) while y/h are pixels; the down flag
+            // picks `gfx_fade_down` vs `gfx_fade_right`, and the src flag
+            // selects surface 2 as the dissolve source or -1 (fade to black).
+            YunoUtil::Fade => {
+                let (x, y, w, h) = self.graphics_corner_params(p, 1)?;
+                let dst_raw = self.expr_param(p, 5)?;
+                let down = self.expr_param(p, 6)? == 1;
+                let use_src = self.expr_param(p, 7)? != 0;
+                let src = if use_src {
+                    Some(self.gfx_surface(2))
+                } else {
+                    None
+                };
+                let dst_i = self.gfx_surface(dst_raw);
+                let effect = if down {
+                    Effect::FadeDown { dst_i, src, x: x * 8, y, w: w * 8, h }
+                } else {
+                    Effect::FadeRight { dst_i, src, x: x * 8, y, w: w * 8, h }
+                };
+                self.run_image_effect(effect)
+            }
+            // Ported from `util_copy_progressive` in `src/yuno.c`: reveal the
+            // pre-rendered surface 2 over `dst_i` (`gfx_copy_progressive(64,
+            // 0, 512, 288, 2, 64, 0, dst_i)`).
+            YunoUtil::CopyProgressive => {
+                let dst_raw = self.expr_param(p, 1)?;
+                let dst_i = self.gfx_surface(dst_raw);
+                self.run_image_effect(Effect::CopyProgressive { dst_i })
+            }
+            // Ported from `util_fade_progressive` in `src/yuno.c`: wipe the
+            // background rect to colour 0 (`gfx_fade_progressive(64, 0, 512,
+            // 288, dst_i)`).
+            YunoUtil::FadeProgressive => {
+                let dst_raw = self.expr_param(p, 1)?;
+                let dst_i = self.gfx_surface(dst_raw);
+                self.run_image_effect(Effect::FadeProgressive { dst_i })
+            }
+            // Ported from `util_copy` in `src/yuno.c`: a plain `gfx_copy` of
+            // the raw-pixel rect (no 8x scaling, unlike SYS 10).
+            YunoUtil::Copy => {
+                let (sx, sy, sw, sh, src_i, dx, dy, dst_i) = self.graphics_rect_params(p, 1)?;
+                let (src, dst) = (self.gfx_surface(src_i), self.gfx_surface(dst_i));
+                let ok = self.graphics.copy(sx, sy, sw, sh, src, dx, dy, dst);
+                Ok(if ok { "OK" } else { "OK (clipped away)" })
+            }
+            // Still stubbed: horizontal scaling and pixelation are not ported.
+            YunoUtil::ScaleH | YunoUtil::Pixelate => Ok("STUB: image effect not ported"),
             // C `util_bgm_play` (`src/yuno.c`): MUSICMODE.MES forces the BGM
             // to full volume first — a previous fade-out can leave the music
             // room silent — then plays without the same-file check.
@@ -5196,6 +5289,80 @@ mod tests {
         assert_eq!(vm.run_util(YunoUtil::InvertColors, &p).unwrap(), "OK (colors inverted)");
         assert_eq!(vm.graphics.surfaces[0].pixels[4 * 640 + 4], 0b0011_0011 ^ 0xf);
         assert_eq!(vm.graphics.surfaces[0].pixels[5 * 640 + 5], 0b0011_0011 ^ 0xf);
+    }
+
+    #[test]
+    fn util_copy_progressive_reveals_surface2() {
+        // C `util_copy_progressive` (UTIL 20): gfx_copy_progressive(64, 0,
+        // 512, 288, 2, 64, 0, dst_i) — reveal surface 2's background rect
+        // over dst_i.
+        let mut vm = vm_with(&[]);
+        // Surface 2 holds the "new" background; surface 0 still shows the old one.
+        for y in 0..288 {
+            for x in 64..576 {
+                vm.graphics.surfaces[2].pixels[y * 640 + x] = ((x + y) % 16) as u8;
+                vm.graphics.surfaces[0].pixels[y * 640 + x] = 5;
+            }
+        }
+        // now_ms counts 1 ms per call so the per-step waits finish without
+        // sleeping in real time (same trick the crossfade tests use).
+        let calls = std::cell::Cell::new(0u32);
+        vm.now_ms = Box::new(move || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            assert!(n <= 20_000, "copy_progressive wait did not terminate");
+            n
+        });
+        let p = ParamList {
+            params: vec![VmParam::Expr(20), VmParam::Expr(0)], // dst_i = 0
+        };
+        assert_eq!(vm.run_util(YunoUtil::CopyProgressive, &p).unwrap(), "OK");
+        // The destination background rect now mirrors surface 2.
+        assert_eq!(
+            vm.graphics.surfaces[0].pixels[100 * 640 + 200],
+            vm.graphics.surfaces[2].pixels[100 * 640 + 200]
+        );
+        assert_ne!(vm.graphics.surfaces[0].pixels[100 * 640 + 200], 5);
+    }
+
+    #[test]
+    fn util_fade_scales_cells_by8_and_fades_to_black() {
+        // C `util_fade` (UTIL 10): x/w arrive in 8-pixel cells and C scales
+        // them by 8 (y/h stay in pixels); src flag 0 fades to colour 0 and
+        // down flag 1 picks gfx_fade_down. A cell x=1 must land at pixel x=8.
+        let mut vm = vm_with(&[]);
+        for y in 0..288 {
+            for x in 0..200 {
+                vm.graphics.surfaces[0].pixels[y * 640 + x] = 5;
+            }
+        }
+        let calls = std::cell::Cell::new(0u32);
+        vm.now_ms = Box::new(move || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            assert!(n <= 20_000, "fade wait did not terminate");
+            n
+        });
+        // x=1, y=0, br_x=20, br_y=287 -> rect (8, 0, 160, 288) after the *8.
+        let p = ParamList {
+            params: vec![
+                VmParam::Expr(10),
+                VmParam::Expr(1),   // x (cell)
+                VmParam::Expr(0),   // y
+                VmParam::Expr(20),  // br_x (cell)
+                VmParam::Expr(287), // br_y
+                VmParam::Expr(0),   // dst_i
+                VmParam::Expr(1),   // down
+                VmParam::Expr(0),   // src flag -> -1 (fade to black)
+            ],
+        };
+        assert_eq!(vm.run_util(YunoUtil::Fade, &p).unwrap(), "OK");
+        // Inside the scaled rect: cleared to 0.
+        assert_eq!(vm.graphics.surfaces[0].pixels[0 * 640 + 8], 0); // left edge
+        assert_eq!(vm.graphics.surfaces[0].pixels[0 * 640 + 167], 0); // right edge (8+160-1)
+        // Outside: untouched — proves the *8 cell scaling landed the rect at x=8.
+        assert_eq!(vm.graphics.surfaces[0].pixels[0 * 640 + 1], 5);
+        assert_eq!(vm.graphics.surfaces[0].pixels[0 * 640 + 168], 5);
     }
 
     #[test]

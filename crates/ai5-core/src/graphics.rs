@@ -77,7 +77,7 @@ impl Default for GraphicsState {
 /// Rectangle clip shared by the copy operations: ports `gfx_copy_clip` in
 /// `src/gfx.c`. Returns the clipped source rect and destination origin, or
 /// `None` when nothing would be drawn (C warns "Invalid copy").
-fn copy_clip(
+pub(crate) fn copy_clip(
     src: &Surface,
     src_x: i32,
     src_y: i32,
@@ -128,7 +128,7 @@ fn copy_clip(
 
 /// Rectangle clip for the fill/swap operations: ports `gfx_fill_clip` in
 /// `src/gfx.c`. Returns the clipped rect or `None` (C warns "Invalid fill").
-fn fill_clip(s: &Surface, x: i32, y: i32, mut w: i32, mut h: i32) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn fill_clip(s: &Surface, x: i32, y: i32, mut w: i32, mut h: i32) -> Option<(i32, i32, i32, i32)> {
     let (mut rx, mut ry) = (x, y);
     if rx < 0 {
         w += rx;

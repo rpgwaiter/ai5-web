@@ -22,21 +22,32 @@ ai5-sdl2 supports voice:
   beyond, allstars, doukyuusei, kakyuusei…). Games like isaku wire these to
   `audio_voice_play` (`src/isaku/isaku.c:251`).
 
-## What YU-NO specifically has (game level: no)
+## What stock YU-NO has (game level: no) — and what the English build has
 
 - YU-NO's System table is `mes_sys_classics` (`system.c:995`): slots 0-23
   with **no Voice node** (slot 6 is empty; isaku's table has
-  `[6] = sys_voice`). So YU-NO scripts cannot call `System.Voice`.
+  `[6] = sys_voice`). So stock YU-NO scripts cannot call `System.Voice`.
 - `src/yuno.c` defines `FLAG_VOICE_ENABLE = 0x0100` (line 1067) and nothing
   else voice-related. The flag exists; no handler reads it.
-- Empirical check: all **904** `zMES.ARC` entries disassembled
-  (`mes_dump_full` loop). Result: zero voice references — no `voice`
-  strings, no out-of-range SYS calls. SYS numbers used:
-  0, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 18 — all inside the classics table.
-  (The `str("yuno_0X.wav")` params are music tracks, not voice.)
+- **Corrected 2026-12-24.** The first pass here disassembled the `zMES.ARC`
+  entries with `mes_dump_full` and concluded "zero voice references." That
+  was wrong: `mes_dump_full` **panics** on these voice-patched scripts
+  ("Unrecognized statement opcode"), so the disassembly loop silently skipped
+  the very entries that carry voice. Scanning the *decompressed* bytes
+  instead (`voice_scan` example) finds real voice references in the English
+  TLWiki build: `VOICE_A/B/C\####.wav` names — e.g. `VOICE_C\0280.wav`
+  (64 refs), `VOICE_B\0382.wav`, `VOICE_A\6841.wav` — plus `SFX\SFX###.WAV`
+  effect clips. They are played through `System.Audio` **function 3 (SE
+  play, channel 1)**, *not* `System.Voice`; the byte pattern is
+  `0d 05 ff 02 03 ff 01 "VOICE_C\0280.wav" 00`. There are zero `0d 06`
+  (SYS Voice) bytes anywhere, which is why the SYS-6 overlay never fired.
 
-Conclusion: the game data never asks for voice. Whatever plays voice in the
-Windows fan setup is engine-internal or hook-driven, not script-driven.
+Conclusion (corrected): the English build's scripts **do** ask for voice —
+by name, `VOICE_X\####.wav`, over the ordinary SE path. On Windows
+oggjack.dll intercepts those `CreateFileA` opens (the name contains
+"voice") and serves `VOICE_X/####.ogg` in memory. Stock Japanese YU-NO
+still has no voice trigger, so the SYS-6 / voice-channel overlay remains
+dormant there.
 
 ## The fan voice pack (how it works on Windows)
 
@@ -106,6 +117,28 @@ Web-side notes for whenever voice gets implemented: the browser decodes OGG
 natively (`decodeAudioData`) — no decoder library needed; voice channels
 map to two `AUDIO_CH_VOICE` equivalents; the toggle is a UI flag that gates
 the trigger, mirroring `FLAG_VOICE_ENABLE`.
+
+### Implemented for the English build (2026-12-24)
+
+The English TLWiki scripts name their clips (`VOICE_X\####.wav`) and play
+them over `System.Audio` fn 3 (SE channel), so no deep RE of `AI5WIN.EXE`
+or mapping table is needed — the clip id is already in the script. The web
+port mirrors oggjack.dll's "name contains voice" interception:
+
+- `frontend/audio.js` `isVoiceTrack(ev)` treats a track as voice when it
+  arrives on a voice channel (4/5) **or** its name matches `/voice/i`;
+  `voiceUrl` then maps `VOICE_C\0280.wav` → `/voice/VOICE_C/0280.ogg`
+  (the dev server upper-cases the dir, lower-cases the file, and serves it
+  from `Games/YUNO/VOICE_C/`). The game-file downloader's `voiceClipForUrl`
+  answers the same URL from the cached zip when present.
+- The voice toggle gates playback: `AudioPlayer.voiceEnabled` (kept in sync
+  with the UI and `set_voice_enabled` in `frontend/main.js`) skips
+  voice-named tracks while off. SE/BGM tracks (`se##.wav`, `yuno_##.wav`)
+  never match, so normal audio is unaffected.
+
+Still open: `SFX\SFX###.WAV` effect clips are referenced the same way but
+live under `Games/YUNO/SFX/` and are not served by any route yet (they
+404), so those effects are silent in the browser.
 
 ## Static RE progress (AI5WIN.EXE, objdump disassembly captured)
 

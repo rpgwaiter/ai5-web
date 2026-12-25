@@ -36,6 +36,9 @@ export class AudioPlayer {
     // in the game-file store answer through it; null falls back to the
     // dev-server /voice route below.
     this.voiceProvider = null;
+    // Fan voice overlay toggle (main.js keeps it in sync with the UI and the
+    // engine). Off means voice-named tracks are not played.
+    this.voiceEnabled = false;
     // Sound engine: 'wav' (default, track files via Web Audio) or 'opna'
     // (YM2608 chip emulation via the wasm OpnaChip; see opna.js). The
     // selector in the UI persists the choice and calls setEngine.
@@ -79,10 +82,18 @@ export class AudioPlayer {
     }
   }
 
+  // A track is a fan voice clip when it arrives on a voice channel (SYS
+  // Voice) or when the script names one explicitly — the English TLWiki
+  // build plays `VOICE_A/B/C\####.wav` clips through an SE channel, exactly
+  // the names oggjack.dll intercepts on Windows by looking for "voice".
+  isVoiceTrack(ev) {
+    return ev.channel >= CH_VOICE0 || /voice/i.test(ev.name);
+  }
+
   urlFor(ev) {
-    // Voice channels play fan-pack clips through the /voice route, which
-    // normalises the hook's lowercased names (docs/voice-lines.md).
-    if (ev.channel >= CH_VOICE0) return this.voiceUrl(ev.name);
+    // Voice clips play through the /voice route, which normalises the hook's
+    // lowercased names (docs/voice-lines.md), on any channel.
+    if (this.isVoiceTrack(ev)) return this.voiceUrl(ev.name);
     const dir = CHANNEL_DIRS[ev.channel];
     if (!dir) {
       console.warn(`[audio] channel ${ev.channel} has no track source`);
@@ -93,8 +104,10 @@ export class AudioPlayer {
     return `/audio/${dir}/${ev.name.toUpperCase()}`;
   }
 
-  // Fan-pack clips live as lowercase `####.ogg` under uppercase VOICE_*
-  // dirs; the engine emits "VOICE_X/NNNN" and the route fixes the case.
+  // Fan-pack clips live under uppercase VOICE_* dirs. The file casing varies
+  // — VOICE_A/B are all `####.ogg`, but VOICE_C also ships `A###.ogg` /
+  // `B###.ogg` — and scripts reference them with that casing, so keep the
+  // name as-is (the /voice route matches case-insensitively as a fallback).
   voiceUrl(name) {
     // The voice patch's names may use `\` separators and a `.wav` extension;
     // ai5-sdl2 converts `\` to `/` and swaps `.wav` -> `.ogg` (asset.c:146),
@@ -106,7 +119,7 @@ export class AudioPlayer {
       return null;
     }
     const dir = norm.slice(0, slash).toUpperCase();
-    let file = norm.slice(slash + 1).toLowerCase();
+    let file = norm.slice(slash + 1);
     const dot = file.lastIndexOf('.');
     if (dot >= 0) file = file.slice(0, dot) + '.ogg';
     else file += '.ogg';
@@ -118,6 +131,10 @@ export class AudioPlayer {
     // OPNA equivalent until the PC-98 music data is extracted (opna.js). The
     // chip pump renders instead, so track playback is skipped here.
     if (this.engine === 'opna') return;
+    // Voice overlay: fan clips (however the script names them) only play
+    // while the toggle is on. The engine gates its SYS-Voice path with the
+    // same flag; these SE-routed clips are gated here.
+    if (this.isVoiceTrack(ev) && !this.voiceEnabled) return;
     const url = this.urlFor(ev);
     if (!url) return;
     const ch = ev.channel;

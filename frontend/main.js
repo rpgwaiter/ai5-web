@@ -771,11 +771,15 @@ function wireDisplayToolbar() {
   });
   document.addEventListener('fullscreenchange', applyCanvasSize);
   applyCanvasSize();
-  // Fan-pack voice overlay: stock YU-NO has no voice trigger, so playback
-  // is off until this toggle is on (docs/voice-lines.md).
+  // Fan-pack voice overlay: playback is off until this toggle is on. The
+  // flag gates both the engine's SYS-Voice path and the SE-routed
+  // `VOICE_*\####.wav` clips the English build scripts ask for
+  // (docs/voice-lines.md).
   voiceToggle.checked = localStorage.getItem('voice-on') === '1';
+  audioPlayer.voiceEnabled = voiceToggle.checked;
   voiceToggle.addEventListener('change', () => {
     localStorage.setItem('voice-on', voiceToggle.checked ? '1' : '0');
+    audioPlayer.voiceEnabled = voiceToggle.checked;
     callEngine('set_voice_enabled', [voiceToggle.checked]).catch(() => {});
   });
 }

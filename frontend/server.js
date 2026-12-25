@@ -20,7 +20,7 @@
 
 import express from 'express';
 import { WebSocketServer } from 'ws';
-import { createReadStream, existsSync } from 'fs';
+import { createReadStream, existsSync, readdirSync } from 'fs';
 import { readdir, stat } from 'fs/promises';
 import { createHash } from 'crypto';
 import { fileURLToPath } from 'url';
@@ -60,22 +60,39 @@ app.get('/fonts/msgothic.ttc', (_req, res) => {
   if (existsSync(p)) res.sendFile(p);
   else res.status(404).end();
 });
-// Fan-pack voice clips (docs/voice-lines.md): the hook's names are
-// lowercased but the pack's directories are uppercase, so the dir is
-// uppercased and the file lowercased here. Restricted to .ogg inside the
-// three VOICE_* dirs.
+// Fan-pack voice clips (docs/voice-lines.md): the script's names carry the
+// pack's own casing (`VOICE_C\A854.wav`), and the pack mixes lowercase
+// `0000.ogg` with uppercase `A###.ogg`/`B###.ogg` in VOICE_C — so match the
+// file case-insensitively. Restricted to .ogg inside the three VOICE_* dirs.
+const voiceDirCache = new Map(); // root -> readdirSync listing (pack is static)
+function voiceFileIgnoreCase(root, file) {
+  let entries = voiceDirCache.get(root);
+  if (entries === undefined) {
+    try {
+      entries = readdirSync(root);
+      voiceDirCache.set(root, entries);
+    } catch {
+      return null;
+    }
+  }
+  const lower = file.toLowerCase();
+  for (const e of entries) if (e.toLowerCase() === lower) return join(root, e);
+  return null;
+}
 app.get('/voice/:dir/:file', (req, res) => {
   const dir = req.params.dir.toUpperCase();
   if (!['VOICE_A', 'VOICE_B', 'VOICE_C'].includes(dir)) return res.status(404).end();
-  const file = req.params.file.toLowerCase();
-  if (!file.endsWith('.ogg')) return res.status(404).end();
+  const file = req.params.file;
+  if (!/\.ogg$/i.test(file)) return res.status(404).end();
   // Express decodes params after matching, so %2F in the raw path becomes
   // a separator here; keep the joined path inside the voice dir.
   const root = join(GAMES_DIR, dir);
   const p = join(root, file);
   if (!resolve(p).startsWith(root + sep)) return res.status(404).end();
-  if (existsSync(p)) res.sendFile(p);
-  else res.status(404).end();
+  if (existsSync(p)) return res.sendFile(p);
+  const hit = voiceFileIgnoreCase(root, file);
+  if (hit) return res.sendFile(hit);
+  res.status(404).end();
 });
 
 // VGM rips for the page's OPNA player test tool (frontend/vgm-player.js):

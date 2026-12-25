@@ -1027,18 +1027,49 @@ async function main() {
   downloader.onUpdate = updateDownloadButton;
   runTitleBtn.addEventListener('click', runTitleScript);
   clearTraceBtn.addEventListener('click', clearTrace);
+  // Ctrl is level-triggered in C: `sys_wait` (src/sys.c:387) returns while
+  // CTRL is held, so holding Ctrl fast-skips dialogue. The port's input queue
+  // is edge-triggered (one press is consumed by one skip), so while Ctrl is
+  // held we re-feed CTRL to emulate the continuous skip.
+  const CTRL_HOLD_INTERVAL_MS = 40;
+  let ctrlHoldTimer = null;
   window.addEventListener('keydown', (ev) => {
     // The disclaimer gate is up: no game input until it is dismissed.
     if (disclaimerUp) return;
+    const code = KEY_CODES[ev.code];
+    if (code === undefined) return;
+    if (code === 7) { // CTRL — hold to fast-skip
+      if (!ev.repeat) {
+        handleInput(7, ev.code); // the press itself skips one step
+        if (ctrlHoldTimer === null) {
+          ctrlHoldTimer = setInterval(() => handleInput(7, 'ctrl-hold'), CTRL_HOLD_INTERVAL_MS);
+        }
+      }
+      // Only swallow the key when the engine can actually act on it.
+      if (engineParked) ev.preventDefault();
+      return;
+    }
     // C gates each action with input_wait_until_up (input.c): one physical
     // press is one action. Browser auto-repeat would queue extra presses,
     // so only the first keydown counts.
     if (ev.repeat) return;
-    const code = KEY_CODES[ev.code];
-    if (code === undefined) return;
     // Only swallow the key when the engine can actually act on it.
     if (engineParked) ev.preventDefault();
     handleInput(code, ev.code);
+  });
+  window.addEventListener('keyup', (ev) => {
+    if (KEY_CODES[ev.code] === 7 && ctrlHoldTimer !== null) {
+      clearInterval(ctrlHoldTimer);
+      ctrlHoldTimer = null;
+    }
+  });
+  // Focus loss can swallow the keyup; stop the hold-feed so a stuck Ctrl
+  // doesn't keep skipping dialogue in the background.
+  window.addEventListener('blur', () => {
+    if (ctrlHoldTimer !== null) {
+      clearInterval(ctrlHoldTimer);
+      ctrlHoldTimer = null;
+    }
   });
   // C's mouse_event (input.c): left button DOWN -> ACTIVATE, right button
   // DOWN -> CANCEL; other buttons are ignored. mousedown (not click) fires

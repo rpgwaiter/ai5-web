@@ -408,9 +408,20 @@ pub struct Vm {
     /// Completed save writes waiting for the host to persist (name, bytes).
     /// The host stores them (IndexedDB) and re-registers them with the engine.
     save_writes: Vec<(String, Vec<u8>)>,
-    /// Set by `Util.save_animation`; `Util.restore_animation` errors when it
-    /// is clear, matching C's "no saved animation" VM_ERROR.
-    saved_anim: bool,
+    /// `asset_cg_name` (`src/asset.c`): name of the most recently loaded CG.
+    /// Checkpointed by `Util.save_animation`.
+    cur_cg_name: Option<String>,
+    /// `asset_data_name` (`src/asset.c`): name of the most recently loaded
+    /// data file. Checkpointed by `Util.save_animation`.
+    cur_data_name: Option<String>,
+    /// `saved_cg_name`/`saved_data_name` (`src/yuno.c`): stashed by
+    /// `Util.save_animation`, reloaded by `Util.restore_animation`. Restore
+    /// VM_ERRORs when either is unset, matching C's "no saved animation".
+    saved_cg_name: Option<String>,
+    saved_data_name: Option<String>,
+    /// `saved_anim_running[10]` (`src/yuno.c`): which of the first 10 anim
+    /// streams were running at save time; restore restarts them.
+    saved_anim_running: [bool; 10],
     /// `yuno_eng` (`main.c`): the English TLWiki build (AI5ENG.INI). C sets
     /// it once at startup for the `yuno-eng` game name; the host flips it
     /// per run. Switches text drawing to [`Self::draw_text_eng`] and font
@@ -532,7 +543,11 @@ impl Vm {
             stashed_mes_name: None,
             save_overlay: HashMap::new(),
             save_writes: Vec::new(),
-            saved_anim: false,
+            cur_cg_name: None,
+            cur_data_name: None,
+            saved_cg_name: None,
+            saved_data_name: None,
+            saved_anim_running: [false; 10],
             yuno_eng: false,
             eng_x_last: 0,
             eng_x_col_last: 0,
@@ -1012,6 +1027,10 @@ impl Vm {
             self.warn(format!("Failed to read data file \"{}\"", name));
             return;
         };
+        // `asset_data_load` (`src/asset.c`): remember the loaded data file's
+        // name for `Util.save_animation` (set on a successful archive lookup,
+        // before the size check, as in C).
+        self.cur_data_name = Some(name.to_string());
         if off + data.len() > FILE_DATA_SIZE {
             self.warn("Tried to read file beyond end of buffer");
             return;
@@ -2818,7 +2837,39 @@ impl Vm {
             w.string(name);
             w.bytes(data);
         }
-        w.bool(self.saved_anim);
+        // Animation checkpoint state (asset_cg_name/asset_data_name and
+        // saved_anim_running), so it survives park/resume.
+        match &self.cur_cg_name {
+            Some(s) => {
+                w.bool(true);
+                w.string(s);
+            }
+            None => w.bool(false),
+        }
+        match &self.cur_data_name {
+            Some(s) => {
+                w.bool(true);
+                w.string(s);
+            }
+            None => w.bool(false),
+        }
+        match &self.saved_cg_name {
+            Some(s) => {
+                w.bool(true);
+                w.string(s);
+            }
+            None => w.bool(false),
+        }
+        match &self.saved_data_name {
+            Some(s) => {
+                w.bool(true);
+                w.string(s);
+            }
+            None => w.bool(false),
+        }
+        for &b in self.saved_anim_running.iter() {
+            w.bool(b);
+        }
         w.u32(self.check_cursor_start);
         w.u32(self.check_cursor_wait);
         w.u16(self.check_cursor_base_x);
@@ -3045,7 +3096,14 @@ impl Vm {
             let data = r.bytes()?;
             self.save_writes.push((name, data));
         }
-        self.saved_anim = r.bool()?;
+        // Animation checkpoint state (must match save_state's order).
+        self.cur_cg_name = if r.bool()? { Some(r.string()?) } else { None };
+        self.cur_data_name = if r.bool()? { Some(r.string()?) } else { None };
+        self.saved_cg_name = if r.bool()? { Some(r.string()?) } else { None };
+        self.saved_data_name = if r.bool()? { Some(r.string()?) } else { None };
+        for b in self.saved_anim_running.iter_mut() {
+            *b = r.bool()?;
+        }
         self.check_cursor_start = r.u32()?;
         self.check_cursor_wait = r.u32()?;
         self.check_cursor_base_x = r.u16()?;
@@ -3310,14 +3368,24 @@ impl Vm {
         Ok("OK (mes name set)")
     }
 
-    /// `_sys_load_image` / `yuno_load_image`: copy the CG into file_data, decode
-    /// it, draw it (opaque, unverified transparency), and load its palette.
+    /// `yuno_load_image` (`src/yuno.c`): `_sys_load_image(name, dst_surface, 8)`.
     fn load_image(&mut self, p: &ParamList) -> R<&'static str> {
         let name = self.str_param(p, 0)?;
-        let Some(data) = self.files.cg(&name) else {
+        let dst = self.sv16(sys16::DST_SURFACE) as u32;
+        self.load_cg(&name, dst, 8)
+    }
+
+    /// `_sys_load_image` (`src/sys.c`): copy the named CG into file_data at
+    /// `cg_offset`, decode it, draw it onto surface `dst` (x/w scaled by
+    /// `x_mult`) and load its palette. Records the name as the current CG
+    /// asset (`asset_cg_name`, `src/asset.c`) for `Util.save_animation`.
+    fn load_cg(&mut self, name: &str, dst: u32, x_mult: u32) -> R<&'static str> {
+        let Some(data) = self.files.cg(name) else {
             self.warn(format!("Failed to load CG \"{}\"", name));
             return Ok("OK (CG missing, warned)");
         };
+        // `_asset_cg_load` (`src/asset.c`): remember the loaded CG's name.
+        self.cur_cg_name = Some(name.to_string());
         let off = self.mem.sys32(sys32::CG_OFFSET as i64).unwrap_or(0) as usize;
         if off + data.len() > FILE_DATA_SIZE {
             return err("CG data would exceed buffer size");
@@ -3332,20 +3400,20 @@ impl Vm {
             }
         };
         if !self.flag_on(flag::PALETTE_ONLY) {
-            self.set_sv16(sys16::CG_X, cg.x / 8);
+            self.set_sv16(sys16::CG_X, cg.x / x_mult as u16);
             self.set_sv16(sys16::CG_Y, cg.y);
-            self.set_sv16(sys16::CG_W, cg.width / 8);
+            self.set_sv16(sys16::CG_W, cg.width / x_mult as u16);
             self.set_sv16(sys16::CG_H, cg.height);
             // `gfx_draw_cg`: blit the image's index pixels verbatim; the
             // palette only becomes visible on the next SYS 9.
-            let dst = self.gfx_surface(self.sv16(sys16::DST_SURFACE) as u32);
+            let dst_i = self.gfx_surface(dst);
             if !self
                 .graphics
-                .draw_cg(dst, cg.x as i32, cg.y as i32, cg.width, cg.height, &cg.pixels)
+                .draw_cg(dst_i, cg.x as i32, cg.y as i32, cg.width, cg.height, &cg.pixels)
             {
                 self.warn(format!(
                     "CG \"{}\" does not fit surface {}",
-                    name, dst
+                    name, dst_i
                 ));
             }
         }
@@ -3793,7 +3861,15 @@ impl Vm {
             // streams 0-9 are running in var16[18]; the per-stream flags it
             // also stores feed Util.restore_animation, which is not ported.
             YunoUtil::AnimSaveRunning => {
-                let running = (0..10).any(|i| self.anim.stream_running(i));
+                // C `util_anim_save_running` (`src/yuno.c`): record which of
+                // the first 10 streams are running; `Util.restore_animation`
+                // restarts exactly those.
+                let mut running = false;
+                for i in 0..10 {
+                    let r = self.anim.stream_running(i as u32);
+                    self.saved_anim_running[i] = r;
+                    running |= r;
+                }
                 self.mem.set_var16(18, running as u16).ok_or_else(oob_err)?;
                 Ok("OK")
             }
@@ -3889,11 +3965,12 @@ impl Vm {
                 Ok("OK (bgm play)")
             }
             YunoUtil::SaveAnimation => {
-                // C `util_save_animation` stashes the running animation's CG
-                // and data names; the port has no animation streams, so the
-                // save only records that a save happened.
-                self.saved_anim = true;
-                Ok("STUB: animation save not ported")
+                // C `util_save_animation` (`src/yuno.c`): stash the current
+                // CG and data asset names; `Util.restore_animation` reloads
+                // them.
+                self.saved_cg_name = self.cur_cg_name.clone();
+                self.saved_data_name = self.cur_data_name.clone();
+                Ok("OK (animation saved)")
             }
             YunoUtil::CheckCursor => {
                 // C `util_check_cursor` (`src/yuno.c`): waits until the mouse
@@ -3927,13 +4004,35 @@ impl Vm {
                 Ok("OK (moved, timer restarted)")
             }
             YunoUtil::RestoreAnimation => {
-                // C `util_restore_animation` VM_ERRORs when nothing was
-                // saved; otherwise it reloads the CG/data and resumes
-                // streams. With no animation system the reload is a no-op.
-                if !self.saved_anim {
+                // C `util_restore_animation` (`src/yuno.c`): reload the
+                // stashed CG and data file, then restart the streams that
+                // were running at save time. VM_ERRORs when nothing saved.
+                let (Some(cg_name), Some(data_name)) =
+                    (self.saved_cg_name.clone(), self.saved_data_name.clone())
+                else {
                     return err("No saved animation in Util.restore_animation");
+                };
+                let data_base = self.mem.sys32(sys32::DATA_OFFSET as i64).unwrap_or(0);
+                // `_sys_load_image(saved_cg_name, 1, 8)`.
+                self.load_cg(&cg_name, 1, 8)?;
+                // `vm_load_data_file(saved_data_name, data_offset)`.
+                self.load_data_file(&data_name, data_base as usize);
+                for i in 0..10u32 {
+                    if self.saved_anim_running[i as usize] {
+                        // C: anim_init_stream(i, i) + anim_start(i). The data
+                        // lives at file_data + data_offset, as in the Anim SYS.
+                        self.anim
+                            .init_stream(
+                                i,
+                                i,
+                                (FILE_DATA_OFF as u32).wrapping_add(data_base),
+                                &self.mem,
+                            )
+                            .map_err(anim_err)?;
+                        self.anim.start(i).map_err(anim_err)?;
+                    }
                 }
-                Ok("STUB: animation restore not ported")
+                Ok("OK (animation restored)")
             }
             // Ported from `util_get_time` in `src/yuno.c`: a stopwatch.
             // Param 1 == 0 records the start tick; otherwise the elapsed
@@ -4002,6 +4101,8 @@ mod tests {
     #[derive(Default)]
     struct MemFiles {
         mes: HashMap<String, Vec<u8>>,
+        data: HashMap<String, Vec<u8>>,
+        cg: HashMap<String, Vec<u8>>,
         saves: HashMap<String, Vec<u8>>,
     }
 
@@ -4009,11 +4110,11 @@ mod tests {
         fn mes(&mut self, name: &str) -> Option<Vec<u8>> {
             self.mes.get(name).cloned()
         }
-        fn data(&mut self, _name: &str) -> Option<Vec<u8>> {
-            None
+        fn data(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.data.get(name).cloned()
         }
-        fn cg(&mut self, _name: &str) -> Option<Vec<u8>> {
-            None
+        fn cg(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.cg.get(name).cloned()
         }
         fn save(&mut self, name: &str) -> Option<Vec<u8>> {
             self.saves.get(name).cloned()
@@ -4024,6 +4125,26 @@ mod tests {
         let mut files = MemFiles::default();
         for (name, bytes) in scripts {
             files.mes.insert(name.to_string(), bytes.clone());
+        }
+        Vm::new(Box::new(files))
+    }
+
+    /// Like [`vm_with`], but also registers CG and data files so the load
+    /// paths (`load_cg`/`load_data_file`) find them.
+    fn vm_with_files(
+        scripts: &[(&str, Vec<u8>)],
+        cgs: &[(&str, Vec<u8>)],
+        data: &[(&str, Vec<u8>)],
+    ) -> Vm {
+        let mut files = MemFiles::default();
+        for (name, bytes) in scripts {
+            files.mes.insert(name.to_string(), bytes.clone());
+        }
+        for (name, bytes) in cgs {
+            files.cg.insert(name.to_string(), bytes.clone());
+        }
+        for (name, bytes) in data {
+            files.data.insert(name.to_string(), bytes.clone());
         }
         Vm::new(Box::new(files))
     }
@@ -4702,15 +4823,16 @@ mod tests {
     #[test]
     fn animation_save_restore_tracks_state() {
         // C `util_save_animation`/`util_restore_animation`: restore VM_ERRORs
-        // when nothing was saved; after a save it succeeds (no-op in the port).
+        // when no CG/data name was checkpointed. A save with nothing loaded
+        // stashes None names, so restore still errors (C checks both names).
         let p = ParamList { params: vec![] };
         let mut vm = vm_with(&[]);
         assert!(vm.run_util(YunoUtil::RestoreAnimation, &p).is_err());
         assert_eq!(
             vm.run_util(YunoUtil::SaveAnimation, &p).unwrap(),
-            "STUB: animation save not ported"
+            "OK (animation saved)"
         );
-        assert!(vm.run_util(YunoUtil::RestoreAnimation, &p).is_ok());
+        assert!(vm.run_util(YunoUtil::RestoreAnimation, &p).is_err());
     }
 
     /// A minimal S4 animation file at `file_data + 0x20000` with
@@ -4730,6 +4852,87 @@ mod tests {
         call[8] = 0x64; // dst.y = 100
         vm.mem.slice_mut(base + 3, 33).unwrap().copy_from_slice(&call);
         vm.mem.slice_mut(base + 40, 2).unwrap().copy_from_slice(&[20, 0x00]);
+    }
+
+    /// The animation file [`put_anim_file`] writes, as standalone bytes, so a
+    /// test can register it as a data file and load it through the normal path.
+    fn anim_file_bytes() -> Vec<u8> {
+        let mut v = vec![0u8; 42];
+        v[0] = 1; // nr_streams
+        v[1] = 40; // stream 0 bytecode offset (u16 LE)
+        v[2] = 0;
+        let mut call = [0u8; 33];
+        call[0] = 0x14; // COPY
+        call[4] = 7; // w = (7+1)*8 = 64
+        call[5] = 0x1f; // h = 31 + 1 = 32
+        call[7] = 12; // dst.x = 96
+        call[8] = 0x64; // dst.y = 100
+        v[3..36].copy_from_slice(&call);
+        v[40] = 20; // bytecode: issue the draw call
+        v[41] = 0x00;
+        v
+    }
+
+    #[test]
+    fn animation_save_restore_round_trip() {
+        // C `util_save_animation`/`util_restore_animation` (`src/yuno.c`): a
+        // full checkpoint reloads the CG + data file and restarts the streams
+        // that were running at save time. This is the scene-finalisation path
+        // the hallway scene relies on.
+        let mut vm = vm_with_files(
+            &[],
+            &[("CHARA.CG8", vec![0u8; 4])], // dummy CG: name tracked, decode may fail
+            &[("CHARA.DAT", anim_file_bytes())], // the animation data file
+        );
+        vm.mem.set_sys32(2, 0x20000).unwrap(); // data_offset
+        // Load the CG and the data file so the asset names are recorded.
+        let img = ParamList {
+            params: vec![VmParam::Str(b"CHARA.CG8".to_vec())],
+        };
+        vm.run_sys(YunoSys::LoadImage, &img).unwrap();
+        assert_eq!(vm.cur_cg_name.as_deref(), Some("CHARA.CG8"));
+        let file = ParamList {
+            params: vec![
+                VmParam::Expr(0),
+                VmParam::Str(b"CHARA.DAT".to_vec()),
+                VmParam::Expr(0x20000),
+            ],
+        };
+        vm.run_sys(YunoSys::File, &file).unwrap();
+        assert_eq!(vm.cur_data_name.as_deref(), Some("CHARA.DAT"));
+        // Start an animation stream on the loaded data.
+        let init = ParamList {
+            params: vec![VmParam::Expr(0), VmParam::Expr(0), VmParam::Expr(0)],
+        };
+        vm.run_sys(YunoSys::Anim, &init).unwrap();
+        let start = ParamList {
+            params: vec![VmParam::Expr(1), VmParam::Expr(0)],
+        };
+        vm.run_sys(YunoSys::Anim, &start).unwrap();
+        assert!(vm.anim.stream_running(0));
+        // Checkpoint: record the running streams, then stash the asset names.
+        let p = ParamList { params: vec![] };
+        vm.run_util(YunoUtil::AnimSaveRunning, &p).unwrap();
+        assert_eq!(var16(&vm, 18), 1);
+        assert!(vm.saved_anim_running[0]);
+        assert_eq!(
+            vm.run_util(YunoUtil::SaveAnimation, &p).unwrap(),
+            "OK (animation saved)"
+        );
+        // Tear the scene down: halt the stream.
+        let halt = ParamList {
+            params: vec![VmParam::Expr(3), VmParam::Expr(0)],
+        };
+        vm.run_sys(YunoSys::Anim, &halt).unwrap();
+        assert!(!vm.anim.stream_running(0));
+        // Restore: reloads the CG + data and restarts stream 0.
+        assert_eq!(
+            vm.run_util(YunoUtil::RestoreAnimation, &p).unwrap(),
+            "OK (animation restored)"
+        );
+        assert!(vm.anim.stream_running(0));
+        assert_eq!(vm.cur_cg_name.as_deref(), Some("CHARA.CG8"));
+        assert_eq!(vm.cur_data_name.as_deref(), Some("CHARA.DAT"));
     }
 
     // SYS 3 (0, 0, 0) init_stream(slot 0, stream 0) + SYS 3 (1, 0) start.

@@ -24,6 +24,33 @@ const CH_VOICE0 = 4;
 // Decoded tracks are 15-65 MB each; keep the cache small.
 const MAX_CACHED = 2;
 
+// Read the loop region from a WAV's `smpl` chunk — the same points the C mixer
+// loops seamlessly on (audio_mixer.c reads them via libsndfile's
+// SFC_GET_INSTRUMENT for non-AWD files). Returns { start, end } as exclusive
+// sample offsets, or null when the file carries no usable loop. Layout
+// verified against libsndfile 1.2.2: loops[0].start = u32 @ smpl+44,
+// loops[0].end = u32 @ smpl+48; libsndfile reports end one past the stored
+// value, so the exclusive end is stored+1. Without this the buffer loops 0..end
+// and runs into the track's baked-in end fade (the "fades out and restarts" bug).
+function wavLoopSamples(bytes) {
+  const u8 = new Uint8Array(bytes);
+  const dv = new DataView(bytes);
+  if (u8.length < 12) return null;
+  if (String.fromCharCode(u8[0], u8[1], u8[2], u8[3]) !== 'RIFF') return null;
+  let p = 12; // past 'RIFF' + size + 'WAVE'
+  while (p + 8 <= u8.length) {
+    const id = String.fromCharCode(u8[p], u8[p + 1], u8[p + 2], u8[p + 3]);
+    const size = dv.getUint32(p + 4, true);
+    if (id === 'smpl' && size >= 52) {
+      const start = dv.getUint32(p + 8 + 44, true);
+      const end = dv.getUint32(p + 8 + 48, true);
+      if (start < end) return { start, end: end + 1 };
+    }
+    p += 8 + size + (size & 1);
+  }
+  return null;
+}
+
 export class AudioPlayer {
   constructor(callEngine) {
     this.callEngine = callEngine;
@@ -31,7 +58,7 @@ export class AudioPlayer {
     this.gains = [];          // per-channel GainNode
     this.sources = [];        // per-channel AudioBufferSourceNode (null idle)
     this.generations = new Array(6).fill(0); // play generations, cancels stale fetches
-    this.cache = new Map();   // url -> AudioBuffer
+    this.cache = new Map();   // url -> { buf, loopStart, loopEnd } (loopEnd null = loop whole buffer)
     // Optional host hook: (url) => clip bytes or null. Voice clips cached
     // in the game-file store answer through it; null falls back to the
     // dev-server /voice route below.
@@ -94,6 +121,9 @@ export class AudioPlayer {
     // Voice clips play through the /voice route, which normalises the hook's
     // lowercased names (docs/voice-lines.md), on any channel.
     if (this.isVoiceTrack(ev)) return this.voiceUrl(ev.name);
+    // SFX clips (`SFX\SFX###.WAV`) live in the game dir's SFX/ folder, not
+    // the extracted EFFECT.ARC tracks — serve them through /sfx instead.
+    if (/^sfx[\\/]/i.test(ev.name)) return this.sfxUrl(ev.name);
     const dir = CHANNEL_DIRS[ev.channel];
     if (!dir) {
       console.warn(`[audio] channel ${ev.channel} has no track source`);
@@ -126,6 +156,15 @@ export class AudioPlayer {
     return `/voice/${dir}/${file}`;
   }
 
+  // SFX effect clips: scripts name them `SFX\SFX###.WAV` and the files sit in
+  // Games/YUNO/SFX/ (lowercase .wav); the /sfx route matches case-insensitively,
+  // so pass the base name through unchanged.
+  sfxUrl(name) {
+    const norm = name.replace(/\\/g, '/');
+    const file = norm.slice(norm.lastIndexOf('/') + 1);
+    return `/sfx/${file}`;
+  }
+
   play(ev) {
     // OPNA mode: the engine emits Windows-version track names, which have no
     // OPNA equivalent until the PC-98 music data is extracted (opna.js). The
@@ -146,8 +185,8 @@ export class AudioPlayer {
   }
 
   async loadAndStart(ch, url, gen, loop) {
-    let buf = this.cache.get(url);
-    if (!buf) {
+    let entry = this.cache.get(url);
+    if (!entry) {
       // Voice clips may come from the game-file cache instead of the
       // server; the host sets voiceProvider for that (see downloader.js).
       let bytes = null;
@@ -167,18 +206,31 @@ export class AudioPlayer {
         }
         bytes = await res.arrayBuffer();
       }
-      buf = await this.ctx.decodeAudioData(bytes);
-      this.cacheSet(url, buf);
+      // Parse the baked-in loop region before decoding detaches the bytes.
+      const lp = wavLoopSamples(bytes);
+      const buf = await this.ctx.decodeAudioData(bytes);
+      entry = {
+        buf,
+        loopStart: lp ? lp.start / buf.sampleRate : null,
+        loopEnd: lp ? Math.min(lp.end / buf.sampleRate, buf.duration) : null,
+      };
+      this.cacheSet(url, entry);
     }
     if (this.generations[ch] !== gen) return; // a newer play replaced this one
     const src = this.ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = entry.buf;
     src.loop = loop;
+    // Loop only the baked-in region so BGM cycles seamlessly instead of running
+    // into the track's end fade — mirrors C's mixer (audio_mixer.c cb_loop).
+    if (loop && entry.loopStart != null && entry.loopEnd != null && entry.loopEnd > entry.loopStart) {
+      src.loopStart = entry.loopStart;
+      src.loopEnd = entry.loopEnd;
+    }
     src.connect(this.gainFor(ch));
     src.start();
     this.sources[ch] = src;
     // Tell the engine the track length so one-shot SE playback can end.
-    this.callEngine('audio_set_duration', [ch, Math.round(buf.duration * 1000)]).catch(() => {});
+    this.callEngine('audio_set_duration', [ch, Math.round(entry.buf.duration * 1000)]).catch(() => {});
   }
 
   stop(ch) {

@@ -60,17 +60,16 @@ app.get('/fonts/msgothic.ttc', (_req, res) => {
   if (existsSync(p)) res.sendFile(p);
   else res.status(404).end();
 });
-// Fan-pack voice clips (docs/voice-lines.md): the script's names carry the
-// pack's own casing (`VOICE_C\A854.wav`), and the pack mixes lowercase
-// `0000.ogg` with uppercase `A###.ogg`/`B###.ogg` in VOICE_C — so match the
-// file case-insensitively. Restricted to .ogg inside the three VOICE_* dirs.
-const voiceDirCache = new Map(); // root -> readdirSync listing (pack is static)
-function voiceFileIgnoreCase(root, file) {
-  let entries = voiceDirCache.get(root);
+// Case-insensitive file lookup inside a game dir, for packs whose on-disk
+// casing differs from the script's references (voice clips, SFX). The dir
+// listings are cached — the packs are static while the page runs.
+const gameDirListCache = new Map(); // root -> readdirSync listing
+function fileIgnoreCaseIn(root, file) {
+  let entries = gameDirListCache.get(root);
   if (entries === undefined) {
     try {
       entries = readdirSync(root);
-      voiceDirCache.set(root, entries);
+      gameDirListCache.set(root, entries);
     } catch {
       return null;
     }
@@ -79,6 +78,10 @@ function voiceFileIgnoreCase(root, file) {
   for (const e of entries) if (e.toLowerCase() === lower) return join(root, e);
   return null;
 }
+// Fan-pack voice clips (docs/voice-lines.md): the script's names carry the
+// pack's own casing (`VOICE_C\A854.wav`), and the pack mixes lowercase
+// `0000.ogg` with uppercase `A###.ogg`/`B###.ogg` in VOICE_C — so match the
+// file case-insensitively. Restricted to .ogg inside the three VOICE_* dirs.
 app.get('/voice/:dir/:file', (req, res) => {
   const dir = req.params.dir.toUpperCase();
   if (!['VOICE_A', 'VOICE_B', 'VOICE_C'].includes(dir)) return res.status(404).end();
@@ -90,7 +93,20 @@ app.get('/voice/:dir/:file', (req, res) => {
   const p = join(root, file);
   if (!resolve(p).startsWith(root + sep)) return res.status(404).end();
   if (existsSync(p)) return res.sendFile(p);
-  const hit = voiceFileIgnoreCase(root, file);
+  const hit = fileIgnoreCaseIn(root, file);
+  if (hit) return res.sendFile(hit);
+  res.status(404).end();
+});
+// SFX effect clips: scripts reference `SFX\SFX###.WAV`; the files live in the
+// game dir's SFX/ folder (lowercase .wav on disk), so match case-insensitively.
+app.get('/sfx/:file', (req, res) => {
+  const file = req.params.file;
+  if (!/\.wav$/i.test(file)) return res.status(404).end();
+  const root = join(GAMES_DIR, 'SFX');
+  const p = join(root, file);
+  if (!resolve(p).startsWith(root + sep)) return res.status(404).end();
+  if (existsSync(p)) return res.sendFile(p);
+  const hit = fileIgnoreCaseIn(root, file);
   if (hit) return res.sendFile(hit);
   res.status(404).end();
 });

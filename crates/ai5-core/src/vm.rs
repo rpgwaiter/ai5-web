@@ -435,6 +435,10 @@ pub struct Vm {
     eng_x_last: u16,
     eng_x_col_last: u16,
     eng_y_last: u16,
+    /// Recent text draws (`y`, `x`, string) for diagnosing leftover-glyph
+    /// artifacts: a stuck-state dump otherwise cannot show what was drawn
+    /// where just before a stray pixel appeared. Capped at 256 entries.
+    text_draw_log: Vec<(u16, u16, String)>,
     /// `Util.check_cursor` timer state (start tick and wait length).
     check_cursor_start: u32,
     check_cursor_wait: u32,
@@ -552,6 +556,7 @@ impl Vm {
             eng_x_last: 0,
             eng_x_col_last: 0,
             eng_y_last: 0,
+            text_draw_log: Vec::new(),
             check_cursor_start: 0,
             check_cursor_wait: 0,
             get_time_start: 0,
@@ -875,7 +880,7 @@ impl Vm {
                 }
             })
             .collect();
-        format!(
+        let mut s = format!(
             "ip: code=0x{:x} ptr=0x{:x}\n\
              mes: {}\n\
              steps: {}  clock_ms: {}\n\
@@ -889,7 +894,8 @@ impl Vm {
              var16: [{}]\n\
              var32: [{}]\n\
              var4 (set flags): [{}]\n\
-             flags: 0x{:04x}  menu_box: ({}, {}, {})",
+             flags: 0x{:04x}  menu_box: ({}, {}, {})\n\
+             text cols: ({}, {})",
             self.ip.code, self.ip.ptr,
             self.mem.mes_name(),
             self.steps, self.clock_ms,
@@ -907,7 +913,15 @@ impl Vm {
             self.mem.get16(SYSVAR16_OFF as i64 + 135 * 2).unwrap_or(0),
             self.mem.get16(SYSVAR16_OFF as i64 + 136 * 2).unwrap_or(0),
             self.mem.get16(SYSVAR16_OFF as i64 + 137 * 2).unwrap_or(0),
-        )
+            self.sv16(sys16::TEXT_START_X), self.sv16(sys16::TEXT_END_X),
+        );
+        if !self.text_draw_log.is_empty() {
+            s.push_str("\ntext draws (recent):");
+            for (y, x, t) in &self.text_draw_log {
+                s.push_str(&format!("\n  y={y} x={x} {:?}", t));
+            }
+        }
+        s
     }
 
     /// Raw bytecode of procedure `no` (menu handlers 32-39, or any `DEF_PROC`)
@@ -1897,6 +1911,7 @@ impl Vm {
         let line_space = self.sv16(sys16::LINE_SPACE);
         let mut x = self.sv16(sys16::TEXT_CURSOR_X);
         let mut y = self.sv16(sys16::TEXT_CURSOR_Y);
+        let log_x = x;
         let surface = self.gfx_surface(self.sv16(sys16::DST_SURFACE) as u32);
         let mut last_close = false;
         let mut i = 0usize;
@@ -1932,9 +1947,19 @@ impl Vm {
             i += len;
             x = x.wrapping_add(this_space);
         }
+        self.log_text_draw(y, log_x, text);
         self.set_sv16(sys16::TEXT_CURSOR_X, x);
         self.set_sv16(sys16::TEXT_CURSOR_Y, y);
         Ok(())
+    }
+
+    /// Record a text draw for leftover-glyph diagnostics (capped at 40).
+    fn log_text_draw(&mut self, y: u16, x: u16, text: &[u8]) {
+        if self.text_draw_log.len() == 256 {
+            self.text_draw_log.remove(0);
+        }
+        self.text_draw_log
+            .push((y, x, String::from_utf8_lossy(text).into_owned()));
     }
 
 
@@ -2075,6 +2100,7 @@ impl Vm {
         } else {
             x = x.wrapping_mul(8);
         }
+        let log_x = x;
         let mut i = 0usize;
         while i < text.len() {
             let (ch, len) = match sjis_char2unicode(&text[i..]) {
@@ -2087,6 +2113,7 @@ impl Vm {
             x = x.wrapping_add(self.en_char_size(ch) as u16);
             i += len;
         }
+        self.log_text_draw(y, log_x, text);
         self.eng_x_last = x;
         self.eng_x_col_last = (((x as u32 + 7) & !7) / 8) as u16;
         self.eng_y_last = y;

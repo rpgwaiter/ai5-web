@@ -266,7 +266,12 @@ impl FontLibrary {
         // Within the rendered glyph surface the baseline sits at `ascent`
         // (SDL_ttf's `pos_y = F26Dot6(font->ascent)`), so the bitmap top is
         // at `ascent - top` below the surface top.
-        let bx = x + g.xmin;
+        // Horizontally the ink must not start left of the pen: C blits the
+        // rendered surface at the pen x, and the scripts clear text with
+        // fill_bg rects that start at the pen column, so a negative left
+        // bearing (the 'j' hook) would ink outside the cleared rect and
+        // leave permanent specks (P07_1 dialogue artifact).
+        let bx = x + g.xmin.max(0);
         let by = y + sf.ascent - g.top;
 
         // glyph_blit_indexed clipping, including the bottom overflow guard:
@@ -478,6 +483,34 @@ mod tests {
         let mut gs2 = GraphicsState::default();
         FontLibrary::new().draw_glyph(&mut gs2, 0, 0, 0, 0x30C2);
         assert_eq!(gs2.non_black_count(), 0);
+    }
+
+    #[test]
+    fn draw_glyph_never_inks_left_of_pen() {
+        // P07_1 dialogue artifact: a glyph with a negative left bearing (the
+        // 'j' hook) inked left of the pen column, outside the script's
+        // fill_bg text-clear rect, leaving a permanent speck.
+        let mut fl = library();
+        fl.set_size(16, false);
+        let mut gs = GraphicsState::default();
+        gs.text_fg = 7;
+        let (x, y) = (200, 100);
+        for ch in ['j' as u32, '"' as u32, ',' as u32, 0x30C2] {
+            let mut gs = GraphicsState::default();
+            gs.text_fg = 7;
+            fl.draw_glyph(&mut gs, 0, x, y, ch);
+            let w = gs.surfaces[0].width as i32;
+            let left = gs.surfaces[0]
+                .pixels
+                .iter()
+                .enumerate()
+                .filter(|&(i, &p)| p == 7 && (i as i32) % w < x)
+                .count();
+            assert_eq!(left, 0, "glyph {ch:#x} inks {left}px left of pen");
+        }
+        // Sanity: the 'j' still draws something.
+        fl.draw_glyph(&mut gs, 0, x, y, 'j' as u32);
+        assert!(gs.surfaces[0].pixels.iter().any(|&p| p == 7));
     }
 
     #[test]

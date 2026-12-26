@@ -1047,6 +1047,14 @@ fn parse_statement(buffer: &mut MesBuffer, _: u8) -> Result<Statement, MesError>
     Ok(stmt)
 }
 
+/// Parse one statement from `data` starting at `offset`. Returns the
+/// statement and the offset just past it. Dev-tool helper for disassembly.
+pub fn parse_statement_at(data: &[u8], offset: usize) -> Result<(Statement, usize), MesError> {
+    let mut buffer = MesBuffer::new(&data[offset..]);
+    let stmt = parse_statement(&mut buffer, 0)?;
+    Ok((stmt, offset + buffer.index))
+}
+
 /// Parse a complete MES script.
 pub fn parse_script(data: &[u8]) -> Result<Script, MesError> {
     let mut buffer = MesBuffer::new(data);

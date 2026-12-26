@@ -403,7 +403,7 @@ Test coverage: `var_minus_one_wraps_to_previous_slot` and
 | No | C name | Status |
 | --- | --- | --- |
 | 0 | sys_set_font_size | STUB (font metrics not ported) |
-| 1 | sys_display_number | STUB (number drawing) |
+| 1 | sys_display_number | OK (ported from `sys_display_number` in `src/sys.c`: param 0 = value, drawn at the text cursor via the normal text path; `display_number_flags` sysvar16 controls digit count (low byte, 0 = natural width), halfwidth (bit 8; default fullwidth `０`-`９`, Shift-JIS `0x82 0x4f+n`), and measure mode (bit 10: `strlen` into var32[18], no draw)) |
 | 2 | classics_cursor | OK (functions 0-6: reload/unload/save_pos/set_pos/load/show/hide). Tracks the active image index (`cursor_current`) for the host-side CSS cursor; bitmaps pre-extracted by `cursor_extract` (§7 row 28); position fed by host via set_cursor_pos |
 | 3 | yuno_anim | OK (functions 0-3, 5, 6, 20 ported from `yuno_anim` in `src/yuno.c` onto `anim.rs`; S4 only, which is what YU-NO uses). Function 4 only warns in C; kept as a stub trace |
 | 4 | yuno_savedata | OK — all functions (0/1 resume load/save, 2/3 load/save except mes name, 4/5 var4 read/save, 6 union, 7/8 var4 slice load/save, 9 copy, 11/12 jewel save, 13 set mes name). Writes queue for host persistence (IndexedDB, §7 rows 20-21); loads run `restore_yuno` like C's `mem_restore` |

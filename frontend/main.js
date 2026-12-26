@@ -330,7 +330,7 @@ function updatePlayStatus() {
 // The resume is streamed chunk-by-chunk (streamParkedChunks), so a long
 // resume like the title intro plays frame-by-frame instead of freezing the
 // screen while one blocking tick runs millions of VM steps.
-function handleInput(code, keyName) {
+async function handleInput(code, keyName) {
   const label = keyName ? `${keyName} → ${inputName(code)} (${code})`
                         : `${inputName(code)} (${code})`;
 
@@ -350,8 +350,18 @@ function handleInput(code, keyName) {
     return;
   }
   if (!engineParked) {
-    logInput(`${label}: DROPPED — engine is not parked (last status: ${engineStatus})`);
-    return;
+    // `engineParked` only refreshes after runs, so it can lag the worker:
+    // a refresh racing a run that ends parked leaves it stale-false while
+    // the engine sits at a menu, and both the click relay and the idle
+    // ticker close on that stale value. Re-check before dropping a press
+    // so a click at a live menu is never lost.
+    try {
+      await refreshEngineState();
+    } catch { /* fall through and drop */ }
+    if (!engineParked) {
+      logInput(`${label}: DROPPED — engine is not parked (last status: ${engineStatus})`);
+      return;
+    }
   }
   logInput(`${label}: RELAYED to engine (parked: ${engineParkReason || 'unknown'})`);
 
@@ -392,6 +402,23 @@ let idleTicking = false;
 
 function startIdleTicking() {
   if (idleTimer === null) idleTimer = setInterval(idleTick, IDLE_TICK_MS);
+}
+
+// Heartbeat: `engineParked` gates both the click relay and the idle menu
+// ticker, but it only refreshes after a run ends. A slow periodic refresh
+// keeps that gate honest so a stale value can never close both paths while
+// the engine sits parked at a menu.
+let heartbeatBusy = false;
+function startEngineHeartbeat() {
+  setInterval(async () => {
+    if (!worker || heartbeatBusy) return;
+    heartbeatBusy = true;
+    try {
+      await refreshEngineState();
+      updatePlayStatus();
+    } catch { /* best effort: the next beat retries */ }
+    heartbeatBusy = false;
+  }, 500);
 }
 
 async function idleTick() {
@@ -713,10 +740,19 @@ async function dumpDebugState() {
     engineError = String(err);
   }
 
+  // The input log is DOM-only (a 200-line ring in #debug-log); without it a
+  // stuck capture cannot show whether presses were relayed, queued or
+  // dropped, which is exactly what an input-path investigation needs.
+  const logEl = document.getElementById('debug-log');
+  const inputLog = logEl
+    ? Array.from(logEl.children).map((el) => el.textContent)
+    : [];
+
   const dump = {
     timestamp: new Date().toISOString(),
     note: 'framebuffer_png is the raw engine output (FX inversion not applied); ' +
-      'syscall_trace is drained at capture time.',
+      'syscall_trace is drained at capture time; input_log is the on-page ' +
+      'press log (relayed/queued/dropped) at capture time.',
     variant: variantSelect ? variantSelect.value : null,
     fxInvert,
     zoom: zoomLabel ? zoomLabel.textContent : null,
@@ -731,6 +767,7 @@ async function dumpDebugState() {
     game_state: gameState,
     cursor_state: cursorState,
     syscall_trace: trace,
+    input_log: inputLog,
   };
   const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -1075,8 +1112,15 @@ async function main() {
   // DOWN -> CANCEL; other buttons are ignored. mousedown (not click) fires
   // for the right button in every browser and matches C's MOUSEBUTTONDOWN.
   canvas.addEventListener('mousedown', (ev) => {
-    if (ev.button === 0) handleInput(0, 'left-click');
-    else if (ev.button === 2) handleInput(1, 'right-click');
+    // Include the game-space position in the press log: a stuck menu is
+    // otherwise ambiguous between "clicked the wrong row" and "the click
+    // never reached the engine's hit-test".
+    const rect = canvas.getBoundingClientRect();
+    const gx = Math.floor((ev.clientX - rect.left) * canvas.width / rect.width);
+    const gy = Math.floor((ev.clientY - rect.top) * canvas.height / rect.height);
+    const where = `@${gx},${gy}`;
+    if (ev.button === 0) handleInput(0, `left-click ${where}`);
+    else if (ev.button === 2) handleInput(1, `right-click ${where}`);
   });
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   // Feed the mouse position to the engine so mouse-driven menu logic
@@ -1114,6 +1158,7 @@ async function main() {
     // The menu loop needs idle frames to track the mouse (C runs the menu
     // update proc every frame); the ticker only acts while parked at a menu.
     startIdleTicking();
+    startEngineHeartbeat();
     // Keep the HUD (mouse-cursor position, animation frame counts, menu state)
     // live: the engine state changes between key presses (idle menu updates,
     // cutscene frames), so refresh it periodically instead of only after runs.

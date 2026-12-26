@@ -18,6 +18,8 @@ result
 audio/
 # PC-98 YU-NO music rips (VGM) for OPNA emulator testing
 vgm/
+# Programmatic-play screenshots (play example output)
+screenshots/
 
 # wrangler files
 .wrangler

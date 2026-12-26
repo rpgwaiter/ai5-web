@@ -801,6 +801,22 @@ impl Vm {
     /// reason, call stack, menu/input state and the text cursor. Used by the
     /// `debug_run` example; can also be surfaced to the frontend debug window
     /// over wasm.
+    /// Debug hook for the play harness: write a script var16 slot.
+    pub fn poke_var16(&mut self, no: u8, v: u16) {
+        self.mem.set_var16(no as i64, v);
+    }
+
+    /// Debug hook for the play harness: write a script var4 (flag) slot.
+    pub fn poke_var4(&mut self, no: u32, v: u8) {
+        self.mem.set_var4(no as i64, v);
+    }
+
+    /// Debug hook for the play harness: write a word at a flat-memory offset
+    /// from the sysvar16 area — the address `ptr16(var=0, off=N)` reads.
+    pub fn poke_flat_word(&mut self, off: u32, v: u16) {
+        self.mem.put16(SYSVAR16_OFF as i64 + off as i64 * 2, v);
+    }
+
     /// Set the mouse-cursor position in game coordinates. The host feeds this
     /// from browser mouse events; C reads the hardware cursor instead
     /// (`cursor_get_pos` in `src/cursor.c`). Clamped to the active surface.
@@ -843,8 +859,25 @@ impl Vm {
                 }
             })
             .collect();
+        // The scene/talk logic gates on these variables and flags, so a
+        // stuck-state dump has to carry them to be interpretable.
+        let var16: Vec<String> =
+            (0..26).map(|i| format!("{}", self.mem.var16(i).unwrap_or(0))).collect();
+        let var32: Vec<String> =
+            (0..26).map(|i| format!("{}", self.mem.var32(i).unwrap_or(0))).collect();
+        let var4: Vec<String> = (0..4096i64)
+            .filter_map(|i| {
+                let v = self.mem.var4(i)?;
+                if v != 0 {
+                    Some(format!("{}={}", i, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
         format!(
             "ip: code=0x{:x} ptr=0x{:x}\n\
+             mes: {}\n\
              steps: {}  clock_ms: {}\n\
              parked: {}\n\
              call_stack ({}): {}\n\
@@ -852,8 +885,13 @@ impl Vm {
              input_queue: {}\n\
              text cursor: ({}, {})\n\
              mouse cursor: ({}, {}) loaded={} visible={}\n\
-             animation: frames={} active_streams={}",
+             animation: frames={} active_streams={}\n\
+             var16: [{}]\n\
+             var32: [{}]\n\
+             var4 (set flags): [{}]\n\
+             flags: 0x{:04x}  menu_box: ({}, {}, {})",
             self.ip.code, self.ip.ptr,
+            self.mem.mes_name(),
             self.steps, self.clock_ms,
             park,
             self.call_stack.len(), frames.join(", "),
@@ -862,7 +900,24 @@ impl Vm {
             self.sv16(sys16::TEXT_CURSOR_X), self.sv16(sys16::TEXT_CURSOR_Y),
             self.cursor_x, self.cursor_y, self.cursor_loaded, self.cursor_visible,
             self.anim.frames_advanced, self.anim.active_streams(),
+            var16.join(", "),
+            var32.join(", "),
+            var4.join(", "),
+            self.sv16(sys16::FLAGS),
+            self.mem.get16(SYSVAR16_OFF as i64 + 135 * 2).unwrap_or(0),
+            self.mem.get16(SYSVAR16_OFF as i64 + 136 * 2).unwrap_or(0),
+            self.mem.get16(SYSVAR16_OFF as i64 + 137 * 2).unwrap_or(0),
         )
+    }
+
+    /// Raw bytecode of procedure `no` (menu handlers 32-39, or any `DEF_PROC`)
+    /// for offline disassembly. A procedure is a `Pointer` into the loaded MES
+    /// (byte address = `code + ptr`); slice up to `len` bytes from there so a
+    /// host can run `mes::parse_script` on it. None if the slot is empty.
+    pub fn procedure_bytes(&self, no: u32, len: usize) -> Option<Vec<u8>> {
+        let p = self.procedures.get(no as usize).and_then(|opt| opt.as_ref())?;
+        let addr = (p.code + p.ptr) as i64;
+        self.mem.slice(addr, len).map(<[u8]>::to_vec)
     }
 
     fn trace(&mut self, line: String) {
@@ -1781,6 +1836,49 @@ impl Vm {
         }
     }
 
+    /// `_sys_number_to_string` (`src/sys.c`): format `n` as a digit string.
+    /// `display_digits = min(flags & 0xff, 10)`: 0 means the natural digit
+    /// count (a single "0" when n == 0); otherwise the low `display_digits`
+    /// digits, zero-padded on the left. `flags & 0x100` selects halfwidth
+    /// ASCII digits instead of fullwidth `０`-`９` (Shift-JIS `0x82 0x4f+n`).
+    fn number_to_string(n: u32, flags: u16) -> Vec<u8> {
+        const MAX_DIGITS: usize = 10;
+        let halfwidth = flags & 0x100 != 0;
+        let mut display_digits = ((flags & 0xff) as usize).min(MAX_DIGITS);
+        // C fills `digits[MAX_DIGITS]` from the back, zero-padded in front.
+        let mut digits = [0u8; MAX_DIGITS];
+        let mut v = n;
+        let mut i = MAX_DIGITS;
+        while v != 0 && i > 0 {
+            i -= 1;
+            digits[i] = (v % 10) as u8;
+            v /= 10;
+        }
+        if display_digits == 0 {
+            display_digits = MAX_DIGITS - i; // C's nr_digits
+        }
+        let mut s = Vec::with_capacity(display_digits * 2);
+        if display_digits == 0 {
+            Self::write_digit(&mut s, 0, halfwidth);
+        } else {
+            for &d in &digits[MAX_DIGITS - display_digits..MAX_DIGITS] {
+                Self::write_digit(&mut s, d, halfwidth);
+            }
+        }
+        s
+    }
+
+    /// C `write_digit` (`src/sys.c`): halfwidth `'0' + n`, or fullwidth
+    /// `０`-`９` as Shift-JIS `0x82 0x4f + n`.
+    fn write_digit(s: &mut Vec<u8>, n: u8, halfwidth: bool) {
+        if halfwidth {
+            s.push(b'0' + n);
+        } else {
+            s.push(0x82);
+            s.push(0x4f + n);
+        }
+    }
+
     /// `vm_draw_text`: advance the text cursor for each character, with
     /// line-breaking and bracket rules, and rasterize each glyph via
     /// [`FontLibrary::draw_glyph`] at `(x * mult, y)` on the destination
@@ -2203,7 +2301,26 @@ impl Vm {
                 }
                 Ok("OK")
             }
-            YunoSys::DisplayNumber => Ok("STUB: number drawing not ported"),
+            YunoSys::DisplayNumber => {
+                // `sys_display_number` (`src/sys.c`): param 0 is the value;
+                // the position comes from the text cursor sysvars, not from
+                // params. `flags` (sysvar16 display_number_flags): low byte
+                // = digit count (0 = natural width), bit 8 = halfwidth
+                // digits, bit 10 = measure mode — store the string length in
+                // var32[18] instead of drawing.
+                let n = self.expr_param(p, 0)?;
+                let flags = self.sv16(sys16::DISPLAY_NUMBER_FLAGS);
+                let s = Self::number_to_string(n, flags);
+                if flags & 0x400 != 0 {
+                    // C: mem_set_var32(18, strlen(str)); no drawing.
+                    self.mem.set_var32(18, s.len() as u32).ok_or_else(oob_err)?;
+                    return Ok("OK (measured)");
+                }
+                // C: game->draw_text_zen is yuno_draw_text (yuno.c) — the
+                // same path as [`Self::draw_text`].
+                self.draw_text(&s)?;
+                Ok("OK")
+            }
             // `classics_cursor` (`src/classics.c`): 0 reload, 1 unload, 2
             // save_pos, 3 set_pos, 4 load, 5 show, 6 hide. The bitmap lives in
             // the engine executable's PE resources (`cursor.c`); the port
@@ -5098,6 +5215,89 @@ mod tests {
         assert!(!vm.cursor_animating);
         // cursor_state is what the host renders as a CSS cursor.
         assert_eq!(vm.cursor_state(), "loaded=false visible=true current=0 frames=2 animating=false");
+    }
+
+    #[test]
+    fn sys_display_number_formats_digits() {
+        // C `_sys_number_to_string` (`src/sys.c`): fullwidth digits by
+        // default, halfwidth via flags bit 8, digit count from the low byte
+        // (0 = natural width, otherwise zero-padded on the left).
+        // "123" fullwidth: Shift-JIS 0x82 0x50..0x52.
+        assert_eq!(
+            Vm::number_to_string(123, 0),
+            vec![0x82, 0x50, 0x82, 0x51, 0x82, 0x52]
+        );
+        // n == 0 at natural width: a single fullwidth zero.
+        assert_eq!(Vm::number_to_string(0, 0), vec![0x82, 0x4f]);
+        // Halfwidth ASCII.
+        assert_eq!(Vm::number_to_string(7, 0x100), b"7".to_vec());
+        // Fixed width zero-pads: 3 digits of 5 is "005".
+        assert_eq!(Vm::number_to_string(5, 3 | 0x100), b"005".to_vec());
+        // Fixed width keeps only the low digits: 12345 -> "345".
+        assert_eq!(
+            Vm::number_to_string(12345, 3),
+            vec![0x82, 0x52, 0x82, 0x53, 0x82, 0x54]
+        );
+        // Digit count caps at 10; u32::MAX is exactly 10 digits.
+        assert_eq!(Vm::number_to_string(u32::MAX, 0).len(), 20);
+        assert_eq!(
+            Vm::number_to_string(u32::MAX, 0xff),
+            Vm::number_to_string(u32::MAX, 0)
+        );
+    }
+
+    #[test]
+    fn sys_display_number_draws_at_text_cursor() {
+        // C `sys_display_number` (`src/sys.c`): draws at the text cursor via
+        // yuno_draw_text — fullwidth digits advance the cursor by
+        // char_space / mult = 16 / 8 per digit, and glyphs rasterize.
+        let mut vm = vm_with(&[]);
+        vm.fonts
+            .set_small_font(include_bytes!("../../../frontend/fonts/DotGothic16-Regular.ttf"))
+            .expect("font parses");
+        assert!(vm.fonts.set_size(16, false));
+        vm.graphics.text_fg = 7;
+        vm.set_sv16(sys16::TEXT_CURSOR_X, 1);
+        vm.set_sv16(sys16::TEXT_CURSOR_Y, 20);
+        vm.set_sv16(sys16::DISPLAY_NUMBER_FLAGS, 0); // natural width, fullwidth
+        let p = ParamList {
+            params: vec![VmParam::Expr(123)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::DisplayNumber, &p).unwrap(), "OK");
+        // 3 fullwidth digits × 2 cursor units.
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_X), 7);
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_Y), 20);
+        let drawn = vm
+            .graphics
+            .surfaces[0]
+            .pixels
+            .iter()
+            .filter(|&&px| px == 7)
+            .count();
+        assert!(drawn > 0, "no glyph pixels drawn");
+    }
+
+    #[test]
+    fn sys_display_number_measure_mode() {
+        // C `sys_display_number` (`src/sys.c`): flags & 0x400 stores
+        // strlen(str) in var32[18] and draws nothing.
+        let mut vm = vm_with(&[]);
+        vm.set_sv16(sys16::DISPLAY_NUMBER_FLAGS, 0x400 | 3); // 3 digits, measure
+        let p = ParamList {
+            params: vec![VmParam::Expr(42)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::DisplayNumber, &p).unwrap(), "OK (measured)");
+        assert_eq!(vm.mem.var32(18), Some(6)); // 3 fullwidth digits × 2 bytes
+        // Halfwidth natural width: n == 0 is a single ASCII "0".
+        vm.set_sv16(sys16::DISPLAY_NUMBER_FLAGS, 0x400 | 0x100);
+        let p = ParamList {
+            params: vec![VmParam::Expr(0)],
+        };
+        assert_eq!(vm.run_sys(YunoSys::DisplayNumber, &p).unwrap(), "OK (measured)");
+        assert_eq!(vm.mem.var32(18), Some(1));
+        // The cursor never moved: nothing was drawn.
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_X), 0);
+        assert_eq!(vm.sv16(sys16::TEXT_CURSOR_Y), 0);
     }
 
     #[test]

@@ -154,8 +154,10 @@ fn write_chunk(file: &mut File, typ: &[u8; 4], data: &[u8], table: &[u32; 256]) 
 /// Write the engine framebuffer (640x400, `0xAARRGGBB` pixels) as an 8-bit
 /// RGB PNG.
 fn write_png(path: &str, pixels: &[u32]) -> std::io::Result<()> {
-    let w = graphics::SURFACE_SIZES[0].0 as usize;
-    let h = graphics::SURFACE_SIZES[0].1 as usize;
+    write_png_sized(path, graphics::SURFACE_SIZES[0].0 as usize, graphics::SURFACE_SIZES[0].1 as usize, pixels)
+}
+
+fn write_png_sized(path: &str, w: usize, h: usize, pixels: &[u32]) -> std::io::Result<()> {
     let mut raw = Vec::with_capacity(h * (1 + w * 3));
     for y in 0..h {
         raw.push(0u8);
@@ -370,6 +372,13 @@ fn tick_until_park(vm: &mut Vm) {
     }
 }
 
+/// Print drained audio events so script-driven BGM/SE names are visible.
+fn drain_audio(vm: &mut Vm) {
+    for ev in vm.take_audio_events() {
+        println!("audio: ch{} {:?} {:?} gain={:.2}", ev.channel, ev.kind, ev.name, ev.gain);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let eng = !args.iter().any(|a| a == "--jp");
@@ -397,6 +406,7 @@ fn main() {
             }
             dump(&mut vm, &shot_path("yuno_play.png"));
             save_vm(&vm);
+            drain_audio(&mut vm);
             println!("\nstate saved to {}", state_path().display());
         }
         "load" => {
@@ -475,6 +485,7 @@ fn main() {
                         break;
                     }
                 }
+                drain_audio(&mut vm);
                 let png = if keys.len() == 1 {
                     shot_path("yuno_play.png")
                 } else {
@@ -564,6 +575,36 @@ fn main() {
         "state" => {
             let vm = load_vm(eng);
             println!("{}", vm.debug_state());
+        }
+        "surf" => {
+            // Render one graphics surface to a PNG (double-buffer debugging).
+            let i: usize = arg_value(&args, "--i").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let out = arg_value(&args, "--out").unwrap_or_else(|| shot_path(&format!("surf_{i}.png")));
+            let vm = load_vm(eng);
+            let gs = &vm.graphics;
+            let Some(s) = gs.surfaces.get(i) else {
+                eprintln!("surf: no surface {i} ({} exist)", gs.surfaces.len());
+                std::process::exit(1);
+            };
+            let px: Vec<u32> = s
+                .pixels
+                .iter()
+                .map(|&idx| {
+                    let [b, g, r, _] = gs.palette[idx as usize];
+                    0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+                })
+                .collect();
+            write_png_sized(&out, s.width as usize, s.height as usize, &px).expect("png");
+            println!("surface {i}: {}x{} -> {out}", s.width, s.height);
+        }
+        "trace" => {
+            // Drain the syscall trace (like the frontend debug dump does) so
+            // menu/redraw sequences can be inspected offline.
+            let mut vm = load_vm(eng);
+            for line in vm.take_trace() {
+                println!("{line}");
+            }
+            save_vm(&vm);
         }
         "shot" => {
             let out = arg_value(&args, "--out").unwrap_or_else(|| shot_path("yuno_play.png"));

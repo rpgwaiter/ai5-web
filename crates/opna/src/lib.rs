@@ -301,6 +301,8 @@ impl Opna {
         self.ssg.reset();
         self.adpcm_a.reset();
         self.adpcm_b.reset();
+        // stand-in percussion: rips key the drum channels but carry no samples
+        self.load_drum_kit();
 
         // configure ADPCM percussion sounds; these are present in an embedded
         // ROM on real hardware (the waveform data lives in sample_memory here)
@@ -323,6 +325,106 @@ impl Opna {
     /// host callback). Addresses wrap within [`SAMPLE_MEM_SIZE`].
     pub fn sample_memory_mut(&mut self) -> &mut [u8] {
         &mut self.sample_memory
+    }
+
+    /// Load an OPNA drum/sample ROM image into the ADPCM sample memory.
+    ///
+    /// Follows how the open-source PC-98 players do it (libopna / 98fmplayer
+    /// load a YM2608 ADPCM drum ROM as an external binary resource): the ROM
+    /// is not bundled for licensing reasons, so callers that have one (a
+    /// dump, or a rip's 0x67 sample blocks) supply the bytes; the chip then
+    /// plays authentic kit samples. Without a ROM the synthesized stand-in
+    /// kit from [`Opna::load_drum_kit`] stays in place.
+    pub fn load_drum_rom(&mut self, rom: &[u8]) {
+        let n = rom.len().min(SAMPLE_MEM_SIZE);
+        self.sample_memory[..n].copy_from_slice(&rom[..n]);
+    }
+
+    /// Fill the ADPCM sample memory with a stand-in drum kit.
+    ///
+    /// The YU-NO VGM rips key the ADPCM-A drum channels but carry no sample
+    /// data (their 0x67 blocks are 8-byte stubs), so a faithful chip starts
+    /// with silent percussion while the game's own recordings have real
+    /// drums. Delta-encode short synthesized hits into the reset drum
+    /// regions (the layout the chip's start/end registers expect) so the
+    /// rips play back with percussion. Divergence: documented in the module
+    /// docs and docs/opna-music.md; replace with a real kit ROM when one is
+    /// available.
+    pub fn load_drum_kit(&mut self) {
+        let rate = 8000.0f64;
+        let mut rng = 0x2545f491u32;
+        let mut noise = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            (rng as f64 / u32::MAX as f64) * 2.0 - 1.0
+        };
+        const REGIONS: [(usize, usize, u8); 6] = [
+            (0x0000, 0x01bf, 1), // bass drum
+            (0x01c0, 0x043f, 2), // snare drum
+            (0x0440, 0x1b7f, 3), // top cymbal
+            (0x1b80, 0x1cff, 4), // high hat
+            (0x1d00, 0x1f7f, 5), // tom tom
+            (0x1f80, 0x1fff, 6), // rim shot
+        ];
+        for &(start, end, kind) in &REGIONS {
+            let n = end - start + 1;
+            let mut acc: i32 = 0;
+            let mut step = 24usize;
+            for i in 0..n {
+                // target waveform, signed 12-bit
+                let x = i as f64 / rate;
+                let t: f32 = match kind {
+                    1 => ((x * 2.0 * std::f64::consts::PI * 60.0).sin()
+                        * (-x * 9.0).exp()
+                        * 2200.0) as f32,
+                    2 => {
+                        (noise() * (-x * 11.0).exp() * 1500.0
+                            + (x * 2.0 * std::f64::consts::PI * 180.0).sin()
+                                * (-x * 24.0).exp()
+                                * 700.0) as f32
+                    }
+                    3 => (noise() * (-x * 1.4).exp() * 1400.0) as f32,
+                    4 => (noise() * (-x * 22.0).exp() * 1100.0) as f32,
+                    5 => ((x * 2.0 * std::f64::consts::PI * 150.0).sin()
+                        * (-x * 12.0).exp()
+                        * 2000.0) as f32,
+                    _ => (noise() * (-x * 70.0).exp() * 1500.0) as f32,
+                };
+                // pick the 4-bit code that lands the accumulator closest
+                let mut best = 0u8;
+                let mut best_err = i32::MAX;
+                let mut best_acc = acc;
+                let mut best_step = step;
+                for code in 0..16u32 {
+                    let mul = (2 * (code & 7) + 1) as i32;
+                    let mut d = mul * adpcm::ADPCM_STEPS[step] as i32 / 8;
+                    if code & 8 != 0 {
+                        d = -d;
+                    }
+                    let na = (acc.wrapping_add(d)) & 0xfff;
+                    let sv = if na < 0x800 { na } else { na - 0x1000 };
+                    let ns = (step as i32
+                        + adpcm::ADPCM_STEP_INC[(code & 7) as usize] as i32)
+                        .clamp(0, 48) as usize;
+                    let err = (sv - t as i32).abs();
+                    if err < best_err {
+                        best_err = err;
+                        best = code as u8;
+                        best_acc = na;
+                        best_step = ns;
+                    }
+                }
+                acc = best_acc;
+                step = best_step;
+                let idx = (start + i / 2) & (SAMPLE_MEM_SIZE - 1);
+                if i % 2 == 0 {
+                    self.sample_memory[idx] = (self.sample_memory[idx] & 0x0f) | (best << 4);
+                } else {
+                    self.sample_memory[idx] = (self.sample_memory[idx] & 0xf0) | best;
+                }
+            }
+        }
     }
 
     /// Set the output rate produced by [`Opna::generate`], in Hz — typically
@@ -678,6 +780,7 @@ mod tests {
         assert_eq!(clamp(-10, 0, 5), 0);
         assert_eq!(clamp(3, 0, 5), 3);
     }
+
 
     #[test]
     fn new_chip_is_silent() {

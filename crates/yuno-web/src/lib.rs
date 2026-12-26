@@ -12,6 +12,10 @@ use std::io::Cursor;
 use wasm_bindgen::prelude::*;
 use ai5_core::{Archive, Compression, GameFiles, ParkReason, Vm};
 
+mod mixer;
+
+use mixer::{Mixer, MIX_RATE};
+
 /// Archive holding data files (`asset_data_load`).
 const DATA_ARCHIVE: &str = "DATA.ARC";
 /// Archive holding CG/background images (`_asset_cg_load`).
@@ -33,6 +37,231 @@ thread_local! {
     static YUNO_ENG: Cell<bool> = Cell::new(false);
     /// Status of the most recent run: `parked`, `finished`, or the error text.
     static LAST_STATUS: RefCell<Option<String>> = RefCell::new(None);
+    /// The engine-side audio mixer: music (YM2608 emulation), SE (PCM decoded
+    /// in-engine) and voices (PCM the page pushes) mixed into one stream the
+    /// page plays (TODO "VGM": all playback in-engine, per-source gains).
+    static MIXER: RefCell<Mixer> = RefCell::new(Mixer::new());
+}
+
+/// Name candidates for a registry lookup: the event name as-is, upper-cased,
+/// and with both separator spellings (scripts use `SFX\...`, archives `/`).
+fn file_candidates(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_ascii_uppercase()];
+    let slash = name.replace('\\', "/").to_ascii_uppercase();
+    if !out.contains(&slash) {
+        out.push(slash.clone());
+    }
+    let back = slash.replace('/', "\\");
+    if !out.contains(&back) {
+        out.push(back);
+    }
+    out
+}
+
+fn registered_file(name: &str) -> Option<Vec<u8>> {
+    FILES.with(|files| {
+        let files = files.borrow();
+        file_candidates(name).iter().find_map(|k| files.get(k).cloned())
+    })
+}
+
+/// Load a .vgm as the music source (the page fetches the rip; the engine owns
+/// playback and looping from here on).
+#[wasm_bindgen]
+pub fn mixer_music_load(data: &[u8]) -> Result<(), String> {
+    MIXER.with(|m| m.borrow_mut().music_load(data))
+}
+
+#[wasm_bindgen]
+pub fn mixer_module_load(data: &[u8], kit: &[u8]) -> Result<(), String> {
+    MIXER.with(|m| m.borrow_mut().music_module_load(data, kit))
+}
+
+#[wasm_bindgen]
+pub fn mixer_music_stop() {
+    MIXER.with(|m| m.borrow_mut().music_stop())
+}
+
+/// Per-rip loudness calibration (RMS ratio vs the known-good recording).
+#[wasm_bindgen]
+pub fn mixer_set_music_gain(gain: f32) {
+    MIXER.with(|m| m.borrow_mut().set_music_gain(gain));
+}
+
+/// Play an SE clip by name: first the file registry (SFX clips the page
+/// registered), then the EFFECT.ARC archive the game ships SE tracks in
+/// (`SE01.WAV` & co). WAV is decoded in-engine either way.
+#[wasm_bindgen]
+pub fn mixer_se_play_name(ch: u32, name: &str) -> Result<(), String> {
+    let bytes = registered_file(name).or_else(|| effect_archive_entry(name));
+    let bytes = bytes.ok_or_else(|| format!("no registered file for SE {name:?}"))?;
+    MIXER.with(|m| m.borrow_mut().se_play(ch, &bytes))
+}
+
+/// Look an SE track up inside a registered EFFECT.ARC archive, trying the
+/// name as-is and with either separator (scripts use `SFX\...`, archives
+/// store bare upper-case names).
+fn effect_archive_entry(name: &str) -> Option<Vec<u8>> {
+    let archive = FILES.with(|files| files.borrow().get("EFFECT.ARC").cloned())?;
+    let entry = name.replace('\\', "/");
+    let entry = entry.rsplit('/').next().unwrap_or(&entry).to_ascii_uppercase();
+    let mut arc = Archive::open(Cursor::new(archive)).ok()?;
+    arc.read_by_name(&entry, Compression::Raw).ok()
+}
+
+#[wasm_bindgen]
+pub fn mixer_se_stop(ch: u32) {
+    MIXER.with(|m| m.borrow_mut().se_stop(ch))
+}
+
+/// Store a decoded voice clip's PCM (the page decodes the fan-pack OGGs; the
+/// engine mixes and gates them).
+#[wasm_bindgen]
+pub fn mixer_voice_push(name: &str, pcm: &[i16], rate: u32) {
+    MIXER.with(|m| m.borrow_mut().voice_push(name, pcm, rate))
+}
+
+#[wasm_bindgen]
+pub fn mixer_voice_play(name: &str) {
+    MIXER.with(|m| m.borrow_mut().voice_play(name))
+}
+
+#[wasm_bindgen]
+pub fn mixer_voice_stop(name: &str) {
+    MIXER.with(|m| m.borrow_mut().voice_stop(name))
+}
+
+/// Per-source group gain (0=music, 1=SE, 2=voice): the arbitrary per-source
+/// mixing the TODO asks for (voices louder than music, etc.).
+#[wasm_bindgen]
+pub fn mixer_set_gain(group: u32, gain: f32) {
+    MIXER.with(|m| m.borrow_mut().set_gain(group, gain))
+}
+
+#[wasm_bindgen]
+pub fn mixer_gain(group: u32) -> f32 {
+    MIXER.with(|m| m.borrow().gain(group))
+}
+
+#[wasm_bindgen]
+pub fn mixer_set_volume(ch: u32, gain: f32) {
+    MIXER.with(|m| m.borrow_mut().set_volume(ch, gain))
+}
+
+#[wasm_bindgen]
+pub fn mixer_set_fade(ch: u32, gain: f32, ms: u32) {
+    MIXER.with(|m| m.borrow_mut().set_fade(ch, gain, ms))
+}
+
+#[wasm_bindgen]
+pub fn mixer_set_voice_enabled(on: bool) {
+    MIXER.with(|m| m.borrow_mut().set_voice_enabled(on));
+    set_voice_enabled(on);
+}
+
+/// Render `frames` stereo frames of the mixed stream at [`MIX_RATE`].
+#[wasm_bindgen]
+pub fn mixer_generate(frames: u32) -> Vec<i16> {
+    MIXER.with(|m| m.borrow_mut().generate(frames))
+}
+
+#[wasm_bindgen]
+pub fn mixer_rate() -> u32 {
+    MIX_RATE
+}
+
+/// Drain the VM's audio events: the engine applies everything it can play
+/// itself (SE play/stop/volume/fade, music stop/volume/fade, voice stops) and
+/// returns JSON for the two events the page must serve — BGM play (fetch the
+/// VGM rip) and voice play (decode the fan-pack OGG).
+#[wasm_bindgen]
+pub fn drain_audio_events() -> String {
+    let events = LAST_VM.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(vm) => vm.take_audio_events(),
+        None => Vec::new(),
+    });
+    let mut forward = String::from("[");
+    let mut n_fwd = 0;
+    MIXER.with(|slot| {
+        let mut m = slot.borrow_mut();
+        for e in events.iter() {
+            let ch = e.channel as u32;
+            let is_voice = e.channel >= 4;
+            let _ = is_voice;
+            // Every play reaches the page too: BGM needs its VGM fetched,
+            // voices their OGG decoded, and SFX clips their bytes registered
+            // before the engine can decode them.
+            let needs_page = matches!(e.kind, ai5_core::audio::AudioEventKind::Play);
+            if needs_page {
+                if n_fwd > 0 {
+                    forward.push(',');
+                }
+                forward.push_str(&event_json(e));
+                n_fwd += 1;
+                continue;
+            }
+            match e.kind {
+                ai5_core::audio::AudioEventKind::Play => {
+                    if is_voice {
+                        m.voice_play(&e.name);
+                    } else if let Err(_err) =
+                        m.se_play(ch, &registered_file(&e.name).unwrap_or_default())
+                    {
+                        // Missing or undecodable clip: stay silent, like a
+                        // failed fetch on the old Web Audio path (docs §7).
+                    }
+                }
+                ai5_core::audio::AudioEventKind::Stop => {
+                    if e.channel == 0 {
+                        m.music_stop();
+                    } else if is_voice {
+                        if e.name.is_empty() {
+                            m.voice_stop_all();
+                        } else {
+                            m.voice_stop(&e.name);
+                        }
+                    } else {
+                        m.se_stop(ch);
+                    }
+                }
+                ai5_core::audio::AudioEventKind::SetVolume => m.set_volume(ch, e.gain),
+                ai5_core::audio::AudioEventKind::Fade => m.set_fade(ch, e.gain, e.ms),
+            }
+        }
+    });
+    forward.push(']');
+    forward
+}
+
+fn event_json(e: &ai5_core::audio::AudioEvent) -> String {
+    format!(
+        "{{\"channel\":{},\"kind\":\"{}\",\"name\":{},\"gain\":{},\"ms\":{},\"stop\":{}}}",
+        e.channel,
+        match e.kind {
+            ai5_core::audio::AudioEventKind::Play => "play",
+            ai5_core::audio::AudioEventKind::Stop => "stop",
+            ai5_core::audio::AudioEventKind::SetVolume => "volume",
+            ai5_core::audio::AudioEventKind::Fade => "fade",
+        },
+        json_str(&e.name),
+        e.gain,
+        e.ms,
+        e.stop
+    )
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Register the small font face (DotGothic16, OFL 1.1) raw bytes. The

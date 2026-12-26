@@ -4,6 +4,16 @@ All notable changes to this project are documented here. Versioning follows
 semver; `Cargo.toml` (workspace) and `frontend/package.json` carry the same
 version and are bumped together.
 
+## Unreleased
+
+- Audio moved fully in-engine (TODO "VGM"): a wasm mixer sums the YM2608
+  emulation (BGM from vgm rips, mapped via `frontend/vgm-map.json`), SE
+  decoded in-engine (registered SFX clips and EFFECT.ARC entries) and
+  voice PCM, with per-source gain sliders (music/SE/voice). The Web Audio
+  WAV player and the `/audio` route are gone; VGM looping verified by tests.
+- `opna` gains `vgm_compare`: render a rip (mix + per-group stems) and
+  compare it against a known-good recording by envelope correlation.
+
 ## 0.1.0 — first playable port
 
 - Run YU-NO (elf Classics) and the TLWiki English build in the browser via wasm.

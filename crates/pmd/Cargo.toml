@@ -1,0 +1,9 @@
+[package]
+name = "pmd"
+description = "Native player for PC-98 PMD/M86 music modules (YU-NO PLAY6 driver transliteration)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opna = { path = "../opna" }

@@ -71,6 +71,23 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'list_saves':           return mod.list_saves();
             case 'save_state':            return mod.save_state();
             case 'load_state':            return mod.load_state(args[0]);
+            // Engine-side audio mixer (TODO "VGM"): the worker owns the
+            // mixer; the main-thread pump pulls rendered blocks and the page
+            // only serves bytes (vgm rips, SFX clips, decoded voice PCM).
+            case 'mixer_music_load':      return mod.mixer_music_load(args[0]);
+            case 'mixer_music_stop':      return mod.mixer_music_stop();
+            case 'mixer_se_play_name':    return mod.mixer_se_play_name(args[0], args[1]);
+            case 'mixer_se_stop':         return mod.mixer_se_stop(args[0]);
+            case 'mixer_voice_push':      return mod.mixer_voice_push(args[0], args[1], args[2]);
+            case 'mixer_voice_play':      return mod.mixer_voice_play(args[0]);
+            case 'mixer_voice_stop':      return mod.mixer_voice_stop(args[0]);
+            case 'mixer_set_gain':        return mod.mixer_set_gain(args[0], args[1]);
+            case 'mixer_set_music_gain': return mod.mixer_set_music_gain(args[0]);
+            case 'mixer_gain':            return mod.mixer_gain(args[0]);
+            case 'mixer_set_volume':      return mod.mixer_set_volume(args[0], args[1]);
+            case 'mixer_set_fade':        return mod.mixer_set_fade(args[0], args[1], args[2]);
+            case 'mixer_set_voice_enabled': return mod.mixer_set_voice_enabled(args[0]);
+            case 'mixer_generate':        return mod.mixer_generate(args[0]);
             default:
                 throw new Error(`unknown engine call: ${fn}`);
         }
@@ -85,9 +102,11 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             const result = call(fn, args);
             self.postMessage({ id, result });
             if (RUN_FNS.has(fn)) {
-                // The VM hands over audio events as JSON (wasm-bindgen cannot
-                // marshal non-Copy structs); the main thread plays them.
-                const events = JSON.parse(mod.take_audio_events());
+                // The engine applies everything it plays itself (SE, music
+                // stop/volume/fade, voice stops) and hands back only the
+                // events the page must serve: BGM play (fetch the VGM rip)
+                // and voice play (decode the fan-pack OGG).
+                const events = JSON.parse(mod.drain_audio_events());
                 if (events.length) {
                     self.postMessage({ type: 'audio', events });
                 }

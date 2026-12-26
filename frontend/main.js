@@ -11,6 +11,7 @@
 
 import { GameFileDownloader } from './downloader.js';
 import { AudioPlayer } from './audio.js';
+import { OpnaEngine } from './opna.js';
 import { SaveStore, base64ToBytes } from './saves.js';
 import { StateStore } from './states.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
@@ -44,21 +45,78 @@ const audioPlayer = new AudioPlayer(callEngine);
 // Voice clips cached from the game zip answer through the provider; null
 // falls back to the dev server's /voice route (see audio.js / downloader.js).
 audioPlayer.voiceProvider = (url) => downloader.voiceClipForUrl(url);
-// Sound-engine selector (Track WAVs vs OPNA chip emulation). The choice
-// persists across reloads; applying it on load only syncs state (the OPNA
-// pump starts on an explicit change, which carries the user gesture Web
-// Audio needs). See opna.js / audio.js setEngine.
-const soundEngineSelect = document.getElementById('sound-engine');
-if (soundEngineSelect) {
-  const saved = localStorage.getItem('sound-engine');
-  if (saved === 'wav' || saved === 'opna') {
-    soundEngineSelect.value = saved;
-    audioPlayer.engine = saved;
-  }
-  soundEngineSelect.addEventListener('change', () => {
-    localStorage.setItem('sound-engine', soundEngineSelect.value);
-    audioPlayer.setEngine(soundEngineSelect.value);
+// Single audio engine: the worker's mixer (YM2608 music, in-engine SE,
+// pushed voice PCM) with the main-thread pump playing the mixed stream.
+// Web Audio needs a user gesture, so the pump starts on the first input.
+const mixPump = new OpnaEngine((frames) => callEngine('mixer_generate', [frames]));
+let mixStarted = false;
+function startMixPump() {
+  if (mixStarted) return;
+  mixStarted = true;
+  // The mixer renders at MIX_RATE (44 100); run the context at the same
+  // rate so blocks play at true speed/pitch and decoded voice PCM (which
+  // arrives at the context rate) needs no resampling either.
+  const ctx = new AudioContext({ sampleRate: 44_100 });
+  if (ctx.state === 'suspended') ctx.resume();
+  mixPump.start(ctx);
+}
+document.addEventListener('pointerdown', startMixPump, { once: true });
+document.addEventListener('keydown', startMixPump, { once: true });
+// Build stamp: visible in the audio diag readout and the console, so a
+// stale page (cached modules or an old server build) is obvious at a glance.
+const BUILD_STAMP = 'audio-diag-v1';
+console.log(`[ui] build ${BUILD_STAMP}`);
+const audioDiag = document.getElementById('audio-diag');
+setInterval(() => {
+  if (!audioDiag || !mixPump) return;
+  const st = mixPump.stats;
+  audioDiag.textContent =
+    `build ${BUILD_STAMP} | music: ${audioPlayer.lastBgm ?? audioPlayer.lastBgmErr ?? 'none yet'}` +
+    ` | pump: ${st.blocks} blk/s peak ${st.peak.toFixed(2)} underruns ${st.underruns} q${mixPump.queue.length}`;
+}, 1000);
+// Mix export: record 4 s of the pump's output for offline diagnosis.
+const mixExportBtn = document.getElementById('mix-export-btn');
+if (mixExportBtn) {
+  mixExportBtn.addEventListener('click', () => {
+    if (!mixPump.running) {
+      audioDiag.textContent = 'pump not running yet — click the page once first';
+      return;
+    }
+    mixPump.startRecording(4);
+    mixExportBtn.disabled = true;
+    audioDiag.textContent = 'recording 4 s of mix…';
+    setTimeout(() => {
+      const blob = mixPump.stopRecording();
+      mixExportBtn.disabled = false;
+      if (!blob) {
+        audioDiag.textContent = 'nothing recorded';
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'yuno-mix.wav';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      audioDiag.textContent = 'exported yuno-mix.wav (4 s)';
+    }, 4000);
   });
+}
+// Per-source gain sliders (TODO "VGM": arbitrary per-source mixing, e.g.
+// voices louder than music). Groups: 0 music, 1 SE, 2 voice.
+for (const [id, group] of [['gain-music', 0], ['gain-se', 1], ['gain-voice', 2]]) {
+  const el = document.getElementById(id);
+  if (!el) continue;
+  const label = document.getElementById(`${id}-val`);
+  const apply = () => {
+    const v = parseFloat(el.value);
+    audioPlayer.setGain(group, v);
+    if (label) label.textContent = `${Math.round(v * 100)}%`;
+  };
+  el.addEventListener('input', apply);
+  // Defer the initial sync: `apply` reaches callEngine's SLOW_FNS set,
+  // which is not initialized until later in this module (TDZ).
+  queueMicrotask(apply);
 }
 // VGM player test panel: audition vgm/ rips through the OPNA emulator.
 // Self-contained — it wires its own DOM and works without the dev server's
@@ -576,7 +634,7 @@ async function runTitleScript() {
     await streamScript(callEngine, drawFramebuffer, 'MES.ARC', 'START.MES');
     // The VM exists now; re-apply the saved voice-overlay choice (the flag
     // is per-VM, and the toggle is a no-op before the first run).
-    await callEngine('set_voice_enabled', [voiceToggle.checked]);
+    audioPlayer.setVoiceEnabled(voiceToggle.checked);
     logInput('title script streamed to the menu park');
     await refreshEngineState();
     updatePlayStatus();
@@ -816,8 +874,7 @@ function wireDisplayToolbar() {
   audioPlayer.voiceEnabled = voiceToggle.checked;
   voiceToggle.addEventListener('change', () => {
     localStorage.setItem('voice-on', voiceToggle.checked ? '1' : '0');
-    audioPlayer.voiceEnabled = voiceToggle.checked;
-    callEngine('set_voice_enabled', [voiceToggle.checked]).catch(() => {});
+    audioPlayer.setVoiceEnabled(voiceToggle.checked);
   });
 }
 

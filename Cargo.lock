@@ -131,6 +131,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "pmd"
+version = "0.1.0"
+dependencies = [
+ "opna",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -278,6 +285,7 @@ dependencies = [
  "console_error_panic_hook",
  "js-sys",
  "opna",
+ "pmd",
  "serde",
  "wasm-bindgen",
  "web-sys",

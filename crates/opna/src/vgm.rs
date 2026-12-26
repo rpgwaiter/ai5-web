@@ -194,6 +194,12 @@ impl VgmPlayer {
         self.done
     }
 
+    /// Mutable access to the chip, so an external source (e.g. the native M86
+    /// player's ADPCM layer) can drive the same chip the VGM stream plays on.
+    pub fn chip_mut(&mut self) -> &mut Opna {
+        &mut self.chip
+    }
+
     /// Mixer gain pass-throughs (see `Opna::set_fm_gain` and friends). The
     /// page's channel controls call these mid-playback; the gains apply to
     /// every frame generated from now on.
@@ -347,6 +353,31 @@ mod tests {
         let len = v.len() as u32;
         v[0x04..0x08].copy_from_slice(&(len - 0x04).to_le_bytes());
         v
+    }
+
+    #[test]
+    fn looping_track_rewinds_at_end_of_data() {
+        // A tiny loop: sample wait, then 0x66. With loop samples set, the
+        // player rewinds to the wait at EOF instead of finishing, so BGM
+        // cycles forever like C's mixer (audio_mixer.c cb_loop).
+        let mut vgm = build_vgm(&[0x61, 0x10, 0x00, 0x66]);
+        let loop_at = 0x100usize; // the wait command
+        vgm[0x1C..0x20].copy_from_slice(&((loop_at - 0x1C) as u32).to_le_bytes());
+        vgm[0x20..0x24].copy_from_slice(&1000u32.to_le_bytes()); // loop samples
+        let mut p = VgmPlayer::new(vgm).unwrap();
+        let mut buf = vec![0i16; 200 * 2];
+        assert!(p.generate(&mut buf, 100) > 0);
+        assert!(!p.done(), "looping track must not finish");
+        assert!(p.generate(&mut buf, 100) > 0, "loop must keep producing");
+        assert!(!p.done());
+    }
+
+    #[test]
+    fn non_looping_track_finishes() {
+        let mut p = VgmPlayer::new(build_vgm(&[0x61, 0x01, 0x00, 0x66])).unwrap();
+        let mut buf = vec![0i16; 200 * 2];
+        assert!(p.generate(&mut buf, 200) > 0);
+        assert!(p.done(), "track without a loop offset must finish");
     }
 
     #[test]

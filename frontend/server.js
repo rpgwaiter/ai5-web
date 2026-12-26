@@ -32,7 +32,6 @@ const __dirname = dirname(__filename);
 // (nix/module.nix) overrides them via environment.
 const GAMES_DIR = process.env.YUNO_GAME_DIR ?? join(__dirname, '..', 'Games', 'YUNO');
 const WASM_DIR = process.env.WASM_DIR ?? join(__dirname, '..', 'wasm');
-const AUDIO_DIR = process.env.AUDIO_DIR ?? join(__dirname, '..', 'audio');
 // YU-NO VGM rips for the on-page OPNA player test tool (vgm/, git-ignored).
 const VGM_DIR = process.env.VGM_DIR ?? join(__dirname, '..', 'vgm');
 const PORT = Number(process.env.PORT ?? 8081);
@@ -49,9 +48,6 @@ const app = express();
 app.use(express.static(__dirname));
 // WASM build output (flat dir, see LAYOUT.md)
 app.use('/wasm', express.static(WASM_DIR));
-// Pre-extracted BGM/SE tracks (audio_extract); the frontend fetches one
-// track at a time, so the 1.8 GB MUSIC.ARC never enters the page.
-app.use('/audio', express.static(AUDIO_DIR));
 // The user's msgothic.ttc (copied from a Windows install per ai5-sdl2's
 // README), served when present so the page can mirror text.c's ENG face
 // choice (face 1, MS PGothic). Absent -> 404 and the frontend falls back.
@@ -114,6 +110,7 @@ app.get('/sfx/:file', (req, res) => {
 // VGM rips for the page's OPNA player test tool (frontend/vgm-player.js):
 // static track files plus a name listing for the track dropdown.
 app.use('/vgm', express.static(VGM_DIR));
+app.use('/m86', express.static(HOOT_DIR));
 app.get('/api/vgm-list', async (_req, res) => {
   let files = [];
   try {

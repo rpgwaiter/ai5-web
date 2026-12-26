@@ -8,19 +8,28 @@ verification, and the track-mapping investigation.
 ## Status snapshot
 
 - `crates/opna` — YM2608 emulator (FM + SSG + ADPCM), ported from ymfm
-  (`aaronsgiles/ymfm`). 48 unit tests green, builds for wasm32.
+  (`aaronsgiles/ymfm`). 52 unit tests green, builds for wasm32. Looping
+  (0x66 rewind) covered by tests.
 - Pitch calibration — **fixed**. The engine was running 22.6× too slow, which
   made every note ~22 octaves* wrong and smeared the envelopes. See "The pitch
   bug" below. (*22.6× in frequency ≈ 4.5 octaves; the point is it was badly
   wrong, see derivation.)
 - VGM playback — the player parses and decodes real rips correctly; verified
-  against VGMPlay's command semantics.
-- Track mapping — **in progress**, and a metadata discovery (each rip embeds
-  its source PC-98 filename) makes name-based mapping tractable. See "Track
-  mapping".
-- App wiring — **not done**. `VgmPlayer` isn't exposed to wasm yet and the
-  frontend still streams audio files, so the OPNA engine renders silence until
-  something feeds `OpnaChip.write()`.
+  against VGMPlay's command semantics; looping tracks rewind at the 0x66 loop
+  offset and play forever until the game stops them.
+- Track mapping — **done for the rips that exist**. `frontend/gen-vgm-map.mjs`
+  reads each rip's embedded source-file metadata (UTF-16LE `YUNOxxx.M86` line)
+  and pairs it with the game's BGM names, writing `frontend/vgm-map.json`
+  (77 of 107 game tracks mapped). Nine rips carry no source line and the
+  pack simply lacks some tracks (e.g. `YUNO152`); those stay silent rather
+  than falling back to WAV. See "Track mapping".
+- App wiring — **done**. The engine-side mixer (`crates/yuno-web/src/mixer.rs`)
+  owns playback: BGM = `VgmPlayer` driving the chip, SE = PCM decoded in
+  engine (registered SFX clips, EFFECT.ARC entries), voice = PCM the page
+  pushes after decoding the fan-pack OGGs. Per-source gains (music/SE/voice)
+  with UI sliders; the page's pump (`frontend/opna.js`) plays the single
+  mixed stream. The old Web Audio WAV player and the `/audio` route are
+  removed. Comparison tooling: `cargo run -p opna --example vgm_compare`.
 
 ## 1. What exists
 
@@ -122,6 +131,43 @@ Verified against the real rip `/tmp/vgmtest/01_prologue.vgm` (140,207 bytes):
   length at operand+2, and — importantly — its unknown-command policy (skip by
   leading nibble; only the 0x60 family ends playback). Our player's behavior on
   this file matches VGMPlay's (both stop at the same point).
+
+### 3.1 ADPCM drums: why the rips play silent percussion
+
+Scanning every rip's command stream settled two things:
+
+- **No sample data.** Every `0x67` PCM-data block in the pack is an 8-byte
+  stub (type 0x81); none carries a drum-rom image. The chip's sample memory
+  therefore starts empty, and any ADPCM key-on decodes zeros.
+- **No key-on.** The rips write ADPCM-A total level (sub 1) and per-channel
+  pan/level (subs 8–13) but never the key-on register (sub 0) nor start/end
+  addresses, so no ADPCM-A channel is ever triggered by these rips at all.
+  The percussion in the known-good `audio/music/*.WAV` recordings comes from
+  the game's own audio data, not from the register logs — VGMPlay renders
+  these rips drum-less for the same reason.
+
+**Divergence (drum stand-in).** `Opna::load_drum_kit`, called from
+`Opna::reset`, delta-encodes short synthesized hits (kick, snare, cymbal,
+hat, tom, rim) into the reset drum regions of the sample memory, so a rip
+*that* keys ADPCM-A gets percussion through the real decoder. The YU-NO rips
+never trigger it, so their playback is unchanged; this is a stand-in until a
+real kit or a rip with sample data arrives.
+
+**How the open-source players source the kit.** libai5 (the engine's own
+audio library) contains no OPNA emulation at all — ai5 plays pre-rendered
+audio, which is why its recordings have drums the register logs lack. The
+players that do emulate OPNA (libopna / 98fmplayer) load a YM2608 ADPCM drum
+ROM as an *external binary resource* — not bundled, for licensing reasons —
+so `Opna::load_drum_rom` accepts a caller-supplied ROM image and copies it
+into the sample memory; the synthesized stand-in kit remains the fallback
+when none is given. VGMRips threads confirm ADPCM sample data is routinely
+missing from converted VGM rips, matching the 8-byte stubs seen here.
+
+**FM channel coverage.** All six FM channels are mixed per output call
+(`clock_fm_and_adpcm` loops `0..fm::CHANNELS`), including ch3–5 whose
+registers live above 0x100 (the OPNA bank bit). The rips key all six and
+patch all six; any silence on 3–5 in a given track is the game's own patch
+data, not a dropped channel.
 
 ## 4. Track mapping: the metadata discovery
 

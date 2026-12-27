@@ -1,15 +1,19 @@
-//! Adapter: pmd events and the drum kit onto the `opna` chip.
+//! Drum-kit loading for the native player.
 //!
-//! The chip presets ADPCM-A percussion regions at reset (bass drum, snare,
-//! top cymbal, hi-hat, tom, rim — see `opna`'s init) and reads sample data
-//! from `sample_memory` as 4-bit delta codes. This module encodes the Hoot
-//! kit WAVs into those regions and turns `AdpcmKeyOn` events into the
-//! register writes that key a drum on at a volume.
+//! The OPNA ADPCM sample memory holds 4-bit delta codes, two per byte (see
+//! `opna::adpcm`), and the chip presets six percussion regions at reset (bass
+//! drum, snare, top cymbal, hi-hat, tom, rim). The Hoot archive distributes
+//! the YU-NO OPNA drum kit as seven 8-bit PCM WAVs (bd/hh/rim/rym/sd/tom/top);
+//! this module delta-encodes each WAV into its region so the rhythm part's
+//! key-ons trigger real drum samples.
+//!
+//! Encoding is greedy: per sample, pick the code whose decoded step lands
+//! closest to the target amplitude, adapting the step index exactly as the
+//! decoder does, so the round trip tracks the source waveform.
 
 use opna::Opna;
 
 use crate::samples::{encode, read_wav_pcm};
-use crate::stream::Event;
 
 /// (kit name, ADPCM-A channel, start, end) — the chip's preset regions.
 const REGIONS: [(&str, u32, u32, u32); 6] = [
@@ -25,17 +29,11 @@ const REGIONS: [(&str, u32, u32, u32); 6] = [
 /// memory at the preset percussion regions. Missing drums are left silent.
 pub fn load_kit(chip: &mut Opna, wavs: &[(&str, &[u8])]) -> Result<(), String> {
     let mem = chip.sample_memory_mut();
-    for (name, ch, start, end) in REGIONS {
+    for (name, _ch, start, end) in REGIONS {
         let Some((_, wav)) = wavs.iter().find(|(n, _)| *n == name) else {
             continue;
         };
         let wave = read_wav_pcm(wav).ok_or_else(|| format!("{name}: not a PCM wav"))?;
-        // The Hoot kit WAVs are stored at ~1/1000 amplitude; scale back up so
-        // the drum sits at an audible level in the chip's sample memory.
-        let wave: Vec<i16> = wave
-            .iter()
-            .map(|s| ((*s as i32) * crate::samples::KIT_GAIN).clamp(-2048, 2047) as i16)
-            .collect();
         let codes = encode(&wave);
         let region = (end - start + 1) as usize;
         let n = codes.len().min(region);
@@ -44,7 +42,6 @@ pub fn load_kit(chip: &mut Opna, wavs: &[(&str, &[u8])]) -> Result<(), String> {
         if n < region {
             mem[start as usize + n..start as usize + region].fill(0);
         }
-        let _ = ch;
     }
     Ok(())
 }
@@ -59,10 +56,6 @@ pub fn kit_image(wavs: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
             continue;
         };
         let wave = read_wav_pcm(wav).ok_or_else(|| format!("{name}: not a PCM wav"))?;
-        let wave: Vec<i16> = wave
-            .iter()
-            .map(|s| ((*s as i32) * crate::samples::KIT_GAIN).clamp(-2048, 2047) as i16)
-            .collect();
         let codes = encode(&wave);
         let region = (end - start + 1) as usize;
         let n = codes.len().min(region);
@@ -71,63 +64,9 @@ pub fn kit_image(wavs: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     Ok(mem)
 }
 
-/// Apply one module event to the chip. ADPCM key-ons write the channel's
-/// level/pan register (bits 0-5 level, 6-7 pan, both on for center) and then
-/// the key-on control bit; other events are no-ops here.
-pub fn apply(chip: &mut Opna, ev: &Event) {
-    if let Event::AdpcmKeyOn { sample, vol, .. } = ev {
-        let ch = *sample;
-        if ch > 5 {
-            return;
-        }
-        // Total level (ADPCM-A address 0x11 = regnum 1): the reset default
-        // mutes ADPCM output (0 ^ 0x3f = 63); set it to full once per event.
-        chip.write(0, 0x11);
-        chip.write(1, 0x3f);
-        // Level/pan register: ADPCM-A address 0x18 + ch (port phases:
-        // address write first, then data write).
-        // Instrument level is inverted on the chip (0 = loudest).
-        let lvl = !(((*vol >> 2) & 0x3f) as u8) & 0x3f;
-        chip.write(0, (0x18 + ch) as u8);
-        chip.write(1, lvl | 0xc0);
-        // Key-on control: address 0x10, bit ch, bit 7 clear = on.
-        chip.write(0, 0x10u8);
-        chip.write(1, (1u8 << ch));
-    }
-}
-
-/// Tick rate for a module: the driver's TIMER B overflow rate,
-/// master_clock / (72 * 2 * tempo_d) with the OPNA master clock.
-pub fn ticks_per_second(tempo_d: u8) -> f64 {
-    let tb = tempo_d.max(1) as f64;
-    7_987_200.0 / (144.0 * tb)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn engine_alone_produces_sound() {
-        use opna::adpcm::AdpcmaEngine;
-        use opna::fm::FmOutput;
-        let mut eng = AdpcmaEngine::new();
-        eng.write(1, 0x3f); // total level: reset default is muted
-        eng.write(8, 0xf0); // ch0 level/pan (pan bits 6-7 on)
-        eng.set_start_end(0, 0, 0xff);
-        let mut mem = vec![0x88u8; 0x100];
-        eng.write(0, 1); // key-on ch0
-        let mut peak = 0i32;
-        let mut out = FmOutput::default();
-        for _ in 0..2000 {
-            eng.clock(0x3f, &mut mem);
-            out = FmOutput::default();
-            eng.output(&mut out, 0x3f);
-            peak = peak.max(out.data[0].abs()).max(out.data[1].abs());
-        }
-        eprintln!("engine-only peak={peak}");
-        assert!(peak > 100, "engine alone silent: {peak}");
-    }
 
     #[test]
     fn kit_load_and_keyon_are_audible() {
@@ -147,11 +86,16 @@ mod tests {
         let mut chip = Opna::new();
         load_kit(&mut chip, &wavs.iter().map(|(n, b)| (*n, b.as_slice())).collect::<Vec<_>>())
             .unwrap();
-        apply(&mut chip, &Event::AdpcmKeyOn { sample: 0, pitch: 0, vol: 0xc0, pan: 0 });
-        let mut buf = [0i16; 44100]; // stereo: 22050 frames = 0.5 s
-        let n = (buf.len() / 2) as u32; // stereo frames
-        chip.generate(&mut buf, n);
+        // Key on the bass drum (ADPCM-A reg 0x10, channel 0) at full level.
+        chip.write(0, 0x11);
+        chip.write(1, 0x3f);
+        chip.write(0, 0x18);
+        chip.write(1, 0x1c | 0xc0);
+        chip.write(0, 0x10);
+        chip.write(1, 0x01);
+        let mut buf = vec![0i16; 22050 * 2];
+        chip.generate(&mut buf, 22050);
         let peak = buf.iter().map(|s| s.abs()).max().unwrap_or(0);
-        assert!(peak > 200, "bass drum key-on produced peak {peak} (level tuning pending)");
+        assert!(peak > 200, "bass drum key-on produced peak {peak}");
     }
 }

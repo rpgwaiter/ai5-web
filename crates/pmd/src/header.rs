@@ -1,64 +1,102 @@
-//! M86 module header parsing.
+//! M86 module header parsing (PLAY6 / "ELF" dialect of the FMP format).
 //!
-//! Layout (verified empirically against the YU-NO Hoot set, and consistent
-//! with the PMD family docs):
+//! The module's first u16 is an offset to its header block, which sits at the
+//! END of the file and starts with the magic `ELF ` (YU-NO's PLAY6 driver;
+//! see the VGMRips "what is PLAY6?" thread and 98fmplayer's `fmp_load`).
+//! The part/loop tables live at the START of the file, before the magic:
 //!
 //! ```text
-//! 0x00  u16  sequence-data length (informational; bounds come from the file)
-//! 0x02  u8   0xdd magic
-//! 0x03  u8   version (0 = PC-98)
-//! 0x04  13 × u16 LE section offsets:
-//!        FM1 FM2 FM3 FM4 FM5 FM6  SSG1 SSG2 SSG3  ADPCM  RHY-SEQ  RHY-PAT  INSTR
-//! 0x1e  tail pointers (uninterpreted; ignored by the player)
+//! 0x00  u16   offset of the header block ("ELF " magic; near EOF)
+//! 0x02  6×u16 FM part pointers   (FM1..FM6; 0xffff = absent)
+//! 0x0e  3×u16 SSG part pointers  (SSG1..SSG3)
+//! 0x14  u16   RHYTHM part pointer
+//! 0x16  6×u16 FM loop pointers
+//! 0x22  3×u16 SSG loop pointers
+//! 0x28  u16   RHYTHM loop pointer
+//! 0x2a  u8    bar (default note length = bar >> 2)
+//! 0x2b  u8    flags: bit0 q-gate, bit1 ppz, bit2 lfo octave fix
+//! 0x2c  u16   (zero)
+//! 0x2e  FM tone table (fmtoneptr; 25-byte entries)
+//! ...   part streams ...
+//! magic-2  u16  SSG tone table pointer (ssgtoneptr; 0xffff = absent)
+//! magic+0  "ELF "
+//! magic+3  u8    version byte (0 here)
+//! magic+4  title text (NUL-terminated, CP-932)
 //! ```
 //!
-//! Section offsets point at per-part byte streams interpreted by `stream`.
+//! The ADPCM melody part and the FM_EX parts do not exist in this dialect:
+//! the reference player hardcodes their pointers to 0xffff.
 
-/// Section slots in header order.
-pub const SECTIONS: [&str; 13] = [
-    "FM1", "FM2", "FM3", "FM4", "FM5", "FM6", "SSG1", "SSG2", "SSG3", "ADPCM", "RHYSEQ", "RHYPAT",
-    "INSTR",
-];
-
-/// Parsed M86 header: the 13 section offsets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Parsed M86 (PLAY6) header.
+#[derive(Debug, Clone)]
 pub struct Header {
+    /// Version byte following the `ELF ` magic.
     pub version: u8,
-    /// Section offsets, in [`SECTIONS`] order. 0 = section absent.
-    pub sections: [u32; 13],
+    /// Part pointers: FM1-6, SSG1-3, RHYTHM (indices 0-9). 0xffff = absent.
+    pub partptr: [u32; 10],
+    /// Loop pointers, same order as [`Header::partptr`]. 0xffff = no loop.
+    pub loopptr: [u32; 10],
+    /// `bar` field: default note length is `bar >> 2`.
+    pub bar: u8,
+    /// Flags byte (q / ppz / lfo octave fix).
+    pub flags: u8,
+    /// FM tone table offset (always 0x2e in this dialect).
+    pub fmtoneptr: u32,
+    /// SSG tone table offset, or 0xffff when absent.
+    pub ssgtoneptr: u32,
+    /// Raw title bytes (up to the first NUL), for debugging only.
+    pub title: Vec<u8>,
 }
 
 impl Header {
     /// Parse a module's header from its full bytes.
+    ///
+    /// Ported from the `ELF` branch of `fmp_load` in 98fmplayer's
+    /// `fmdriver_fmp.c` (behavioural reference).
     pub fn parse(data: &[u8]) -> Result<Header, String> {
-        if data.len() < 0x1e {
+        if data.len() < 0x2e {
             return Err("module too small for header".into());
         }
-        if data[2] != 0xdd {
-            return Err(format!("bad magic {:#04x} (want 0xdd)", data[2]));
+        let magic = u16::from_le_bytes([data[0], data[1]]) as usize;
+        if magic + 4 > data.len() || &data[magic..magic + 3] != b"ELF" {
+            return Err(format!("no ELF magic at 0x{magic:x}"));
         }
-        let mut sections = [0u32; 13];
-        for (i, slot) in sections.iter_mut().enumerate() {
-            *slot = u16::from_le_bytes([data[4 + i * 2], data[5 + i * 2]]) as u32;
+        let mut partptr = [0xffffu32; 10];
+        let mut loopptr = [0xffffu32; 10];
+        for i in 0..10 {
+            partptr[i] = u16::from_le_bytes([data[2 + 2 * i], data[3 + 2 * i]]) as u32;
+            loopptr[i] = u16::from_le_bytes([data[0x16 + 2 * i], data[0x17 + 2 * i]]) as u32;
         }
-        Ok(Header { version: data[3], sections })
-    }
-
-    /// Byte range of a section, or None when absent/empty.
-    pub fn section<'a>(&self, data: &'a [u8], idx: usize) -> Option<&'a [u8]> {
-        let start = self.sections[idx] as usize;
-        if start == 0 || start >= data.len() {
-            return None;
+        let bar = data[0x2a];
+        let flags = data[0x2b];
+        // ssgtoneptr: the u16 two bytes before the magic (fmp_load).
+        let ssgtoneptr = if magic >= 2 && magic + 2 <= data.len() {
+            let p = u16::from_le_bytes([data[magic - 2], data[magic - 1]]) as u32;
+            if (p as usize) + 2 > data.len() {
+                0xffff
+            } else {
+                p
+            }
+        } else {
+            0xffff
+        };
+        // Title: NUL-terminated text after the magic (fmp_title).
+        let mut title = Vec::new();
+        let mut i = magic + 4;
+        while i < data.len() && data[i] != 0 && title.len() < 256 {
+            title.push(data[i]);
+            i += 1;
         }
-        // Sections run until the next non-zero offset greater than start.
-        let end = self
-            .sections
-            .iter()
-            .map(|&o| o as usize)
-            .filter(|&o| o > start)
-            .min()
-            .unwrap_or(data.len());
-        Some(&data[start..end.min(data.len())])
+        Ok(Header {
+            version: data[magic + 3],
+            partptr,
+            loopptr,
+            bar,
+            flags,
+            fmtoneptr: 0x2e,
+            ssgtoneptr,
+            title,
+        })
     }
 }
 
@@ -66,29 +104,48 @@ impl Header {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_minimal_header() {
-        let mut d = vec![0u8; 0x1e];
-        d[2] = 0xdd;
-        d[3] = 0;
-        // FM1 at 0x40, ADPCM at 0x80, rest 0.
-        d[4..6].copy_from_slice(&0x40u16.to_le_bytes());
-        d[4 + 9 * 2..6 + 9 * 2].copy_from_slice(&0x80u16.to_le_bytes());
-        let h = Header::parse(&d).unwrap();
-        assert_eq!(h.version, 0);
-        assert_eq!(h.sections[0], 0x40);
-        assert_eq!(h.sections[9], 0x80);
-        assert_eq!(h.sections[1], 0);
-        let mut body = vec![0u8; 0x100];
-        body[0x40] = 0x01;
-        assert_eq!(h.section(&body, 0), Some(&body[0x40..0x80]));
-        assert_eq!(h.section(&body, 9), Some(&body[0x80..0x100]));
-        assert_eq!(h.section(&body, 1), None);
+    /// Minimal synthetic PLAY6 module: magic at the end, tables at 0x02.
+    fn synth() -> Vec<u8> {
+        let mut d = vec![0u8; 0x80];
+        // part pointers: FM1 at 0x30, SSG1 at 0x40, RHY at 0x50; rest absent.
+        for i in 1..10 {
+            d[2 + 2 * i..4 + 2 * i].copy_from_slice(&0xffffu16.to_le_bytes());
+        }
+        d[2..4].copy_from_slice(&0x30u16.to_le_bytes());
+        d[0x0e..0x10].copy_from_slice(&0x40u16.to_le_bytes());
+        d[0x14..0x16].copy_from_slice(&0x50u16.to_le_bytes());
+        d[0x16..0x18].copy_from_slice(&0xffffu16.to_le_bytes()); // FM1 loop none
+        d[0x2a] = 0x40; // bar
+        d[0x2b] = 0x06; // flags: lfo octave fix
+        // magic near the end, with the ssgtoneptr u16 before it.
+        let magic = 0x70;
+        d[0..2].copy_from_slice(&(magic as u16).to_le_bytes());
+        d[magic..magic + 4].copy_from_slice(b"ELF ");
+        d[magic + 3] = 0;
+        d[magic - 2..magic].copy_from_slice(&0x60u16.to_le_bytes()); // ssg tone tbl
+        d[magic + 4] = b'X';
+        d[magic + 5] = 0;
+        d
     }
 
     #[test]
-    fn rejects_bad_magic() {
-        let d = vec![0u8; 0x1e];
+    fn parses_synth_header() {
+        let h = Header::parse(&synth()).unwrap();
+        assert_eq!(h.partptr[0], 0x30);
+        assert_eq!(h.partptr[6], 0x40);
+        assert_eq!(h.partptr[9], 0x50);
+        assert_eq!(h.partptr[1], 0xffff);
+        assert_eq!(h.loopptr[0], 0xffff);
+        assert_eq!(h.bar, 0x40);
+        assert_eq!(h.flags, 0x06);
+        assert_eq!(h.fmtoneptr, 0x2e);
+        assert_eq!(h.ssgtoneptr, 0x60);
+        assert_eq!(h.title, b"X");
+    }
+
+    #[test]
+    fn rejects_missing_magic() {
+        let d = vec![0u8; 0x40];
         assert!(Header::parse(&d).is_err());
     }
 
@@ -99,17 +156,18 @@ mod tests {
             Ok(d) => d,
             Err(_) => return,
         };
-        let path = format!("{}/YUNO152B.M86", dir);
-        let data = std::fs::read(&path).expect("read module");
-        let h = Header::parse(&data).unwrap();
-        // Every referenced section must sit inside the file and be non-empty.
-        for (i, slot) in SECTIONS.iter().enumerate() {
-            if h.sections[i] != 0 {
-                let s = h.section(&data, i).unwrap_or_else(|| panic!("{slot} empty"));
-                assert!(!s.is_empty(), "{slot} section empty");
+        for name in ["YUNO152B.M86", "YUNO_01.M86"] {
+            let data = std::fs::read(format!("{dir}/{name}")).expect("read module");
+            let h = Header::parse(&data).unwrap();
+            // FM1 must exist and point inside the file.
+            assert!(h.partptr[0] != 0xffff && (h.partptr[0] as usize) < data.len(), "{name} FM1");
+            // Part pointers must be ordered (FM1 < FM2 < ... as laid out).
+            for i in 0..9 {
+                if h.partptr[i] != 0xffff && h.partptr[i + 1] != 0xffff {
+                    assert!(h.partptr[i] < h.partptr[i + 1], "{name} part order {i}");
+                }
             }
+            eprintln!("{name}: title={:?}", String::from_utf8_lossy(&h.title));
         }
-        // FM sections exist for a real track.
-        assert!(h.sections[0] != 0);
     }
 }

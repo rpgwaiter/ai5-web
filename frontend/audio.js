@@ -24,7 +24,6 @@ export class AudioPlayer {
     this.ctx = null;           // AudioContext for OGG decoding only
     this.voicePcm = new Map(); // name -> { pcm: Int16Array, rate }
     this.sfxReady = new Set(); // SFX names already registered in-engine
-    this.vgmMapPromise = null;
     this.m86MapPromise = null;
     this.kitCache = null;
     this.gainsPromise = null;  // per-rip loudness calibration (vgm-gains.json)
@@ -51,6 +50,7 @@ export class AudioPlayer {
 
   async handleEvent(ev) {
     if (ev.kind !== 'play') return; // engine applied stop/volume/fade itself
+    this.traceMedia(ev);
     if (ev.channel === 0) return this.playBgm(ev.name);
     if (ev.channel >= CH_VOICE0 || /voice/i.test(ev.name)) return this.playVoice(ev.name);
     return this.playSe(ev.channel, ev.name);
@@ -58,38 +58,42 @@ export class AudioPlayer {
 
   // ---- BGM: VGM rip through the engine's YM2608 emulation ----
 
+  // Trace every media request so unmapped tracks (e.g. the main menu) are
+  // visible in the console instead of failing silently.
+  traceMedia(ev) {
+    const line = `[audio] media ch=${ev.channel} name=${JSON.stringify(ev.name)}`;
+    this.lastMedia = line;
+    console.log(line);
+  }
+
   async playBgm(name) {
-    const map = await this.vgmMap();
-    const file = map[String(name).toUpperCase()];
-    if (!file) {
-      this.lastBgmErr = `no rip mapped for ${name}`;
-      console.warn(`[audio] no VGM rip mapped for ${name}`);
-      // No rip exists for this track (the pack gaps documented in
-      // docs/opna-music.md): silence rather than a stale WAV fallback.
-      console.warn(`[audio] no VGM rip for ${name}; music silent`);
+    // Fully native: the M86 module is the music source (scripts -> name ->
+    // module -> pmd interpreter -> OPNA chip). No pre-converted rips at
+    // runtime; tracks without a module stay silent, as documented.
+    const map = await this.m86Map();
+    const mod = map[String(name).toUpperCase()];
+    if (!mod) {
+      this.lastBgmErr = `no module mapped for ${name}`;
+      console.warn(`[audio] no M86 module for ${name}; music silent`);
       return;
     }
-    const res = await fetch('/vgm/' + encodeURIComponent(file));
-    if (!res.ok) {
-      console.warn(`[audio] fetch vgm ${file}: ${res.status}`);
-      return;
-    }
-    let bytes = new Uint8Array(await res.arrayBuffer());
-    if (file.endsWith('.vgz')) {
-      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-      bytes = new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    this.lastBgm = `${name} -> ${file}`;
+    this.lastBgm = `${name} -> ${mod}`;
     this.lastBgmErr = null;
-    console.log(`[audio] bgm ${name} -> ${file} (${bytes.length} B)`);
-    await this.callEngine('mixer_music_load', [bytes], [bytes.buffer]);
-    // Loudness-calibrate the rip against the known-good recording so tracks
-    // land at the level the game's own audio presents (vgm_calibrate).
+    const loaded = await this.loadModule(String(name).toUpperCase());
+    if (!loaded) return;
+    // Loudness calibration measured against the known-good recordings.
     const gains = await this.vgmGains();
     await this.callEngine('mixer_set_music_gain', [gains[String(name).toUpperCase()] ?? 1]);
-    // Native M86 module overlay (ADPCM drums through the pmd player) on top
-    // of the VGM stream when a module exists for this track.
-    await this.loadModule(String(name).toUpperCase());
+    // NOTE: no per-track FM patch table is applied. The M86 modules carry
+    // their authentic patch data (the tone table the PLAY6 driver loads),
+    // and the native driver port applies those patches itself.
+  }
+
+  patchesMap() {
+    if (!this.patchesPromise) {
+      this.patchesPromise = fetch('/patches.json').then((r) => (r.ok ? r.json() : {}));
+    }
+    return this.patchesPromise;
   }
 
   m86Map() {
@@ -100,29 +104,32 @@ export class AudioPlayer {
   }
 
   async loadModule(track) {
+    // Returns true when the module was handed to the engine.
     try {
       const map = await this.m86Map();
       const mod = map[track];
-      if (!mod) return;
+      if (!mod) return false;
       const modRes = await fetch('/m86/' + encodeURIComponent(mod));
       if (!modRes.ok) {
         console.warn(`[audio] module fetch ${mod}: ${modRes.status}`);
-        return;
+        return false;
       }
       const modBytes = new Uint8Array(await modRes.arrayBuffer());
       if (!this.kitCache) {
         const kitRes = await fetch('/m86/kit.bin');
         if (!kitRes.ok) {
           console.warn(`[audio] kit fetch: ${kitRes.status}`);
-          return;
+          return false;
         }
         this.kitCache = new Uint8Array(await kitRes.arrayBuffer());
       }
       await this.callEngine('mixer_module_load', [modBytes, this.kitCache]);
-      console.log(`[audio] module overlay ${mod} (${modBytes.length} B)`);
+      console.log(`[audio] module ${mod} (${modBytes.length} B)`);
+      return true;
     } catch (err) {
-      console.warn(`[audio] module overlay failed for ${track}: ${err}`);
+      console.warn(`[audio] module load failed for ${track}: ${err}`);
     }
+    return false;
   }
 
   vgmGains() {
@@ -132,13 +139,6 @@ export class AudioPlayer {
         .catch(() => ({}));
     }
     return this.gainsPromise;
-  }
-
-  vgmMap() {
-    if (!this.vgmMapPromise) {
-      this.vgmMapPromise = fetch('/vgm-map.json').then((r) => (r.ok ? r.json() : {}));
-    }
-    return this.vgmMapPromise;
   }
 
   // ---- SE: register SFX bytes, then let the engine play them ----

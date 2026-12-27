@@ -75,6 +75,7 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             // mixer; the main-thread pump pulls rendered blocks and the page
             // only serves bytes (vgm rips, SFX clips, decoded voice PCM).
             case 'mixer_music_load':      return mod.mixer_music_load(args[0]);
+            case 'mixer_module_load':     return mod.mixer_module_load(args[0], args[1]);
             case 'mixer_music_stop':      return mod.mixer_music_stop();
             case 'mixer_se_play_name':    return mod.mixer_se_play_name(args[0], args[1]);
             case 'mixer_se_stop':         return mod.mixer_se_stop(args[0]);

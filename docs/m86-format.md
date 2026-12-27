@@ -1,63 +1,118 @@
-# M86 / PMD music format and the native player
+# M86 / PLAY6 music format and the native player
 
-YU-NO's PC-98 music lives in `.M86` modules (the `.M26` files are byte-identical
-copies under a player-specific name). The game's sound driver — PLAY6, used
-exclusively by YU-NO — interprets those modules at runtime. This repo now
-carries a native player for them (`crates/pmd`) so the music plays through the
-existing YM2608 emulation (`crates/opna`) instead of through converted VGM
-rips; that removes the conversion gap (the public rips drop the ADPCM drum
-layer) and the offline conversion step.
+YU-NO's PC-98 music lives in `.M86` modules interpreted at runtime by the game's
+sound driver — **PLAY6**, used exclusively by YU-NO. This repo carries a native
+player for them (`crates/pmd`) so the music plays through the existing YM2608
+emulation (`crates/opna`) instead of through converted VGM rips; that removes
+the conversion gap (the public rips drop the ADPCM drum layer) and the offline
+conversion step.
 
-## Module layout
+## Format: the PLAY6 / "ELF" dialect
+
+The module's **first u16 is an offset to its header block**, which sits at the
+END of the file and starts with the magic `ELF ` (a variant of Compile's FMP
+format; confirmed by the VGMRips "what is PLAY6?" thread and by 98fmplayer's
+`fmp_load`, which branches on exactly this layout). The part/loop tables live
+at the START of the file:
 
 ```text
-0x00  u16   sequence-data length (informational; bounds come from the file)
-0x02  u8    0xdd magic
-0x03  u8    version (0 = PC-98)
-0x04  13 × u16 LE section offsets:
-      FM1 FM2 FM3 FM4 FM5 FM6   SSG1 SSG2 SSG3   ADPCM   RHY-SEQ  RHY-PAT  INSTR
-0x1e  tail pointers (not interpreted by the player)
+0x00  u16   offset of the header block ("ELF " magic; near EOF)
+0x02  6×u16 FM part pointers    (FM1..FM6; 0xffff = absent)
+0x0e  3×u16 SSG part pointers   (SSG1..SSG3)
+0x14  u16   RHYTHM part pointer
+0x16  6×u16 FM loop pointers
+0x22  3×u16 SSG loop pointers
+0x28  u16   RHYTHM loop pointer
+0x2a  u8    bar (default note length = bar >> 2)
+0x2b  u8    flags: bit0 q-gate, bit1 ppz, bit2 lfo octave fix
+0x2c  u16   (zero)
+0x2e  FM tone table (25-byte entries: 6 register rows x 4 slots + FB/ALG)
+...   part streams ...
+magic-2  u16  SSG tone table pointer (0xffff = absent)
+magic+0  "ELF "
+magic+3  u8    version byte
+magic+4  title text (NUL-terminated, CP-932)
 ```
 
-Each section is a per-part byte stream. `INSTR` holds the FM instrument tables;
-`RHY-SEQ`/`RHY-PAT` drive the rhythm part. ADPCM sample data itself lives in a
-separate sample bank (P86-style); the Hoot archive distributes the OPNA drum
-kit for it separately (seven WAVs: bd/hh/rim/rym/sd/tom/top).
+The ADPCM melody part and the FM_EX parts **do not exist** in this dialect
+(the reference player hardcodes their pointers to 0xffff): the rhythm part's
+drum shots drive ADPCM-A directly. The `.M26` files are NOT byte-identical
+copies of the `.M86` files (an earlier revision of this doc claimed they were).
 
-## Part stream encoding
+### Part stream encoding
 
-Per tick, a part's note-length counter decrements; at zero the stream resumes
-with the next event:
+Per Timer B tick, a part's note-length counter decrements (`if (--cnt) return`
+— decrement FIRST, then test, so a zero length runs a full 256 ticks via u8
+wrap). At zero the stream resumes with the next event:
 
-- `< 0x80` — note on: one pitch byte (high nibble = octave, low nibble = note;
-  `0xf` = rest), one length byte. A following `0xfb` byte ties the note
-  (suppresses key-off). Volume comes from the part's current volume register;
-  pitch from the ADPCM tune table (fixed-point frequency*32 + fractional
-  addend, indexed `octave*12 + note`).
-- `0x80` — loop marker: jump to the part loop address if the loop-set command
-  set one, otherwise the part ends.
-- `0x81..=0xff` — commands, dispatched by `0xff - cmd`. Implemented subset:
-  `0xfc` tempo, `0xfd` volume, `0xf6` loop-set (u16), `0xfb` tie, `0xfa`
-  delay, and the jump family (`0xe0 0xe1 0xe4 0xed 0xee 0xcf 0xd0 0xd1 0xcc
-  0xd7 0xd8 0xd9 0xda 0xbe`, absolute u16). Unlisted commands are skipped as
-  one-byte operands and counted by the tests (`unimpl`) so the table can be
-  widened against real modules; on YU-NO's ADPCM parts only `0xae`, `0xb5`,
-  `0xb8` appear unimplemented so far (jump-family variants).
+- `< 0x80` — note/rest, explicit length byte follows. Notes are `0x00..=0x60`
+  (note index within a 12-tone octave, `note_diff` transposed), `0x61` = rest.
+- `0x80..=0xe1` — note/rest with the part's **default length** (no length byte).
+- `0x62..=0x7f` — per-part commands, dispatched per part family (FM / SSG
+  tables differ). Implemented: `0x62` tempo, `0x63` volume/mix, `0x64/0x65`
+  self-modifying counted-repeat loops, `0x66/0x7a` tie, `0x67` gate, `0x68`
+  pitch bend, `0x69/0x6a/0x6b/0x73` volume up/down/relative, `0x6c` key-on
+  delay, `0x6d` detune, `0x6e` poke (raw register write), `0x6f/0x7d` sync,
+  `0x70` wait, `0x71` tone (FM patch from the tone table / SSG env reset),
+  `0x72` default length, `0x74` loop-point jump or part end, `0x75` LFO
+  on/off + FM3 EON/EOFF, `0x76/0x77/0x78` LFO P/Q/R parameters, `0x79` LFO-A
+  (FM) / envelope (SSG), `0x7b` transpose, `0x7c` pan/HLFO/slot-mask (FM) or
+  SSG tone, `0x7e` loop detune, `0x7f` LFO delay.
+- `0xe2/0xe3` — per-operator relative volume set/add (FM parts only); any
+  other `0xe4..=0xff` **ends the part**.
+- The rhythm part has its own dialect: `< 0x80` = drum key-on bitmask
+  (ADPCM-A register 0x10) + length byte; `0x80..=0x9f` commands (total level,
+  pan, per-drum volume ±1, default length, loops, `0x93` end).
+
+### Frequency tables (from the driver, verified against the rips)
+
+- FM: `freqtab[note % 12] + (note / 12) << 11`, table
+  `26a 28f 2b6 2df 30b 339 36a 39e 3d5 410 44e 48f` — an 11-bit fnum with the
+  octave in the block field, exactly the OPNA `0xa0/0xa4` latch layout.
+- SSG: period table `ee8 e12 d48 c89 bd5 b2b a8a 9f3 964 8dd 85e 7e6`, divided
+  by `2^octave` at write time; plus the part's detune.
+- The tone table's 6 rows map to DT(0x30), TL(0x40), KS(0x50), AM(0x60),
+  SR(0x70), SL(0x80) per slot; row 1 doubles as the per-slot TL used by the
+  volume path; byte 24 is FB/ALG.
 
 ## Engine design (`crates/pmd`)
 
-- `header` — module header parse + section slicing.
-- `stream` — per-part interpreters (`Part`) emitting `Event`s
-  (`AdpcmKeyOn`, `Write`, `Loop`, `End`) and a tick engine (`Player`).
-- Next: FM/SSG part interpreters, the sample-bank loader (P86 kit), and the
-  chip adapter wiring `Event`s into `opna`'s ADPCM/FM/SSG paths; the yuno-web
-  mixer then takes the module as a music source alongside VGM rips.
+- `header` — the PLAY6/ELF header parse above.
+- `driver` — the full driver port: per-part stream interpreters (FM/SSG/rhythm
+  dialects), the Timer B tick engine, FM/SSG envelope + LFO state, key-on/off
+  bookkeeping, and the self-modifying loop constructs. It writes OPNA
+  registers exactly as the game driver does (`Opna::write` port pairs), so
+  playback is the driver's own register stream, not an event translation.
+- `samples` — Hoot kit WAV decode + delta encoding into the chip's sample
+  memory (baked once host-side into `kit.bin` via `examples/kit_encode`).
+- `chip` — kit loading into the preset percussion regions.
+- Runtime is module-only: `yuno-web`'s mixer renders from the module through
+  its own chip; VGM rips remain only for the calibration/comparison tooling.
+
+### Calibration clock
+
+The driver's Timer B period is `16 * (256 - timerb)` **FM-engine clocks**, and
+the FM engine runs at `NATIVE_RATE / fm_samples_per_output` (18 at the PC-98
+default prescale 6). `Driver::render` advances a fractional accumulator in FM
+clocks — accumulating in native-sample units instead ran the whole song 18×
+too fast (the trace-based A/B masked this until the clock was probed directly).
+
+### A/B validation against the hardware rips
+
+`examples/playback_render` renders a module and dumps a key-on trace
+(seconds, chip channel, combined fnum); the rips' own register streams were
+extracted the same way. Verified on `YUNO152B` (the menu track, rip "69 Other
+World 1 (Version B).vgm"):
+
+- FM1/FM6 note pitches: 60/60 identical to the rip.
+- Note intervals identical (6-tick and 3-tick figures match).
+- Init sequence identical (`0x29=0x83`, `0x07=0x38`, tone-table writes, ...).
 
 ## Provenance and licensing
 
 Format facts were derived empirically from the YU-NO module set (Hoot archive,
-personal-use licensed) and cross-checked against published driver behaviour.
-The player is an independent implementation: **no code is copied** from any
-existing implementation (MDPlayer/PMDDotNET is GPLv3 and incompatible with this
-workspace's GPL-2.0-only license; it was consulted only as a behavioural
-reference, like a datasheet). The tune table values are format data.
+personal-use licensed) and cross-checked against the hardware register rips and
+published driver behaviour. The player is an independent implementation: **no
+code is copied** from any existing implementation (98fmplayer's
+`fmdriver_fmp.c` and MDPlayer/PMDDotNET were consulted only as behavioural
+references, like a datasheet). The frequency tables are format data.

@@ -20,9 +20,10 @@ pub struct Region {
     pub end: u32,
 }
 
-/// Amplitude gain applied to Hoot kit WAVs on load (they are stored at
-/// ~1/1000 amplitude; see `chip::load_kit`).
-pub const KIT_GAIN: i32 = 256;
+/// Amplitude gain applied to Hoot kit WAVs on load. The WAVs are already
+/// full-scale PCM; scaling them again only drove the delta encoder into
+/// saturation (square-wave hits), so the default is unity.
+pub const KIT_GAIN: i32 = 1;
 
 /// Kit slot order (matches the Hoot WAV names).
 pub const KIT: [&str; 7] = ["bd", "hh", "rim", "rym", "sd", "tom", "top"];

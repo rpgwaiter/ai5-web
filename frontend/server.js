@@ -34,6 +34,9 @@ const GAMES_DIR = process.env.YUNO_GAME_DIR ?? join(__dirname, '..', 'Games', 'Y
 const WASM_DIR = process.env.WASM_DIR ?? join(__dirname, '..', 'wasm');
 // YU-NO VGM rips for the on-page OPNA player test tool (vgm/, git-ignored).
 const VGM_DIR = process.env.VGM_DIR ?? join(__dirname, '..', 'vgm');
+// M86 modules + drum kit for native playback (Hoot set, git-ignored user
+// data); the NixOS service overrides via environment like the others.
+const HOOT_DIR = process.env.HOOT_DIR ?? join(__dirname, '..', 'Games', 'YUNO-pc98', 'hoot');
 const PORT = Number(process.env.PORT ?? 8081);
 const HOST = process.env.HOST ?? '0.0.0.0';
 

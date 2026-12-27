@@ -113,9 +113,10 @@ impl PcmSource {
 
 pub struct Mixer {
     music: Option<VgmPlayer>,
-    /// Native M86 module overlay: ADPCM drum layer on the same chip.
-    module: Option<pmd::Player>,
-    module_acc: f64,
+    /// Chip owned by the mixer for module-only playback (no VGM loaded).
+    chip: Option<opna::Opna>,
+    /// Native M86 module: the PLAY6 driver port drives the chip directly.
+    module: Option<pmd::Driver>,
     se: HashMap<u32, PcmSource>,
     voice: HashMap<String, PcmSource>,
     gains: [f32; GAIN_GROUPS],
@@ -132,8 +133,8 @@ impl Default for Mixer {
     fn default() -> Self {
         Self {
             music: None,
+            chip: None,
             module: None,
-            module_acc: 0.0,
             se: HashMap::new(),
             voice: HashMap::new(),
             gains: [1.0, 1.0, 1.0],
@@ -156,32 +157,37 @@ impl Mixer {
         Ok(())
     }
 
-    /// Load a native M86 module (ADPCM drum overlay) plus a pre-encoded kit
-    /// image (SAMPLE_MEM_SIZE bytes) into the same chip the VGM stream plays
-    /// on. The module's tick clock runs alongside the VGM block clock.
+    /// Load a native M86 module plus a pre-encoded kit image
+    /// (SAMPLE_MEM_SIZE bytes) into the same chip the VGM stream plays on.
+    /// The module's PLAY6 driver port reproduces the game driver's OPNA
+    /// register writes tick-for-tick.
     pub fn music_module_load(&mut self, module: &[u8], kit: &[u8]) -> Result<(), String> {
-        let header = pmd::Header::parse(module).map_err(|e| format!("header: {e}"))?;
-        let player = pmd::Player::load(header, module);
-        let chip = self
-            .music
-            .as_mut()
-            .map(|p| p.chip_mut())
-            .ok_or("module load requires music loaded first")?;
+        let player = pmd::Driver::load(module)?;
+        // Module-only playback: the mixer owns the chip. A loaded VGM (tooling
+        // / calibration paths) keeps its own chip and receives the overlay.
+        let chip = match self.music.as_mut() {
+            Some(p) => p.chip_mut(),
+            None => {
+                self.chip.get_or_insert_with(opna::Opna::new);
+                self.chip.as_mut().expect("just inserted")
+            }
+        };
         if !kit.is_empty() {
             let n = kit.len().min(chip.sample_memory_mut().len());
             chip.sample_memory_mut()[..n].copy_from_slice(&kit[..n]);
         }
         self.module = Some(player);
-        self.module_acc = 0.0;
         Ok(())
     }
 
     pub fn music_stop(&mut self) {
         self.music = None;
+        self.module = None;
+        self.chip = None;
     }
 
     pub fn music_playing(&self) -> bool {
-        self.music.is_some()
+        self.music.is_some() || self.module.is_some()
     }
 
     /// Decode and play an SE clip (16-bit PCM WAV, mono or stereo) on the
@@ -287,33 +293,32 @@ impl Mixer {
         }
     }
 
-    /// Render `frames` stereo frames (interleaved i16 at [`MIX_RATE`]) as the
     /// sum of every active source at its gains.
     pub fn generate(&mut self, frames: u32) -> Vec<i16> {
         let frames = frames as usize;
         let mut out = vec![0i16; frames * 2];
-        // Music block: VgmPlayer produces at its own rate; looped tracks keep
-        // producing, finished tracks yield silence.
-        // Native M86 overlay: advance module ticks and apply drum events to
-        // the chip before rendering this block so key-ons are heard in time.
+        // Native M86 module: advance the PLAY6 driver port and apply its chip
+        // writes before rendering this block so note-ons are heard in time.
         if let Some(player) = self.module.as_mut() {
-            let tempo = player.parts.first().map(|p| p.tempo).unwrap_or(200);
-            self.module_acc += frames as f64 * pmd::ticks_per_second(tempo) / MIX_RATE as f64;
-            let mut evs = Vec::new();
-            while self.module_acc >= 1.0 {
-                self.module_acc -= 1.0;
-                player.tick(&mut evs);
-            }
             if let Some(p) = self.music.as_mut() {
-                for ev in &evs {
-                    pmd::apply(p.chip_mut(), ev);
-                }
+                player.render(p.chip_mut(), frames as u32, MIX_RATE);
+            } else if let Some(chip) = self.chip.as_mut() {
+                player.render(chip, frames as u32, MIX_RATE);
             }
         }
         let mut music = vec![0i16; frames * 2];
-        let music_frames = match self.music.as_mut() {
-            Some(p) => p.generate(&mut music, frames as u32),
-            None => 0,
+        let music_frames = match (self.module.is_some(), self.music.as_mut()) {
+            // Module-only: render from the mixer-owned chip.
+            (true, None) => {
+                if let Some(chip) = self.chip.as_mut() {
+                    chip.generate(&mut music, frames as u32);
+                    frames as u32
+                } else {
+                    0
+                }
+            }
+            (_, Some(p)) => p.generate(&mut music, frames as u32),
+            (false, None) => 0,
         };
         if let Some(f) = self.music_fade {
             self.music_fade_elapsed += 1;

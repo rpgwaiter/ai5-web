@@ -350,6 +350,16 @@ pub struct Driver {
     /// [`Driver::trace_events`].
     pub event_trace: Vec<(f64, u8, u8, u8, u8)>,
     pub trace_events: bool,
+    /// Frequency-write trace: (fm_time, part, combined fnum+block). Every FM
+    /// fnum register write (mid-voice LFO/pitch updates included). Gated by
+    /// [`Driver::trace_freq`].
+    pub freq_trace: Vec<(f64, u8, u16)>,
+    pub trace_freq: bool,
+    /// SSG amplitude-write trace: (fm_time, SSG channel, outvol byte). Every
+    /// write to the chip's 0x08+ch SSG amplitude register. Gated by
+    /// [`Driver::trace_ssg`].
+    pub ssg_trace: Vec<(f64, u8, u8)>,
+    pub trace_ssg: bool,
 }
 
 impl Driver {
@@ -450,6 +460,10 @@ impl Driver {
             trace_stream: false,
             event_trace: Vec::new(),
             trace_events: false,
+            freq_trace: Vec::new(),
+            trace_freq: false,
+            ssg_trace: Vec::new(),
+            trace_ssg: false,
         };
         d.flags_q = d.hdr.flags & 0x01 != 0;
         d.flags_octave_fix = d.hdr.flags & 0x04 != 0;
@@ -890,6 +904,10 @@ impl Driver {
             return;
         }
         self.parts[pi].ssg_state.curr_vol = outvol;
+        if self.trace_ssg {
+            self.ssg_trace
+                .push((self.fm_time, self.parts[pi].keyon_out, outvol));
+        }
         wr(chip, 0x08 + self.parts[pi].keyon_out as u16, outvol);
     }
 
@@ -907,7 +925,9 @@ impl Driver {
     fn init_lfo(&self, lfo: &FmpLfo) -> FmpLfo {
         let mut out = *lfo;
         out.delay_cnt = lfo.delay;
-        out.speed_cnt = 1;
+        // speed_cnt=0 so the first post-delay call steps immediately; the
+        // gate reloads speed-1 after each step (see `lfo_calc`).
+        out.speed_cnt = 0;
         out.depth_cnt = lfo.depth >> 1;
         let mut rate2 = lfo.rate as i16;
         if lfo.waveform != 0 {
@@ -958,7 +978,11 @@ impl Driver {
                 w
             }
         };
-        // Shared delay/speed gating.
+        // Shared delay/speed gating. The YUNO "Search" FM1 rip (delay=8,
+        // speed=1) pins this down: the first step fires exactly `delay`
+        // ticks after init, then one step every `speed` ticks. Reloading
+        // delay_cnt=1 / speed_cnt=speed after each gate stretched a speed=1
+        // LFO to one step per 4 ticks.
         if self.parts[pi].lfo[num].delay == 0 {
             return;
         }
@@ -966,26 +990,30 @@ impl Driver {
             self.parts[pi].lfo[num].delay_cnt = self.parts[pi].lfo[num].delay_cnt.wrapping_sub(1);
             return;
         }
-        self.parts[pi].lfo[num].delay_cnt = 1;
         if self.parts[pi].lfo[num].speed_cnt != 0 {
             self.parts[pi].lfo[num].speed_cnt =
                 self.parts[pi].lfo[num].speed_cnt.wrapping_sub(1);
             return;
         }
-        self.parts[pi].lfo[num].speed_cnt = self.parts[pi].lfo[num].speed;
+        self.parts[pi].lfo[num].speed_cnt = self.parts[pi].lfo[num].speed.wrapping_sub(1);
 
         match waveform {
             0 | 5 => {
-                // TRIANGLE / TRIANGLE2
-                let rate2 = self.parts[pi].lfo[num].rate2;
-                self.parts[pi].actual_freq = self.parts[pi].actual_freq.wrapping_add(rate2);
+                // TRIANGLE / TRIANGLE2: flip direction BEFORE the step when
+                // depth_cnt runs out. The rip's vibrato runs in groups of
+                // `depth` steps per direction (depth=3: U DDD UUU DDD...);
+                // flipping after the step gave groups of depth+1.
                 if self.parts[pi].lfo[num].depth_cnt != 0 {
                     self.parts[pi].lfo[num].depth_cnt =
                         self.parts[pi].lfo[num].depth_cnt.wrapping_sub(1);
-                    return;
+                } else {
+                    self.parts[pi].lfo[num].rate2 =
+                        self.parts[pi].lfo[num].rate2.wrapping_neg();
+                    self.parts[pi].lfo[num].depth_cnt =
+                        self.parts[pi].lfo[num].depth.wrapping_sub(1);
                 }
-                self.parts[pi].lfo[num].depth_cnt = self.parts[pi].lfo[num].depth;
-                self.parts[pi].lfo[num].rate2 = rate2.wrapping_neg();
+                let rate2 = self.parts[pi].lfo[num].rate2;
+                self.parts[pi].actual_freq = self.parts[pi].actual_freq.wrapping_add(rate2);
             }
             1 => {
                 // SAWTOOTH
@@ -1341,6 +1369,12 @@ impl Driver {
             self.parts[pi].actual_freq = self.fm_freq(note);
             self.parts[pi].status.lfo_sync = false;
         }
+        // The LFO runs BEFORE the frequency write: the Search rip shows the
+        // stepped (and octave-wrapped) fnum landing in the same tick as the
+        // step, with the first step exactly `delay` ticks after key-on.
+        // Writing first (and stepping last) shifted every LFO write one tick
+        // late.
+        self.part_lfo(pi, chip);
         if self.parts[pi].status.pitchbend || self.flags_octave_fix {
             // lfo octave fix: keep the 11-bit fnum inside the table window.
             let fnum = self.parts[pi].actual_freq & 0x7ff;
@@ -1373,6 +1407,9 @@ impl Driver {
                 let part = self.parts[pi];
                 fm_reg_write(chip, &part, OPNA_BLKFNUM2, (combined >> 8) as u8);
                 fm_reg_write(chip, &part, OPNA_FNUM1, (combined & 0xff) as u8);
+                if self.trace_freq {
+                    self.freq_trace.push((self.fm_time, pi as u8, combined));
+                }
             }
         }
         if self.parts[pi].status.keyon {
@@ -1382,7 +1419,6 @@ impl Driver {
             self.keyon_trace.push((self.fm_time, chip_ch, combined));
             self.keyon(pi, chip);
         }
-        self.part_lfo(pi, chip);
     }
 
     /// `fmp_part_ssg`: per-tick SSG part update.
@@ -1876,12 +1912,15 @@ impl Driver {
 
     /// `fmp_cmd_lfo` shared body for commands 0x76-0x78.
     ///
-    /// Divergence from the reference: the reference reads a sixth operand
-    /// (waveform) and enables the LFO immediately; the hardware rip shows
-    /// the real driver reads only delay/speed/rate16/depth and only STORES
-    /// the parameters — enabling happens through command 0x75 (FM1/FM2 set
-    /// parameters then disable; FM6 sets them and never enables, and its
-    /// rendered notes carry no LFO wobble).
+    /// Five single-byte operands: delay, speed, rate (signed), depth,
+    /// waveform. The hardware rip pins the layout down: FM1 of YUNO "Search"
+    /// (`76 08 01 12 03 05`) is delay=8, speed=1, rate=0x12, depth=3,
+    /// waveform=5, so `init_lfo` derives `rate2 = rate * depth = 54` and FM1
+    /// gets the rip's gentle block1/block2 vibrato. Reading rate as a 16-bit
+    /// value instead (0x0312 = 786) drove the LFO ~14x too wide, and the
+    /// octave fix then ratcheted FM1 two octaves up on sustained notes.
+    /// Enabling still happens through command 0x75; these commands only store
+    /// the parameters.
     fn cmd_lfo_param(&mut self, pi: usize, cmd: u8) -> bool {
         let idx = match cmd {
             0x76 => 0,
@@ -1890,16 +1929,21 @@ impl Driver {
         };
         let delay = self.cmdload(pi, false);
         let speed = self.cmdload(pi, false);
-        let rate16 = self.cmdload16(pi, false);
-        let rate = if rate16 & 0x80 != 0 { rate16 | 0xff00 } else { rate16 };
+        let rate_b = self.cmdload(pi, false);
+        let rate = if rate_b & 0x80 != 0 {
+            (rate_b as u16) | 0xff00
+        } else {
+            rate_b as u16
+        };
         let depth = self.cmdload(pi, false);
+        let waveform = self.cmdload(pi, false);
         self.parts[pi].lfo[idx] = FmpLfo {
             delay,
             speed,
             rate,
             rate2: rate,
             depth,
-            waveform: 0,
+            waveform,
             ..FmpLfo::default()
         };
         true
@@ -2455,6 +2499,98 @@ mod tests {
         let f = d.fm_freq(48);
         assert_eq!(f & 0x7ff, 0x26a);
         assert_eq!((f >> 11) & 7, 4);
+    }
+
+    #[test]
+    fn lfo_gate_and_triangle_match_hardware_rip() {
+        // YUNO_36.M86 ("Search") FM1: `76 08 01 12 03 05` = delay 8,
+        // speed 1, rate 0x12, depth 3, waveform 5. The hardware rip writes
+        // a new fnum every tick after the delay, and the triangle runs in
+        // groups of `depth` steps per direction (first group depth>>1):
+        // from 4714 the rip-driven ramp is +54 -54 -54 -54 +54 +54 +54 -54.
+        let mut d = Driver::load(&synth_module()).unwrap();
+        d.parts[0].lfo[0] = FmpLfo {
+            delay: 8,
+            speed: 1,
+            rate: 0x12,
+            depth: 3,
+            waveform: 5,
+            ..FmpLfo::default()
+        };
+        d.parts[0].lfo[0] = d.init_lfo(&d.parts[0].lfo[0]);
+        d.parts[0].actual_freq = 4714;
+        let mut got = Vec::new();
+        for _ in 0..16 {
+            d.lfo_calc(0, 0);
+            got.push(d.parts[0].actual_freq);
+        }
+        // Calls 1-8 are the delay; steps start at call 9.
+        assert_eq!(&got[..8], &[4714u16; 8]);
+        assert_eq!(&got[8..], &[4768, 4714, 4660, 4606, 4660, 4714, 4768, 4714]);
+    }
+
+    #[test]
+    fn lfo_speed_gates_steps() {
+        // speed=2 steps once every 2 ticks after the delay (the gate reloads
+        // speed-1; speed=1 — pinned by the Search rip — steps every tick).
+        let mut d = Driver::load(&synth_module()).unwrap();
+        d.parts[0].lfo[0] = FmpLfo {
+            delay: 1,
+            speed: 2,
+            rate: 0x12,
+            depth: 3,
+            waveform: 5,
+            ..FmpLfo::default()
+        };
+        d.parts[0].lfo[0] = d.init_lfo(&d.parts[0].lfo[0]);
+        d.parts[0].actual_freq = 0;
+        let mut prev = 0u16;
+        let mut step_ticks = Vec::new();
+        for t in 1..=12u32 {
+            d.lfo_calc(0, 0);
+            let f = d.parts[0].actual_freq;
+            if f != prev {
+                step_ticks.push(t);
+            }
+            prev = f;
+        }
+        assert_eq!(step_ticks, vec![2, 4, 6, 8, 10, 12]);
+    }
+
+    #[test]
+    fn part_fm_lfo_write_lands_in_step_tick() {
+        // Full-path check of the Search FM1 vibrato: the stepped fnum must
+        // be written in the SAME tick as the step (part_lfo runs before the
+        // write), and the octave fix must wrap it (4660 -> 3229 at f10 <
+        // 0x26a). Rip: key-on 4714, then after delay=8 ticks
+        // 4768 4714 3229 3175 3229 3283 4768 ... one write per tick.
+        let mut d = Driver::load(&synth_module()).unwrap();
+        let mut chip = Opna::new();
+        d.flags_octave_fix = true;
+        d.trace_freq = true;
+        d.parts[0].lfo[0] = FmpLfo {
+            delay: 8,
+            speed: 1,
+            rate: 0x12,
+            depth: 3,
+            waveform: 5,
+            ..FmpLfo::default()
+        };
+        d.parts[0].lfo_f.p = true;
+        d.parts[0].prev_note = 24;
+        d.parts[0].status.lfo_sync = true;
+        d.part_fm(0, &mut chip); // key-on tick: init + write 4714
+        assert_eq!(d.freq_trace.last().map(|e| e.2), Some(4714));
+        d.freq_trace.clear();
+        for _ in 0..7 {
+            d.part_fm(0, &mut chip); // delay drains: no writes
+        }
+        assert!(d.freq_trace.is_empty(), "delay ticks wrote fnum");
+        let expected = [4768u16, 4714, 3229, 3175, 3229, 3283, 4768, 4714];
+        for want in expected {
+            d.part_fm(0, &mut chip);
+            assert_eq!(d.freq_trace.last().map(|e| e.2), Some(want));
+        }
     }
 
     /// Minimal playable module for tests: FM1 with a tone + a long looping

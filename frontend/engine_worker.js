@@ -84,6 +84,10 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'mixer_voice_stop':      return mod.mixer_voice_stop(args[0]);
             case 'mixer_set_gain':        return mod.mixer_set_gain(args[0], args[1]);
             case 'mixer_set_music_gain': return mod.mixer_set_music_gain(args[0]);
+            case 'mixer_set_fm_gain':     return mod.mixer_set_fm_gain(args[0], args[1]);
+            case 'mixer_set_ssg_gain':    return mod.mixer_set_ssg_gain(args[0]);
+            case 'mixer_set_adpcm_a_gain': return mod.mixer_set_adpcm_a_gain(args[0]);
+            case 'mixer_set_adpcm_b_gain': return mod.mixer_set_adpcm_b_gain(args[0]);
             case 'mixer_gain':            return mod.mixer_gain(args[0]);
             case 'mixer_set_volume':      return mod.mixer_set_volume(args[0], args[1]);
             case 'mixer_set_fade':        return mod.mixer_set_fade(args[0], args[1], args[2]);

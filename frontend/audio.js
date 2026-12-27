@@ -84,9 +84,33 @@ export class AudioPlayer {
     // Loudness calibration measured against the known-good recordings.
     const gains = await this.vgmGains();
     await this.callEngine('mixer_set_music_gain', [gains[String(name).toUpperCase()] ?? 1]);
+    // The M86 player tool's channel mixer also tunes the in-game chip; apply
+    // the stored per-channel levels so the game matches what the tool shows.
+    await this.applyChannelGains();
     // NOTE: no per-track FM patch table is applied. The M86 modules carry
     // their authentic patch data (the tone table the PLAY6 driver loads),
     // and the native driver port applies those patches itself.
+  }
+
+  // Per-channel music gains tuned in the M86 player tool (localStorage
+  // 'ai5.vgmGains'), re-applied on every BGM load. The engine's mixer resets
+  // to unity on reload, and the tool's live slider push can't reach an engine
+  // that isn't up yet — this is the reliable path that keeps the game in
+  // step with the tool.
+  async applyChannelGains() {
+    let stored = {};
+    try {
+      stored = JSON.parse(localStorage.getItem('ai5.vgmGains')) ?? {};
+    } catch {
+      return; // no stored gains; leave the engine at its defaults
+    }
+    const fmKeys = ['fm1', 'fm2', 'fm3', 'fm4', 'fm5', 'fm6'];
+    for (let i = 0; i < fmKeys.length; i++) {
+      await this.callEngine('mixer_set_fm_gain', [i, stored[fmKeys[i]] ?? 100]).catch(() => {});
+    }
+    await this.callEngine('mixer_set_adpcm_a_gain', [stored.adpcma ?? 100]).catch(() => {});
+    await this.callEngine('mixer_set_adpcm_b_gain', [stored.adpcmb ?? 100]).catch(() => {});
+    await this.callEngine('mixer_set_ssg_gain', [stored.ssg ?? 100]).catch(() => {});
   }
 
   patchesMap() {

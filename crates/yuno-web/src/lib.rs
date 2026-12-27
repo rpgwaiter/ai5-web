@@ -88,6 +88,29 @@ pub fn mixer_set_music_gain(gain: f32) {
     MIXER.with(|m| m.borrow_mut().set_music_gain(gain));
 }
 
+/// Per-channel music output gains, percent (0 = silent, 100 = unity). These
+/// drive the in-game music chip (and are mirrored by the on-page M86 player
+/// tool's channel mixer) so the page can tune FM1-6 / SSG / ADPCM levels live.
+#[wasm_bindgen]
+pub fn mixer_set_fm_gain(ch: u32, pct: u32) {
+    MIXER.with(|m| m.borrow_mut().set_music_fm_gain(ch as usize, pct.min(100) as u8));
+}
+
+#[wasm_bindgen]
+pub fn mixer_set_ssg_gain(pct: u32) {
+    MIXER.with(|m| m.borrow_mut().set_music_ssg_gain(pct.min(100) as u8));
+}
+
+#[wasm_bindgen]
+pub fn mixer_set_adpcm_a_gain(pct: u32) {
+    MIXER.with(|m| m.borrow_mut().set_music_adpcm_a_gain(pct.min(100) as u8));
+}
+
+#[wasm_bindgen]
+pub fn mixer_set_adpcm_b_gain(pct: u32) {
+    MIXER.with(|m| m.borrow_mut().set_music_adpcm_b_gain(pct.min(100) as u8));
+}
+
 /// Play an SE clip by name: first the file registry (SFX clips the page
 /// registered), then the EFFECT.ARC archive the game ships SE tracks in
 /// (`SE01.WAV` & co). WAV is decoded in-engine either way.
@@ -1050,9 +1073,132 @@ impl VgmPlayerWasm {
     }
 }
 
+/// An M86 music module played back natively — the PLAY6 driver port driving
+/// the OPNA chip — exposed for the on-page music player test tool. This is
+/// the game's own native music path, standalone: the page fetches a .M86 and
+/// the drum kit from the dev server and pumps generated frames into Web
+/// Audio, with the same per-channel mixer gains the game uses.
+///
+/// Playback is sample-accurate interleaving (the driver's Timer B ticks fired
+/// against the chip at their true sample positions), exactly as the game's
+/// mixer does it, so what the tool shows is what the game plays. Output is at
+/// the chip's 44 100 Hz rate; looping tracks never finish (`done()` stays
+/// false) and play until stopped.
+#[wasm_bindgen]
+pub struct M86PlayerWasm {
+    driver: Option<pmd::Driver>,
+    chip: opna::Opna,
+    // Per-channel gains (percent), stored so they apply to a freshly loaded
+    // module and to the chip live.
+    fm_gains: [u8; 6],
+    ssg_gain: u8,
+    adpcm_a_gain: u8,
+    adpcm_b_gain: u8,
+}
+
+#[wasm_bindgen]
+impl M86PlayerWasm {
+    /// An empty player; `load()` an M86 (plus the drum kit image) before
+    /// generating.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> M86PlayerWasm {
+        M86PlayerWasm {
+            driver: None,
+            chip: opna::Opna::new(),
+            fm_gains: [100; 6],
+            ssg_gain: 100,
+            adpcm_a_gain: 100,
+            adpcm_b_gain: 100,
+        }
+    }
+
+    /// Load an M86 module and the drum kit image (the SAMPLE_MEM_SIZE bytes
+    /// the dev server serves at `/m86/kit.bin`). Throws the parser's error
+    /// text on bytes that are not a playable module.
+    pub fn load(&mut self, m86: &[u8], kit: &[u8]) -> Result<(), String> {
+        let driver = pmd::Driver::load(m86)?;
+        let n = kit.len().min(self.chip.sample_memory_mut().len());
+        self.chip.sample_memory_mut()[..n].copy_from_slice(&kit[..n]);
+        // Apply any channel gains set before the load.
+        for (i, g) in self.fm_gains.iter().enumerate() {
+            self.chip.set_fm_gain(i, *g);
+        }
+        self.chip.set_ssg_gain(self.ssg_gain);
+        self.chip.set_adpcm_a_gain(self.adpcm_a_gain);
+        self.chip.set_adpcm_b_gain(self.adpcm_b_gain);
+        self.driver = Some(driver);
+        Ok(())
+    }
+
+    /// Mixer gain for FM channel `ch` (0-5), in percent (0 = silent,
+    /// 100 = unity; values above 100 clamp). Takes effect immediately.
+    pub fn set_fm_gain(&mut self, ch: u32, pct: u32) {
+        let ch = (ch as usize).min(5);
+        let pct = pct.min(100) as u8;
+        self.fm_gains[ch] = pct;
+        self.chip.set_fm_gain(ch, pct);
+    }
+
+    /// Mixer gain for the SSG channels (all three share this control), in
+    /// percent.
+    pub fn set_ssg_gain(&mut self, pct: u32) {
+        let pct = pct.min(100) as u8;
+        self.ssg_gain = pct;
+        self.chip.set_ssg_gain(pct);
+    }
+
+    /// Mixer gain for ADPCM-A (the percussion/sample engine), in percent.
+    pub fn set_adpcm_a_gain(&mut self, pct: u32) {
+        let pct = pct.min(100) as u8;
+        self.adpcm_a_gain = pct;
+        self.chip.set_adpcm_a_gain(pct);
+    }
+
+    /// Mixer gain for ADPCM-B, in percent.
+    pub fn set_adpcm_b_gain(&mut self, pct: u32) {
+        let pct = pct.min(100) as u8;
+        self.adpcm_b_gain = pct;
+        self.chip.set_adpcm_b_gain(pct);
+    }
+
+    /// Render `frames` stereo frames (interleaved i16 L/R) at the chip's
+    /// 44 100 Hz output rate, advancing the driver and the chip in lockstep.
+    /// With nothing loaded, returns silence.
+    pub fn generate(&mut self, frames: usize) -> Vec<i16> {
+        let mut buf = vec![0i16; frames.saturating_mul(2)];
+        if let Some(driver) = self.driver.as_mut() {
+            const RATE: u32 = 44_100;
+            let mut done = 0usize;
+            while done < frames {
+                let next = driver.samples_until_next_tick(RATE) as usize;
+                let chunk = next.min(frames - done).max(1);
+                driver.render(&mut self.chip, chunk as u32, RATE);
+                self.chip.generate(&mut buf[done * 2..(done + chunk) * 2], chunk as u32);
+                done += chunk;
+            }
+        }
+        buf
+    }
+
+    /// Output rate in Hz (the chip's configured rate). `generate()` emits at
+    /// this rate; the page resamples to its AudioContext rate.
+    pub fn rate(&self) -> u32 {
+        44_100
+    }
+
+    /// True once the module has finished: every part ended without looping.
+    /// Looping tracks never finish and keep playing until stopped.
+    pub fn done(&self) -> bool {
+        match &self.driver {
+            Some(d) => d.stopped(),
+            None => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, VgmPlayerWasm};
+    use super::{base64_encode, M86PlayerWasm, VgmPlayerWasm};
 
     #[test]
     fn base64_encodes_known_vectors() {
@@ -1099,5 +1245,40 @@ mod tests {
         // Bad bytes are rejected, not panicked on.
         let mut bad = VgmPlayerWasm::new();
         assert!(bad.load(b"not a vgm at all").is_err());
+    }
+
+    #[test]
+    fn m86_player_wasm_loads_and_plays() {
+        // Env-gated: needs the Hoot M86 set (git-ignored user files), the same
+        // source the game and the on-page M86 player tool use.
+        let dir = match std::env::var("PMD_GAME_DIR") {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let m86 = std::fs::read(format!("{dir}/YUNO152B.M86")).expect("read module");
+        // The drum kit ships next to the modules; an empty kit is also fine
+        // (drums stay silent, the FM/SSG layers still play).
+        let kit = std::fs::read(format!("{dir}/kit.bin")).unwrap_or_default();
+
+        let mut p = M86PlayerWasm::new();
+        assert!(p.done(), "empty player reports done");
+        assert!(p.load(&m86, &kit).is_ok());
+        assert!(!p.done(), "loaded module is playing");
+        assert_eq!(p.rate(), 44_100);
+
+        // 1 s of audio: the menu track's FM/SSG layers must produce sound.
+        let out = p.generate(44_100);
+        assert_eq!(out.len(), 44_100 * 2, "stereo frames");
+        let peak = out.iter().map(|s| s.abs()).max().unwrap_or(0);
+        assert!(peak > 100, "module rendered silence (peak {peak})");
+
+        // A muted FM channel still renders (the rest of the mix carries on).
+        p.set_fm_gain(0, 0);
+        let out2 = p.generate(44_100);
+        assert_eq!(out2.len(), 44_100 * 2);
+
+        // Bad bytes are rejected, not panicked on.
+        let mut bad = M86PlayerWasm::new();
+        assert!(bad.load(b"not an m86", &[]).is_err());
     }
 }

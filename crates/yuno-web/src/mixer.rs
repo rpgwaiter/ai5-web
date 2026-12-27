@@ -127,6 +127,14 @@ pub struct Mixer {
     music_fade: Option<Fade>,
     music_fade_elapsed: u64,
     voice_enabled: bool,
+    /// Per-channel music output gains (percent) applied to whichever chip is
+    /// playing music — FM1-6, SSG, ADPCM-A/B. Stored so a freshly created
+    /// chip picks them up; the page's channel mixer controls these live (and
+    /// they also drive the on-page M86 player tool, which mirrors these).
+    music_fm_gains: [u8; 6],
+    music_ssg_gain: u8,
+    music_adpcm_a_gain: u8,
+    music_adpcm_b_gain: u8,
 }
 
 impl Default for Mixer {
@@ -142,6 +150,10 @@ impl Default for Mixer {
             music_fade: None,
             music_fade_elapsed: 0,
             voice_enabled: false,
+            music_fm_gains: [100; 6],
+            music_ssg_gain: 100,
+            music_adpcm_a_gain: 100,
+            music_adpcm_b_gain: 100,
         }
     }
 }
@@ -163,6 +175,14 @@ impl Mixer {
     /// register writes tick-for-tick.
     pub fn music_module_load(&mut self, module: &[u8], kit: &[u8]) -> Result<(), String> {
         let player = pmd::Driver::load(module)?;
+        // Copy the stored per-channel gains out first so they can be applied
+        // to the chip below without borrowing `self` twice.
+        let (fm, ssg, ad_a, ad_b) = (
+            self.music_fm_gains,
+            self.music_ssg_gain,
+            self.music_adpcm_a_gain,
+            self.music_adpcm_b_gain,
+        );
         // Module-only playback: the mixer owns the chip. A loaded VGM (tooling
         // / calibration paths) keeps its own chip and receives the overlay.
         let chip = match self.music.as_mut() {
@@ -176,8 +196,67 @@ impl Mixer {
             let n = kit.len().min(chip.sample_memory_mut().len());
             chip.sample_memory_mut()[..n].copy_from_slice(&kit[..n]);
         }
+        // A freshly created chip starts at unity; apply the page's channel
+        // mixer levels so in-game music matches what the tool shows.
+        for (i, g) in fm.iter().enumerate() {
+            chip.set_fm_gain(i, *g);
+        }
+        chip.set_ssg_gain(ssg);
+        chip.set_adpcm_a_gain(ad_a);
+        chip.set_adpcm_b_gain(ad_b);
         self.module = Some(player);
         Ok(())
+    }
+
+    /// Per-channel music output gain, percent (0 = silent, 100 = unity; values
+    /// above 100 clamp). `ch` is the FM channel (0-5). Stored and applied to
+    /// whichever chip is playing music, so a module loaded later picks it up.
+    pub fn set_music_fm_gain(&mut self, ch: usize, pct: u8) {
+        let ch = ch.min(5);
+        let pct = pct.min(100);
+        self.music_fm_gains[ch] = pct;
+        if let Some(p) = self.music.as_mut() {
+            p.chip_mut().set_fm_gain(ch, pct);
+        }
+        if let Some(chip) = self.chip.as_mut() {
+            chip.set_fm_gain(ch, pct);
+        }
+    }
+
+    /// Music SSG gain (all three SSG channels share this control), percent.
+    pub fn set_music_ssg_gain(&mut self, pct: u8) {
+        let pct = pct.min(100);
+        self.music_ssg_gain = pct;
+        if let Some(p) = self.music.as_mut() {
+            p.chip_mut().set_ssg_gain(pct);
+        }
+        if let Some(chip) = self.chip.as_mut() {
+            chip.set_ssg_gain(pct);
+        }
+    }
+
+    /// Music ADPCM-A (percussion/sample engine) gain, percent.
+    pub fn set_music_adpcm_a_gain(&mut self, pct: u8) {
+        let pct = pct.min(100);
+        self.music_adpcm_a_gain = pct;
+        if let Some(p) = self.music.as_mut() {
+            p.chip_mut().set_adpcm_a_gain(pct);
+        }
+        if let Some(chip) = self.chip.as_mut() {
+            chip.set_adpcm_a_gain(pct);
+        }
+    }
+
+    /// Music ADPCM-B gain, percent.
+    pub fn set_music_adpcm_b_gain(&mut self, pct: u8) {
+        let pct = pct.min(100);
+        self.music_adpcm_b_gain = pct;
+        if let Some(p) = self.music.as_mut() {
+            p.chip_mut().set_adpcm_b_gain(pct);
+        }
+        if let Some(chip) = self.chip.as_mut() {
+            chip.set_adpcm_b_gain(pct);
+        }
     }
 
     pub fn music_stop(&mut self) {

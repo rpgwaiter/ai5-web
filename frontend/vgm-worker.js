@@ -1,17 +1,18 @@
-// VGM chip-generation worker: runs the YM2608 emulator off the main thread
-// so heavy `generate()` calls never stall the audio pump or the page's other
-// work (rendering, input relay, GC).
+// M86 chip-generation worker: runs the OPNA emulator (the game's native
+// PLAY6 driver port) off the main thread so heavy `generate()` calls never
+// stall the audio pump or the page's other work (rendering, input relay, GC).
 //
-// The worker owns one `VgmPlayerWasm`, from the same wasm module the engine
-// worker loads. The main thread (`vgm-player.js`) talks to it with a small
-// request/response protocol — ids correlate replies, the same shape as
-// engine_worker.js:
+// The worker owns one `M86PlayerWasm`, from the same wasm module the engine
+// worker loads — the game's own native music path, so the tool auditions
+// exactly what the game plays. The main thread (`vgm-player.js`) talks to it
+// with a small request/response protocol — ids correlate replies, the same
+// shape as engine_worker.js:
 //
-//   main -> worker:  { type: 'load',     id, bytes }        parse a VGM
+//   main -> worker:  { type: 'load',     id, bytes, kit }   parse an M86 + drum kit
 //                    { type: 'gain',     method, ch, pct }  mixer gain
 //                    { type: 'generate', id, frames }       render stereo frames
 //   worker -> main:  { type: 'ready' }                      wasm instantiated
-//                    { type: 'loaded',   id, rate, totalSamples }
+//                    { type: 'loaded',   id, rate }
 //                    { id, audio, done }                    generated i16 (transferable)
 //                    { type: 'error',    id, message }
 //
@@ -29,13 +30,12 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             switch (msg.type) {
                 case 'load': {
                     // A fresh player per load, so Play always restarts the track.
-                    player = new mod.VgmPlayerWasm();
-                    player.load(msg.bytes); // throws (JsValue) on non-VGM bytes
+                    player = new mod.M86PlayerWasm();
+                    player.load(msg.bytes, msg.kit || new Uint8Array(0)); // throws (JsValue) on non-M86 bytes
                     self.postMessage({
                         type: 'loaded',
                         id: msg.id,
                         rate: player.rate(),
-                        totalSamples: player.total_samples(),
                     });
                     break;
                 }

@@ -1,32 +1,25 @@
-// VGM player test tool: audition .vgm/.vgz rips through the OPNA chip
-// emulator without waiting for the PC-98 music-data extraction.
+// M86 music player test tool: audition .M86 modules through the game's own
+// native OPNA playback (the PLAY6 driver port), so the tool shows exactly what
+// the game plays. The per-channel mixer below also drives the in-game music
+// chip, so levels tuned here apply to the game as well.
 //
-// The chip emulator (`VgmPlayerWasm` in crates/yuno-web) runs in a dedicated
-// worker (`vgm-worker.js`), so the heavy `generate()` work never blocks the
-// main thread. This module fetches the bytes (dev-server /vgm route, or a
-// locally picked file), gunzips .vgz with DecompressionStream, ships them to
-// the worker, and pumps the stereo frames it sends back into Web Audio
-// through a ScriptProcessor. The audio callback only resamples from a
-// pre-buffered source — it never waits on the chip.
+// The player (`M86PlayerWasm` in crates/yuno-web) runs in a dedicated worker
+// (`vgm-worker.js`), so the heavy `generate()` work never blocks the main
+// thread. This module fetches the module bytes (dev-server /m86 route, or a
+// locally picked file) plus the drum kit, ships them to the worker, and pumps
+// the stereo frames it sends back into Web Audio through a ScriptProcessor.
+// The audio callback only resamples from a pre-buffered source — it never
+// waits on the chip.
 //
-// Resampling: the player emits at the recording's header rate (normally
-// 44 100); AudioContexts are usually 48 000. Output frames advance the
-// source position by rate/ctxRate and linearly interpolate, so pitch and
-// tempo stay correct at any context rate. The source buffer is bounded:
-// consumed frames are dropped each callback, so long tracks stay in KB.
+// Resampling: the player emits at 44 100; AudioContexts are usually 48 000.
+// Output frames advance the source position by rate/ctxRate and linearly
+// interpolate, so pitch and tempo stay correct at any context rate. The source
+// buffer is bounded: consumed frames are dropped each callback, so long tracks
+// stay in KB. Looping tracks play until stopped.
 
 const CHUNK = 4096;     // frames generated per refill
 const BUF_CAP = 16384;  // initial source-buffer capacity, in frames
 const DROP_KEEP = 1024; // frames kept when dropping the consumed prefix
-
-function isGzip(bytes) {
-  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
-}
-
-async function gunzip(bytes) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
 
 function fmtTime(sec) {
   const s = Math.max(0, Math.floor(sec));
@@ -34,9 +27,10 @@ function fmtTime(sec) {
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
-// Mixer units the page exposes: FM1-6, ADPCM-A/B, SSG (one gain for all
-// twelve SSG channels). `ch` is the FM channel argument for the wasm
-// setters; null for the single-gain units.
+// Mixer units the page exposes: FM1-6, ADPCM-A/B, SSG (one gain for all three
+// SSG channels). `ch` is the FM channel argument for the setters; null for the
+// single-gain units. Each slider drives BOTH this tool's player and the
+// in-game music chip, so levels tuned here carry over to the game.
 const MIXER_UNITS = [
   { id: 'fm1', label: 'FM1', method: 'set_fm_gain', ch: 0 },
   { id: 'fm2', label: 'FM2', method: 'set_fm_gain', ch: 1 },
@@ -63,7 +57,9 @@ export class VgmPlayerTool {
   constructor() {
     this.worker = null;      // chip-generation worker (created on first load)
     this._readyResolve = null; // resolves when the worker's wasm is up
-    this.bytes = null;       // raw .vgm bytes (Play restarts from these)
+    this.bytes = null;       // raw .M86 bytes (Play restarts from these)
+    this.kit = null;         // drum-kit image (fetched once, reused per load)
+    this.callEngine = null;  // engine RPC (set by initVgmPlayer); drives the in-game mixer
     this.name = '';
     this.ctx = null;         // AudioContext (created on first play)
     this.processor = null;   // ScriptProcessor pump
@@ -82,18 +78,27 @@ export class VgmPlayerTool {
     this.reqSeq = 0;         // id counter for request/response correlation
     this.awaiters = new Map(); // id -> { resolve, reject } for awaited replies
     this.pendingGen = 0;     // generate requests in flight in the worker
-    this.streamDone = false; // worker reported the VGM stream exhausted
-    this.rate = 0;           // header rate, reported by the worker on load
-    this.totalSamples = 0;   // total source samples, for duration()
+    this.streamDone = false; // worker reported the module stream exhausted
+    this.rate = 0;           // output rate, reported by the worker on load
   }
 
   // Set one mixer unit's gain (percent). Stored on the tool so every load
-  // (Play reloads the bytes) re-applies it to the worker's fresh player.
+  // (Play reloads the bytes) re-applies it to the worker's fresh player, and
+  // pushed to the engine so the in-game music uses the same levels.
   setGain(unit, pct) {
     this.gains[unit] = pct;
     const spec = MIXER_UNITS.find((u) => u.id === unit);
-    if (!spec || !this.worker) return;
-    this.worker.postMessage({ type: 'gain', method: spec.method, ch: spec.ch, pct });
+    if (!spec) return;
+    // This tool's player (dev worker).
+    if (this.worker) {
+      this.worker.postMessage({ type: 'gain', method: spec.method, ch: spec.ch, pct });
+    }
+    // The in-game mixer (engine worker), so tuned levels carry over to the game.
+    if (this.callEngine) {
+      const fn = 'mixer_' + spec.method; // set_fm_gain -> mixer_set_fm_gain
+      const args = spec.ch === null || spec.ch === undefined ? [pct] : [spec.ch, pct];
+      this.callEngine(fn, args).catch(() => {}); // engine may be mid-startup; ignore
+    }
   }
 
   // Start the chip worker on first use and resolve once its wasm is up.
@@ -133,7 +138,6 @@ export class VgmPlayerTool {
     }
     if (msg.type === 'loaded') {
       this.rate = msg.rate;
-      this.totalSamples = msg.totalSamples;
       const a = this.awaiters.get(msg.id);
       if (a) { this.awaiters.delete(msg.id); a.resolve(msg); }
       return;
@@ -181,15 +185,20 @@ export class VgmPlayerTool {
     this.srcLen += frames;
   }
 
-  // Load VGM bytes (raw .vgm or gzipped .vgz) into the worker. Throws on bad
-  // data. The worker builds a fresh player, so Play always restarts the track.
-  async load(bytes, name) {
-    if (isGzip(bytes)) bytes = await gunzip(bytes);
+  // Load an M86 module (plus the drum kit, fetched once and cached) into the
+  // worker. Throws on bad data. The worker builds a fresh player, so Play
+  // always restarts the track.
+  async load(m86Bytes, name) {
     await this.ensureWorker();
     this.name = name;
-    this.bytes = bytes;
-    await this.requestAwaited({ type: 'load', bytes });
-    // The worker's player is brand new; re-apply the mixer gains to it.
+    this.bytes = m86Bytes;
+    if (!this.kit) {
+      const kitRes = await fetch('/m86/kit.bin');
+      if (kitRes.ok) this.kit = new Uint8Array(await kitRes.arrayBuffer());
+    }
+    await this.requestAwaited({ type: 'load', bytes: m86Bytes, kit: this.kit ?? new Uint8Array(0) });
+    // The worker's player is brand new; re-apply the mixer gains to it (and
+    // the in-game mixer) so tuned levels survive the reload.
     for (const u of MIXER_UNITS) this.setGain(u.id, this.gains[u.id] ?? 100);
     this.reset();
   }
@@ -199,7 +208,7 @@ export class VgmPlayerTool {
   // one is created here. Reloading the bytes gives a fresh player state, so
   // Play always restarts the track.
   async play(ctx) {
-    if (!this.bytes) throw new Error('no VGM loaded');
+    if (!this.bytes) throw new Error('no M86 loaded');
     this.stop(); // never run two pumps
     await this.load(this.bytes, this.name);
     if (!ctx) ctx = this.ctx = new AudioContext();
@@ -300,16 +309,12 @@ export class VgmPlayerTool {
   elapsed() {
     return this.ctx ? this.playedFrames / this.ctx.sampleRate : 0;
   }
-
-  // Declared track length at the recording's rate, in seconds.
-  duration() {
-    return this.rate ? this.totalSamples / this.rate : 0;
-  }
 }
 
-// Wire the "VGM player (OPNA test)" dev panel: track dropdown (dev server
-// /api/vgm-list), local file picker, Play/Stop buttons, status line.
-export function initVgmPlayer() {
+// Wire the "M86 player (OPNA test)" dev panel: track dropdown (dev server
+// /api/m86-list), local file picker, Play/Stop buttons, status line. `callEngine`
+// is the engine RPC so the channel mixer also drives the in-game music chip.
+export function initVgmPlayer(callEngine) {
   const trackSel = document.getElementById('vgm-track');
   const fileInp = document.getElementById('vgm-file');
   const playBtn = document.getElementById('vgm-play-btn');
@@ -318,6 +323,7 @@ export function initVgmPlayer() {
   if (!trackSel || !playBtn || !status) return; // panel not in this page
 
   const tool = new VgmPlayerTool();
+  tool.callEngine = callEngine;
   tool.onEnded = () => {
     status.textContent = `${tool.name}: ended (${fmtTime(tool.elapsed())})`;
   };
@@ -361,16 +367,16 @@ export function initVgmPlayer() {
   });
 
   // Track list from the dev server; the file picker covers other setups.
-  fetch('/api/vgm-list')
+  fetch('/api/m86-list')
     .then((r) => r.json())
     .then(({ files }) => {
       if (!files.length) {
         trackSel.disabled = true;
-        status.textContent = 'no tracks on the dev server — use the file picker';
+        status.textContent = 'no modules on the dev server — use the file picker';
         return;
       }
       for (const f of files) trackSel.append(new Option(f, f));
-      status.textContent = `${files.length} tracks available`;
+      status.textContent = `${files.length} modules available`;
     })
     .catch(() => {
       trackSel.disabled = true;
@@ -378,8 +384,8 @@ export function initVgmPlayer() {
     });
 
   async function loadFromServer(name) {
-    const res = await fetch(`/vgm/${encodeURIComponent(name)}`);
-    if (!res.ok) throw new Error(`/vgm/${name}: HTTP ${res.status}`);
+    const res = await fetch(`/m86/${encodeURIComponent(name)}`);
+    if (!res.ok) throw new Error(`/m86/${name}: HTTP ${res.status}`);
     await tool.load(new Uint8Array(await res.arrayBuffer()), name);
   }
 
@@ -401,10 +407,10 @@ export function initVgmPlayer() {
           return;
         }
         await tool.play(tool.ctx);
-        status.textContent = `playing ${tool.name} (${fmtTime(tool.duration())})`;
+        status.textContent = `playing ${tool.name}`;
       } catch (err) {
         status.textContent = `error: ${err}`;
-        console.warn(`[vgm] ${err}`);
+        console.warn(`[m86] ${err}`);
       }
     })();
   });

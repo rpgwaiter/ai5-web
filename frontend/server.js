@@ -110,14 +110,15 @@ app.get('/sfx/:file', (req, res) => {
   res.status(404).end();
 });
 
-// VGM rips for the page's OPNA player test tool (frontend/vgm-player.js):
-// static track files plus a name listing for the track dropdown.
-app.use('/vgm', express.static(VGM_DIR));
+// M86 modules + drum kit for native playback (the game's music and the page's
+// M86 player test tool): static module files plus a name listing for the track
+// dropdown. VGM rips stay served for the calibration tooling.
 app.use('/m86', express.static(HOOT_DIR));
-app.get('/api/vgm-list', async (_req, res) => {
+app.use('/vgm', express.static(VGM_DIR));
+app.get('/api/m86-list', async (_req, res) => {
   let files = [];
   try {
-    files = (await readdir(VGM_DIR)).filter((f) => f.endsWith('.vgm') || f.endsWith('.vgz')).sort();
+    files = (await readdir(HOOT_DIR)).filter((f) => f.toLowerCase().endsWith('.m86')).sort();
   } catch {
     // Directory missing (fresh checkout): empty list; the page falls back
     // to its local file picker.

@@ -118,10 +118,14 @@ for (const [id, group] of [['gain-music', 0], ['gain-se', 1], ['gain-voice', 2]]
   // which is not initialized until later in this module (TDZ).
   queueMicrotask(apply);
 }
-// VGM player test panel: audition vgm/ rips through the OPNA emulator.
-// Self-contained — it wires its own DOM and works without the dev server's
-// /vgm routes via its local file picker.
-initVgmPlayer();
+// M86 player test panel: audition m86/ modules through the game's native OPNA
+// playback. Self-contained — it wires its own DOM and works without the dev
+// server's /m86 routes via its local file picker. `callEngine` lets the
+// channel mixer also drive the in-game music chip.
+// Defer the initial wiring: seeding the channel sliders reaches callEngine's
+// SLOW_FNS set, which is not initialized until later in this module (TDZ) —
+// same reason as the gain sliders above.
+queueMicrotask(() => initVgmPlayer(callEngine));
 // Save games persist to IndexedDB (the browser's stand-in for C's on-disk
 // FLAG%02u files); the worker pushes write batches here.
 const saveStore = new SaveStore(callEngine);

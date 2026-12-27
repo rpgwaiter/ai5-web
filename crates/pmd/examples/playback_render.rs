@@ -41,6 +41,7 @@ fn main() {
     let kit = std::fs::read(&args[2]).unwrap_or_default();
 
     let mut driver = pmd::Driver::load(&data).expect("module load");
+    driver.trace_events = true;
     let hdr = driver.header();
     println!(
         "title: {:?} ver={} bar={} flags={:#04x} ssgtone={:#06x}",
@@ -125,4 +126,12 @@ fn main() {
         writeln!(tw, "{:.6}\t{ch}\t{f}", t / FM_RATE).expect("write trace");
     }
     println!("key-on trace: {} events -> {trace_path}", driver.keyon_trace.len());
+
+    // Event trace (notes/rests/loop jumps/part stops) for drift analysis.
+    let events_path = format!("{}.events", args[3]);
+    let mut ew = std::fs::File::create(&events_path).expect("create events");
+    for (t, p, kind, a, b) in &driver.event_trace {
+        writeln!(ew, "{:.6}\t{p}\t{kind}\t{a}\t{b}", t / FM_RATE).expect("write events");
+    }
+    println!("event trace: {} events -> {events_path}", driver.event_trace.len());
 }

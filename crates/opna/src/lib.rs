@@ -259,6 +259,16 @@ pub struct Opna {
     sample_rate: u32,
     /// Reusable scratch for native-rate samples during [`Opna::generate`].
     native_buf: Vec<i16>,
+    /// Output samples produced by [`Opna::generate`] so far, and native-rate
+    /// samples the engine has produced so far. Chunked `generate()` calls must
+    /// stay sample-accurate: output sample `m` (absolute) sits at native
+    /// position `m * NATIVE_RATE / sample_rate`, so the engine has to be
+    /// advanced to that absolute position on every call. Advancing by only the
+    /// per-call decimation span instead (the former behaviour) under-advanced
+    /// the engine by `NATIVE_RATE/sample_rate - 2` samples per call, drifting
+    /// pitch/tempo progressively on long chunked playback.
+    gen_out: u64,
+    gen_nat: u64,
     /// Per-unit output gains, percent (0-100, 100 = unity). Divergence: ymfm
     /// has no such control; the page's VGM player mixer drives these
     /// (see [`Opna::set_fm_gain`] and friends).
@@ -285,6 +295,8 @@ impl Opna {
             fm_samples_per_output: 0,
             sample_rate: DEFAULT_SAMPLE_RATE,
             native_buf: Vec::new(),
+            gen_out: 0,
+            gen_nat: 0,
             fm_gains: [100; fm::CHANNELS],
             adpcm_a_gain: 100,
             adpcm_b_gain: 100,
@@ -722,29 +734,48 @@ impl Opna {
     /// [`NATIVE_RATE`] (ymfm's maximum-fidelity OPN rate — the rate ymfm's
     /// host is expected to call `generate` at); the native stream is decimated
     /// to the output rate with linear interpolation at exact rational
-    /// positions: output sample `i` sits between native samples
-    /// `i * NATIVE_RATE / sample_rate` and its successor.
+    /// positions: output sample `m` (counted from the first `generate` call)
+    /// sits between native samples `m * NATIVE_RATE / sample_rate` and its
+    /// successor.
+    ///
+    /// The position is absolute, not per-call: `gen_out` / `gen_nat` carry the
+    /// running output/native sample counts so every call advances the engine to
+    /// the native position its output samples actually fall on. Advancing by
+    /// only the per-call decimation span instead under-advanced the engine by
+    /// `NATIVE_RATE/sample_rate - 2` native samples per call, which drifted
+    /// pitch and tempo progressively on long chunked playback (the VGM player,
+    /// the engine mixer, and the M86 tool all call this in chunks).
+    ///
+    /// [`Opna::set_sample_rate`] must be called before the first `generate` —
+    /// changing the rate mid-stream would desynchronise the position trackers.
     pub fn generate(&mut self, output: &mut [i16], numsamples: u32) {
         let n = numsamples as usize;
         if n == 0 {
             return;
         }
-        // Native samples needed: positions of output samples 0..n-1, plus one
-        // interpolation lookahead sample.
-        let last =
-            ((n as u64 - 1) * u64::from(NATIVE_RATE)) / u64::from(self.sample_rate);
-        let need = (last + 2) as usize;
+        let rate = u64::from(self.sample_rate);
+        let nat = u64::from(NATIVE_RATE);
+        // Absolute native position of this call's last output sample, plus one
+        // interpolation lookahead sample: the engine must be advanced to here.
+        let out0 = self.gen_out;
+        let nat0 = self.gen_nat;
+        let last = ((out0 + n as u64 - 1) * nat) / rate;
+        let target = last + 2;
+        // Native samples to produce now. `target >= nat0` always holds while
+        // the sample rate is stable (NATIVE_RATE/sample_rate >= 5 for the
+        // supported rates), so this never underflows in practice.
+        let gen = (target - nat0) as usize;
+        debug_assert!(gen > 0, "generate() position trackers desynced");
         // Take the scratch buffer out so `generate_native` can borrow `self`
         // mutably; hand it back afterwards.
         let mut buf = std::mem::take(&mut self.native_buf);
-        if buf.len() < need * 2 {
-            buf.resize(need * 2, 0);
+        if buf.len() < gen * 2 {
+            buf.resize(gen * 2, 0);
         }
-        self.generate_native(&mut buf, need as u32);
-        let rate = u64::from(self.sample_rate);
+        self.generate_native(&mut buf, gen as u32);
         for i in 0..n {
-            let num = i as u64 * u64::from(NATIVE_RATE);
-            let idx = (num / rate) as usize * 2;
+            let num = (out0 + i as u64) * nat;
+            let idx = ((num / rate) - nat0) as usize * 2;
             let frac = (((num % rate) << 8) / rate) as i32;
             let l = i32::from(buf[idx]);
             let r = i32::from(buf[idx + 1]);
@@ -753,6 +784,8 @@ impl Opna {
             output[2 * i] = clamp16(l + ((nl - l) * frac >> 8));
             output[2 * i + 1] = clamp16(r + ((nr - r) * frac >> 8));
         }
+        self.gen_nat = target;
+        self.gen_out = out0 + n as u64;
         self.native_buf = buf;
     }
 }
@@ -863,6 +896,53 @@ mod tests {
         opna.generate(&mut buf, 128);
         let any_nonzero = buf.iter().any(|&s| s != 0);
         assert!(any_nonzero, "FM key-on should produce audible output");
+    }
+
+    #[test]
+    fn chunked_generate_matches_single_call() {
+        // The decimation reads the native stream at absolute positions carried
+        // by gen_out/gen_nat, so rendering one chip state in small chunks must
+        // be bit-identical to one big call. The old per-call-relative scheme
+        // under-advanced the engine by NATIVE_RATE/sample_rate - 2 native
+        // samples every call, so chunked playback drifted progressively (the
+        // VGM player / engine mixer / M86 tool all generate in chunks).
+        fn setup(opna: &mut Opna) {
+            opna.set_sample_rate(44_100);
+            // channel 0: block 7, fnum 0x708 (latched high half first)
+            opna.write(0, 0xa4); opna.write(1, 0x3f);
+            opna.write(0, 0xa0); opna.write(1, 0x08);
+            for i in 0..4 {
+                let off = fm::operator_offset(fm::OPNA_OPERATOR_MAP[0][i] as u32);
+                opna.write(0, (0x40 + off) as u8); opna.write(1, 0x00); // total level
+                opna.write(0, (0x50 + off) as u8); opna.write(1, 0x1f); // attack rate
+            }
+            opna.write(0, 0xb0); opna.write(1, 0x00); // algorithm 0, feedback 0
+            opna.write(0, 0xb4); opna.write(1, 0xc0); // enable both outputs
+            opna.write(0, 0x28); opna.write(1, 0xf0); // key on channel 0
+        }
+        let n = 20_000usize;
+        let mut big = Opna::new();
+        setup(&mut big);
+        let mut out_big = vec![0i16; n * 2];
+        big.generate(&mut out_big, n as u32);
+        assert!(out_big.iter().any(|&s| s != 0), "setup must produce sound");
+
+        let mut chunked = Opna::new();
+        setup(&mut chunked);
+        let mut out_chunked = vec![0i16; n * 2];
+        let mut pos = 0;
+        while pos < n {
+            // 997 does not divide n, so the final partial chunk is exercised
+            // too; the prime stride keeps every call boundary off the 18-sample
+            // FM clock grid.
+            let c = 997.min(n - pos);
+            chunked.generate(&mut out_chunked[pos * 2..(pos + c) * 2], c as u32);
+            pos += c;
+        }
+        assert_eq!(
+            out_big, out_chunked,
+            "chunked generate must be bit-identical to a single call"
+        );
     }
 
     #[test]

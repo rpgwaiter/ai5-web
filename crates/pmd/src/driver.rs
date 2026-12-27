@@ -344,6 +344,12 @@ pub struct Driver {
     /// byte). Gated by [`Driver::trace_stream`].
     pub stream_trace: Vec<(f64, u8, u16, u8)>,
     pub trace_stream: bool,
+    /// Debug event trace: (fm_time, part, kind, a, b). Kinds: 2 = note event
+    /// (a = note, b = length), 3 = rest (b = length), 4 = 0x74 loop jump
+    /// (a/b = loop pointer lo/hi), 5 = part stopped. Gated by
+    /// [`Driver::trace_events`].
+    pub event_trace: Vec<(f64, u8, u8, u8, u8)>,
+    pub trace_events: bool,
 }
 
 impl Driver {
@@ -442,6 +448,8 @@ impl Driver {
             keyon_trace: Vec::new(),
             stream_trace: Vec::new(),
             trace_stream: false,
+            event_trace: Vec::new(),
+            trace_events: false,
         };
         d.flags_q = d.hdr.flags & 0x01 != 0;
         d.flags_octave_fix = d.hdr.flags & 0x04 != 0;
@@ -1784,10 +1792,22 @@ impl Driver {
         }
         let ptr = self.parts[pi].loop_ptr;
         if ptr != 0xffff {
+            if self.trace_events {
+                self.event_trace.push((
+                    self.fm_time,
+                    pi as u8,
+                    4,
+                    (ptr & 0xff) as u8,
+                    (ptr >> 8) as u8,
+                ));
+            }
             self.parts[pi].current_ptr = ptr;
             return true;
         }
         // Part finished: drop it from the playing set.
+        if self.trace_events {
+            self.event_trace.push((self.fm_time, pi as u8, 5, 0, 0));
+        }
         self.part_loop_bit &= !part_bit;
         self.part_playing_bit &= !part_bit;
         if self.part_playing_bit == 0 {
@@ -2174,6 +2194,9 @@ impl Driver {
         self.parts[pi].tonelen = len;
         if cmd == 0x61 {
             // rest
+            if self.trace_events {
+                self.event_trace.push((self.fm_time, pi as u8, 3, 0x61, len));
+            }
             self.parts[pi].status.tie = false;
             self.parts[pi].status.pitchbend = false;
             self.parts[pi].status.tie_cont = false;
@@ -2183,6 +2206,10 @@ impl Driver {
         }
         let note = cmd.wrapping_add(self.parts[pi].note_diff);
         self.parts[pi].status.rest = false;
+        if self.trace_events {
+            self.event_trace
+                .push((self.fm_time, pi as u8, 2, note, len));
+        }
         // Divergence from the reference: the reference calls keyon_pre
         // unconditionally, but the hardware rip shows a tied continuation
         // (tie_cont) continues the running voice WITHOUT re-keying — even

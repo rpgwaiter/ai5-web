@@ -297,28 +297,42 @@ impl Mixer {
     pub fn generate(&mut self, frames: u32) -> Vec<i16> {
         let frames = frames as usize;
         let mut out = vec![0i16; frames * 2];
-        // Native M86 module: advance the PLAY6 driver port and apply its chip
-        // writes before rendering this block so note-ons are heard in time.
-        if let Some(player) = self.module.as_mut() {
-            if let Some(p) = self.music.as_mut() {
-                player.render(p.chip_mut(), frames as u32, MIX_RATE);
-            } else if let Some(chip) = self.chip.as_mut() {
-                player.render(chip, frames as u32, MIX_RATE);
-            }
-        }
         let mut music = vec![0i16; frames * 2];
-        let music_frames = match (self.module.is_some(), self.music.as_mut()) {
-            // Module-only: render from the mixer-owned chip.
-            (true, None) => {
-                if let Some(chip) = self.chip.as_mut() {
-                    chip.generate(&mut music, frames as u32);
-                    frames as u32
-                } else {
-                    0
+        // Native M86 module: drive the PLAY6 driver port and the chip in a
+        // sample-accurate interleaving — advance to just before each Timer B
+        // tick, render the chip up to it, fire the tick, and continue. Firing
+        // a whole block's ticks at the block boundary instead quantized note
+        // onsets to ~93 ms (notes lag / land on the wrong beat).
+        let music_frames = if self.module.is_some() {
+            let mut done = 0usize;
+            // The chip the module drives: the VGM player's chip when a VGM is
+            // loaded (calibration/tooling overlay), else the mixer-owned chip.
+            if let Some(p) = self.music.as_mut() {
+                let chip = p.chip_mut();
+                let player = self.module.as_mut().expect("checked above");
+                while done < frames {
+                    let next = player.samples_until_next_tick(MIX_RATE) as usize;
+                    let chunk = next.min(frames - done).max(1);
+                    player.render(chip, chunk as u32, MIX_RATE);
+                    chip.generate(&mut music[done * 2..(done + chunk) * 2], chunk as u32);
+                    done += chunk;
+                }
+            } else {
+                let chip = self.chip.get_or_insert_with(opna::Opna::new);
+                let player = self.module.as_mut().expect("checked above");
+                while done < frames {
+                    let next = player.samples_until_next_tick(MIX_RATE) as usize;
+                    let chunk = next.min(frames - done).max(1);
+                    player.render(chip, chunk as u32, MIX_RATE);
+                    chip.generate(&mut music[done * 2..(done + chunk) * 2], chunk as u32);
+                    done += chunk;
                 }
             }
-            (_, Some(p)) => p.generate(&mut music, frames as u32),
-            (false, None) => 0,
+            frames as u32
+        } else if let Some(p) = self.music.as_mut() {
+            p.generate(&mut music, frames as u32)
+        } else {
+            0
         };
         if let Some(f) = self.music_fade {
             self.music_fade_elapsed += 1;

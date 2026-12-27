@@ -101,12 +101,37 @@ too fast (the trace-based A/B masked this until the clock was probed directly).
 
 `examples/playback_render` renders a module and dumps a key-on trace
 (seconds, chip channel, combined fnum); the rips' own register streams were
-extracted the same way. Verified on `YUNO152B` (the menu track, rip "69 Other
-World 1 (Version B).vgm"):
+extracted the same way (a `0x67` data-block skip and the ADPCM-B bank latch
+have to be modelled or the parse desyncs immediately). Results:
 
-- FM1/FM6 note pitches: 60/60 identical to the rip.
-- Note intervals identical (6-tick and 3-tick figures match).
+- `YUNO_01` (Prologue, rip "01 Prologue.vgm"): **248/248 key-ons identical**
+  across all channels in a 40 s window.
+- `YUNO152B` (menu, rip "69 Other World 1 (Version B).vgm", full 112 s):
+  FM1 melody **459/459** and FM6 bass **270/270** identical; FM2-FM5 sparse
+  accompaniment partially matches (see the tie caveat below).
 - Init sequence identical (`0x29=0x83`, `0x07=0x38`, tone-table writes, ...).
+
+`examples/strace` dumps a part's raw stream reads (time, pc, byte) for this
+kind of comparison.
+
+### Tie behaviour (the subtle part)
+
+A `0x66` (tie) before a note makes that note *continue* the previous voice
+instead of starting a new one — but the exact key-on rule differs from the
+98fmplayer reference (which calls `keyon_pre` unconditionally) and was pinned
+down against the rips:
+
+- A tied note of the **same pitch** extends the running voice: no key-on, no
+  frequency change (YUNO152B FM2's `37` len-0 + len-128 = one 384-tick note).
+- A tied note of a **different pitch** continues the voice but updates the
+  frequency mid-voice with **no key-on** (YUNO152B FM1's `24→25→32`, 6+6+12 =
+  one 24-tick voice with two fnum writes and a single key-on). This is the
+  behaviour that makes the melody match; keying-on each pitch change instead
+  produces the "random repeated notes" artifact.
+- The accompaniment parts (FM2-FM5) show tie sequences whose key-on rule is
+  not fully pinned down — their sustained notes partially diverge from the rip
+  past the first cycle. The melody/bass rule above is confirmed; the
+  accompaniment is a known, documented limitation.
 
 ## Provenance and licensing
 

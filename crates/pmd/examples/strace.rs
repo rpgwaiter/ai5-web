@@ -1,9 +1,10 @@
-//! Dump FM1's stream reads around a time window: strace <module> <t0> <t1>
+//! Dump a part's stream reads in a time window: strace <module> <part> <t0> <t1>
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let data = std::fs::read(&args[1]).expect("read module");
-    let t0: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(45.0);
-    let t1: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(50.0);
+    let part: u8 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let t0: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let t1: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12.0);
     let mut d = pmd::Driver::load(&data).unwrap();
     d.trace_stream = true;
     let mut chip = opna::Opna::new();
@@ -18,9 +19,9 @@ fn main() {
         chip.generate(&mut buf, n as u32);
         pos += n;
     }
-    for (t, part, pc, b) in &d.stream_trace {
+    for (t, p, pc, b) in &d.stream_trace {
         let ts = t / FM_RATE;
-        if *part == 0 && ts >= t0 && ts <= t1 {
+        if *p == part && ts >= t0 && ts <= t1 {
             println!("  t={:.4} pc=0x{:04x} byte=0x{:02x}", ts, pc, b);
         }
     }

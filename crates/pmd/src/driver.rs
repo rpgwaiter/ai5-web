@@ -502,16 +502,29 @@ impl Driver {
         self.timerb
     }
 
-    /// Debug: FM1 stream state (ptr, tonelen_cnt, sync, off, current_vol).
-    #[doc(hidden)]
-    pub fn debug_fm1(&self) -> (u16, u8, u8, bool, u8) {
-        let p = &self.parts[0];
-        (p.current_ptr, p.tonelen_cnt, p.sync, p.status.off, p.current_vol)
-    }
-
     /// Timer B period in FM-sample units (`fm_engine_base::update_timer`).
     fn timerb_period(&self) -> f64 {
         16.0 * (256 - self.timerb as u16) as f64
+    }
+
+    /// FM-engine clocks per output sample at `sample_rate` (the driver's
+    /// clock unit; the FM engine runs at NATIVE_RATE / 18).
+    fn fm_per_frame(&self, sample_rate: u32) -> f64 {
+        const FM_SAMPLES_PER_OUTPUT: f64 = 18.0;
+        opna::NATIVE_RATE as f64 / FM_SAMPLES_PER_OUTPUT / sample_rate as f64
+    }
+
+    /// Output samples until the next Timer B tick fires — lets the host
+    /// interleave driver ticks and chip rendering sample-accurately instead of
+    /// firing every tick of a big block at the block boundary (which quantized
+    /// note onsets to ~93 ms and put notes on the wrong beat). At least 1.
+    pub fn samples_until_next_tick(&self, sample_rate: u32) -> u32 {
+        let remaining = self.timerb_period() - self.fm_acc;
+        if remaining <= 0.0 {
+            return 1;
+        }
+        let s = (remaining / self.fm_per_frame(sample_rate)).ceil() as u32;
+        s.max(1)
     }
 
     /// Render `frames` stereo frames of audio: advance the interpreter by the
@@ -527,10 +540,7 @@ impl Driver {
         // at NATIVE_RATE / fm_samples_per_output (18 at the PC-98 default
         // prescale 6; the driver never changes the prescale). Advance the
         // accumulator in FM clocks, not native samples.
-        const FM_SAMPLES_PER_OUTPUT: f64 = 18.0;
-        let fm_per_frame =
-            opna::NATIVE_RATE as f64 / FM_SAMPLES_PER_OUTPUT / sample_rate as f64;
-        self.fm_acc += frames as f64 * fm_per_frame;
+        self.fm_acc += frames as f64 * self.fm_per_frame(sample_rate);
         // Fire whole ticks. Guard against pathological accumulation (tiny
         // tempo byte + huge block) by dropping the remainder.
         let mut guard: u64 = 0;

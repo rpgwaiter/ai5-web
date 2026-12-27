@@ -69,22 +69,33 @@ fn main() {
         chip.sample_memory_mut()[..n].copy_from_slice(&kit[..n]);
     }
 
-    // Render in 100 ms blocks, interleaving driver ticks and chip generation,
-    // and track the peak level per block to spot long silences.
-    let block = 4410;
+    // Render sample-accurately: advance to just before each Timer B tick,
+    // render the chip up to it, fire the tick, continue (mirrors the mixer).
+    // Track the peak per 100 ms to spot long silences.
     let mut peaks: Vec<i32> = Vec::new();
     let mut acc = 0usize;
+    let mut peak_cur = 0i32;
+    let mut next_mark = 0usize;
     while acc < total {
-        let n = block.min(total - acc);
-        driver.render(&mut chip, n as u32, rate);
-        chip.generate(&mut buf[acc * 2..(acc + n) * 2], n as u32);
-        let pk = buf[acc * 2..(acc + n) * 2]
+        let next = driver.samples_until_next_tick(rate) as usize;
+        let chunk = next.min(total - acc).max(1);
+        driver.render(&mut chip, chunk as u32, rate);
+        chip.generate(&mut buf[acc * 2..(acc + chunk) * 2], chunk as u32);
+        let pk = buf[acc * 2..(acc + chunk) * 2]
             .iter()
             .map(|s| s.abs())
             .max()
             .unwrap_or(0) as i32;
-        peaks.push(pk);
-        acc += n;
+        peak_cur = peak_cur.max(pk);
+        acc += chunk;
+        if acc >= next_mark + 4410 {
+            peaks.push(peak_cur);
+            peak_cur = 0;
+            next_mark = acc;
+        }
+    }
+    if peak_cur > 0 || acc < total {
+        peaks.push(peak_cur);
     }
     wav_write(&args[3], &buf, rate);
 
@@ -95,9 +106,10 @@ fn main() {
         driver.loop_count(),
         driver.stopped()
     );
-    // Per-second peak profile (silence detection).
+    // Per-second peak profile (silence detection). Peaks are ~100 ms each.
+    const BLOCK: usize = 4410;
     let per_sec: Vec<i32> = peaks
-        .chunks(rate as usize / block)
+        .chunks(rate as usize / BLOCK)
         .map(|c| c.iter().copied().max().unwrap_or(0))
         .collect();
     println!("peak/sec: {per_sec:?}");

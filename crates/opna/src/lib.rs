@@ -719,9 +719,18 @@ impl Opna {
                 }
             }
             // resample the SSG by one output sample and mix it in (through
-            // the mixer's SSG gain)
+            // the mixer's SSG gain). Divergence from ymfm: SSG mixes at 1/10
+            // of ymfm's raw ratio. ymfm's MAME-derived amplitude table (max
+            // 16382, x2/3 after the 3-channel mix) renders SSG ~10x louder
+            // relative to FM than PC-98 game masters do: fitting the game's
+            // own renders (vgm_compare stems vs the MUSIC.ARC WAVs) gives
+            // SSG/FM = 0.20 for YUNO_36 "Search" (ymfm-native: 2.07) and 0.17
+            // for YUNO160 "Travel" (ymfm-native: 2.48), and libopna
+            // (98fmplayer) swaps in a "captured from YMF288" SSG volume table
+            // capped at 1020 — 1/10.7 of ymfm's post-mix max (10921). The
+            // /1000 (gain is percent) applies that 1/10 factor.
             let ssg = self.resampler.resample_one(&mut self.ssg);
-            let ssg = ssg * i32::from(self.ssg_gain) / 100;
+            let ssg = ssg * i32::from(self.ssg_gain) / 1000;
             let li = (samp * 2) as usize;
             let ri = li + 1;
             output[li] = clamp16(fm_l + ssg);
@@ -1120,6 +1129,27 @@ mod tests {
         opna.write(0, 0x00);
         opna.write(1, 0xab);
         assert_eq!(opna.ssg.regs[0x00], 0xab);
+    }
+
+    #[test]
+    fn ssg_mixes_at_one_tenth_of_ymfm_ratio() {
+        // The PC-98 game masters (and libopna's YMF288-captured volume table,
+        // max 1020 vs ymfm's 16382) put SSG ~10x quieter relative to FM than
+        // ymfm's raw table: generate() scales SSG by 1/10 on top of ssg_gain.
+        // One channel at max amplitude: index 31 -> 16382, x2/3 in the
+        // 3-channel mix = 10921, so the output must sit at ~1092, not 10921.
+        let mut opna = Opna::new();
+        opna.write(0, 0x07);
+        opna.write(1, 0x09); // ch0 tone+noise enable -> stable full-scale output
+        opna.write(0, 0x08);
+        opna.write(1, 0x0f); // ch0 amplitude 15, envelope off
+        let mut buf = [0i16; 4096];
+        opna.generate(&mut buf, 2048);
+        let peak = buf.iter().map(|&s| s.abs()).max().unwrap_or(0);
+        assert!(
+            (900..1300).contains(&peak),
+            "SSG peak {peak} outside the 1/10-mix band (expected ~1092)"
+        );
     }
 
     #[test]

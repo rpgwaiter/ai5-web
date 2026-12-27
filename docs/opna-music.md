@@ -248,3 +248,41 @@ the Windows WAV content.
 
 Note: `TODO.md` line 54 still says "37 unit tests" and "needs master-clock/
 sample-rate calibration" — both are now outdated (48 tests; calibration done).
+## 8. The SSG/FM balance: ymfm's table is ~10x hot for PC-98 masters
+
+**Symptom.** In the M86 player (and VGM playback), the SSG parts sit far too
+loud relative to the FM parts — on YU-NO "Search" (YUNO_36.M86) the SSG bass
+dominates the mix instead of supporting it.
+
+**Measurement.** `vgm_compare --stems` renders a rip through the chip with one
+gain group active at a time; fitting the game's own renders
+(`audio/music/YUNO_36.WAV`, from MUSIC.ARC — what the ai5 engine actually
+plays) as `alpha*FM_stem + beta*SSG_stem` over 20 ms block powers (FM and SSG
+are uncorrelated, so powers add; block powers are shift-invariant, so no
+sample alignment is needed) gave, before the fix:
+
+| track | our SSG/FM | reference-implied SSG/FM |
+|---|---|---|
+| YUNO_36 "Search" | 2.07 | 0.203 |
+| YUNO160 "Travel" | 2.48 | 0.165 |
+
+i.e. the game's audio mixes SSG ~10x quieter relative to FM than our
+ymfm-derived chip does. (After the fix, Search's fit needs the *same* gain for
+both components — beta/alpha = 0.98 — the reference is a uniform-gain version
+of our mix; the leftover ~2.3x absolute level is the game's hotter mastering,
+which the mixer's music gain covers.)
+
+**Root cause.** ymfm's SSG amplitude table (`S_AMPLITUDES`, max 16382, MAME-
+derived) is an order of magnitude hotter than what PC-98 game masters use.
+libopna (98fmplayer — the same player family the M86 driver comes from) ships
+a "captured from YMF288" SSG volume table capped at **1020** — 1/10.7 of
+ymfm's post-mix maximum (16382 * 2/3 = 10921) — its earlier commented-out
+table (max 10922) was exactly ymfm's scale, so the library deliberately moved
+to the quiet levels.
+
+**Fix.** Keep the ymfm-faithful `SsgEngine`/resampler, but scale the SSG
+contribution in `Opna::generate` by 1/10 (`ssg * ssg_gain / 1000`), documented
+at the site. Regression test: `ssg_mixes_at_one_tenth_of_ymfm_ratio` (a
+full-scale single SSG channel must peak at ~1092, not 10921). The VGM player
+and the M86 player share `generate`, so both get the corrected balance; the
+per-track SSG slider (`set_music_ssg_gain`) now scales the corrected level.

@@ -688,9 +688,22 @@ impl FmOperator {
     }
 
     /// `fm_operator::keyonoff` in ymfm_fm.ipp.
+    ///
+    /// Divergence: a normal key-off is applied here (key state cleared, release
+    /// started) instead of being deferred to the next engine-clock `prepare()`.
+    /// The M86 driver writes a note's key-off and the next note's key-on back to
+    /// back with no FM-engine clock between them; if the key-off is deferred,
+    /// `clock_keystate` never sees a 1->0->1 transition and the envelope never
+    /// re-attacks, so repeated notes collapse into silence (YUNO_18 FM2's
+    /// hi-hats played one note then went quiet). Applying the key-off immediately
+    /// makes the following key-on a detectable state change.
     pub fn keyonoff(&mut self, on: u32, keyon_type: u32) {
         let mask = 1u8 << keyon_type;
         self.keyon_live = (self.keyon_live & !mask) | (((on & 1) as u8) << keyon_type);
+        if keyon_type == KEYON_NORMAL && (on & 1) == 0 && self.keyon_live == 0 {
+            self.key_state = 0;
+            self.start_release();
+        }
     }
 
     /// `fm_operator::prepare` in ymfm_fm.ipp.

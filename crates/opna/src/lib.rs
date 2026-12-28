@@ -276,6 +276,11 @@ pub struct Opna {
     adpcm_a_gain: u8,
     adpcm_b_gain: u8,
     ssg_gain: u8,
+    /// Optional register-write trace for the pipeline debugger: each entry is
+    /// (native sample index at write time, effective address, data). Empty and
+    /// unused unless [`Opna::set_trace_writes`] is enabled.
+    write_log: Vec<(u64, u32, u8)>,
+    trace_writes: bool,
 }
 
 impl Opna {
@@ -301,6 +306,8 @@ impl Opna {
             adpcm_a_gain: 100,
             adpcm_b_gain: 100,
             ssg_gain: 100,
+            write_log: Vec::new(),
+            trace_writes: false,
         };
         opna.reset();
         opna.update_prescale(DEFAULT_PRESCALE);
@@ -355,6 +362,19 @@ impl Opna {
             );
         }
         out
+    }
+
+    /// Enable recording of every register write (effective address + data),
+    /// timestamped with the native-sample index at the moment it landed. Used
+    /// by the pipeline debugger to A/B key-on/key-off patterns against rips.
+    pub fn set_trace_writes(&mut self, on: bool) {
+        self.trace_writes = on;
+    }
+
+    /// Drain the recorded register-write log: `(native sample index, address,
+    /// data)`. Divide the first field by [`NATIVE_RATE`] for seconds.
+    pub fn take_write_log(&mut self) -> Vec<(u64, u32, u8)> {
+        std::mem::take(&mut self.write_log)
     }
 
     /// Load an OPNA drum/sample ROM image into the ADPCM sample memory.
@@ -537,6 +557,9 @@ impl Opna {
         if bitfield(self.address, 8, 1) != 0 {
             return;
         }
+        if self.trace_writes {
+            self.write_log.push((self.gen_nat, self.address, data));
+        }
         if self.address < 0x10 {
             // 00-0F: write to SSG
             self.ssg.write(self.address & 0x0f, data);
@@ -564,6 +587,9 @@ impl Opna {
         // ignore if not paired with upper address
         if bitfield(self.address, 8, 1) == 0 {
             return;
+        }
+        if self.trace_writes {
+            self.write_log.push((self.gen_nat, self.address, data));
         }
         if self.address < 0x110 {
             // 100-10F: write to ADPCM-B

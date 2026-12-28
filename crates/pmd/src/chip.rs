@@ -13,7 +13,7 @@
 
 use opna::Opna;
 
-use crate::samples::{encode, read_wav_pcm};
+use crate::samples::{encode, read_wav_pcm, resample};
 
 /// (kit name, ADPCM-A channel, start, end) — the chip's preset regions.
 const REGIONS: [(&str, u32, u32, u32); 6] = [
@@ -25,15 +25,35 @@ const REGIONS: [(&str, u32, u32, u32); 6] = [
     ("rim", 5, 0x1f80, 0x1fff),
 ];
 
+/// ADPCM-A playback rate (Hz) for percussion channel `ch`. The chip clocks
+/// ADPCM-A ch0-3 once every 3 FM-engine ticks and ch4-5 every 6
+/// (`clock_fm_and_adpcm` in opna); the FM engine runs at
+/// `NATIVE_RATE / fm_samples_per_output`, and M86 playback uses prescale 6
+/// (18 samples per output). The kit WAVs are 44.1 kHz and must be resampled
+/// to these rates before encoding, or the drums play back ~2.4x too slow and
+/// detuned.
+fn adpcm_a_playback_rate(ch: usize) -> f64 {
+    let fm_engine = opna::NATIVE_RATE as f64 / 18.0;
+    if ch < 4 {
+        fm_engine / 3.0
+    } else {
+        fm_engine / 6.0
+    }
+}
+
 /// Encode kit WAVs (keyed by name, raw file bytes) into the chip's sample
 /// memory at the preset percussion regions. Missing drums are left silent.
 pub fn load_kit(chip: &mut Opna, wavs: &[(&str, &[u8])]) -> Result<(), String> {
     let mem = chip.sample_memory_mut();
-    for (name, _ch, start, end) in REGIONS {
+    for (name, ch, start, end) in REGIONS {
         let Some((_, wav)) = wavs.iter().find(|(n, _)| *n == name) else {
             continue;
         };
-        let wave = read_wav_pcm(wav).ok_or_else(|| format!("{name}: not a PCM wav"))?;
+        let (wave, src_rate) = read_wav_pcm(wav).ok_or_else(|| format!("{name}: not a PCM wav"))?;
+        // The chip plays ADPCM-A at a fixed engine rate; resample the 44.1 kHz
+        // kit WAV to it so the drum reproduces its intended pitch instead of
+        // being stretched ~2.4x.
+        let wave = resample(&wave, src_rate as f64, adpcm_a_playback_rate(ch as usize));
         let codes = encode(&wave);
         let region = (end - start + 1) as usize;
         let n = codes.len().min(region);
@@ -51,11 +71,15 @@ pub fn load_kit(chip: &mut Opna, wavs: &[(&str, &[u8])]) -> Result<(), String> {
 pub fn kit_image(wavs: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     use opna::SAMPLE_MEM_SIZE;
     let mut mem = vec![0u8; SAMPLE_MEM_SIZE];
-    for (name, _ch, start, end) in REGIONS {
+    for (name, ch, start, end) in REGIONS {
         let Some((_, wav)) = wavs.iter().find(|(n, _)| *n == name) else {
             continue;
         };
-        let wave = read_wav_pcm(wav).ok_or_else(|| format!("{name}: not a PCM wav"))?;
+        let (wave, src_rate) = read_wav_pcm(wav).ok_or_else(|| format!("{name}: not a PCM wav"))?;
+        // The chip plays ADPCM-A at a fixed engine rate; resample the 44.1 kHz
+        // kit WAV to it so the drum reproduces its intended pitch instead of
+        // being stretched ~2.4x.
+        let wave = resample(&wave, src_rate as f64, adpcm_a_playback_rate(ch as usize));
         let codes = encode(&wave);
         let region = (end - start + 1) as usize;
         let n = codes.len().min(region);

@@ -83,8 +83,12 @@ wrap). At zero the stream resumes with the next event:
   bookkeeping, and the self-modifying loop constructs. It writes OPNA
   registers exactly as the game driver does (`Opna::write` port pairs), so
   playback is the driver's own register stream, not an event translation.
-- `samples` — Hoot kit WAV decode + delta encoding into the chip's sample
-  memory (baked once host-side into `kit.bin` via `examples/kit_encode`).
+- `samples` — Hoot kit WAV decode, resample from the WAV's 44.1 kHz to the
+  ADPCM-A engine playback rate (ch0-3 `NATIVE_RATE/54` ≈ 18.5 kHz, ch4-5
+  `NATIVE_RATE/108` ≈ 9.2 kHz — the chip clocks ADPCM-A off the FM envelope,
+  so a 44.1 kHz wave encoded verbatim plays ~2.4x slow and detuned), then
+  delta-encode into the chip's sample memory (baked once host-side into
+  `kit.bin` via `examples/kit_encode`).
 - `chip` — kit loading into the preset percussion regions.
 - Runtime is module-only: `yuno-web`'s mixer renders from the module through
   its own chip; VGM rips remain only for the calibration/comparison tooling.

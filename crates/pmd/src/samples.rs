@@ -36,8 +36,12 @@ pub fn encode(wave: &[i16]) -> Vec<u8> {
     let steps = |i: usize| ADPCM_STEPS[i] as i32;
     let inc = |i: usize| ADPCM_STEP_INC[i] as i32;
     let mut out = vec![0u8; (wave.len() + 1) / 2];
+    // Start from the decoder's key-on state (accumulator = 0, step_index = 0,
+    // `adpcm_a_channel::keyonoff` in ymfm_adpcm.cpp). The encoder must model
+    // the chip exactly: a warm-started step would emit codes the chip decodes
+    // against a different step trajectory, ramping every hit up late and soft.
     let mut acc: i32 = 0;
-    let mut step = 24usize;
+    let mut step = 0usize;
     for (i, &s) in wave.iter().enumerate() {
         // Target as a 12-bit accumulator value (same scale the decoder uses).
         let target = ((s as i32) >> 4).clamp(-2048, 2047);
@@ -69,8 +73,34 @@ pub fn encode(wave: &[i16]) -> Vec<u8> {
     out
 }
 
-/// Load a kit WAV (8-bit or 16-bit PCM, mono) into `i16` samples.
-pub fn read_wav_pcm(data: &[u8]) -> Option<Vec<i16>> {
+/// Linear-interpolation resample of an i16 waveform from `src_rate` Hz to
+/// `dst_rate` Hz. The Hoot kit WAVs are 44.1 kHz, but the chip plays ADPCM-A
+/// at a fixed engine rate (see `chip::adpcm_a_playback_rate`); encoding the
+/// WAV at its file rate and letting the chip stretch it would play every drum
+/// ~2.4x too slow and detuned. Resampling first makes playback reproduce the
+/// source waveform's intended pitch and timing.
+pub fn resample(wave: &[i16], src_rate: f64, dst_rate: f64) -> Vec<i16> {
+    if wave.is_empty() || src_rate <= 0.0 || dst_rate <= 0.0 {
+        return Vec::new();
+    }
+    // source samples per output sample
+    let ratio = src_rate / dst_rate;
+    let out_len = (wave.len() as f64 / ratio).round() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos as usize;
+        let frac = (pos - idx as f64) as f32;
+        let a = wave[idx.min(wave.len() - 1)];
+        let b = wave[(idx + 1).min(wave.len() - 1)];
+        out.push((a as f32 + (b as f32 - a as f32) * frac) as i16);
+    }
+    out
+}
+
+/// Load a kit WAV (8-bit or 16-bit PCM, mono) into `i16` samples. Returns the
+/// samples plus the WAV's sample rate (the resampler needs it).
+pub fn read_wav_pcm(data: &[u8]) -> Option<(Vec<i16>, u32)> {
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return None;
     }
@@ -115,7 +145,7 @@ pub fn read_wav_pcm(data: &[u8]) -> Option<Vec<i16>> {
             n = 0;
         }
     }
-    Some(out)
+    Some((out, rate))
 }
 
 #[cfg(test)]
@@ -130,10 +160,11 @@ mod tests {
         let codes = encode(&wave);
         assert_eq!(codes.len(), 256);
         // Decode the codes back and correlate against the source: a greedy
-        // delta encoder must track the waveform, not flatten it.
+        // delta encoder must track the waveform, not flatten it. Decode from
+        // the chip's key-on state (step_index = 0), not a warm start.
         use opna::adpcm::{ADPCM_STEPS, ADPCM_STEP_INC};
         let mut acc: i32 = 0;
-        let mut step = 24usize;
+        let mut step = 0usize;
         let mut decoded = Vec::with_capacity(512);
         for &b in &codes {
             for nib in [b >> 4, b & 0x0f] {
@@ -166,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn resample_decimates_and_interpolates() {
+        // Integer 4:1 decimation of a ramp picks every 4th sample.
+        let wave: Vec<i16> = (0..20).map(|i| (i * 100) as i16).collect();
+        assert_eq!(resample(&wave, 4.0, 1.0), vec![0, 400, 800, 1200, 1600]);
+        // A 3:2 ratio interpolates between neighbours (midpoint 1500).
+        let w2: Vec<i16> = vec![0, 1000, 2000, 3000];
+        let out2 = resample(&w2, 3.0, 2.0);
+        assert_eq!(out2.len(), 3);
+        assert_eq!(out2[1], 1500);
+        // Empty / degenerate rates stay safe.
+        assert!(resample(&[], 44100.0, 18489.0).is_empty());
+    }
+
+    #[test]
     fn reads_kit_wavs_from_game_dir() {
         let dir = match std::env::var("PMD_GAME_DIR") {
             Ok(d) => d,
@@ -178,8 +223,9 @@ mod tests {
         for name in KIT {
             let path = format!("{}/2608_{}.wav", sub, name);
             let data = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let wave = read_wav_pcm(&data).unwrap_or_else(|| panic!("parse {path}"));
+            let (wave, rate) = read_wav_pcm(&data).unwrap_or_else(|| panic!("parse {path}"));
             assert!(wave.len() > 100, "{name} too short");
+            assert!(rate > 0, "{name} has no sample rate");
             if std::env::var("PMD_DEBUG").is_ok() {
                 eprintln!("{name}: len {} head {:?}", wave.len(), &wave[..wave.len().min(8)]);
             }

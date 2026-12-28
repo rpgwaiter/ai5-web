@@ -339,6 +339,24 @@ impl Opna {
         &mut self.sample_memory
     }
 
+    /// Diagnostic (M86 debugging): per-operator FM state for one channel —
+    /// (env_attenuation, env_state, key_state, keyon_live) in the channel's
+    /// operator order. Not part of the emulated surface; temporary helper.
+    pub fn fm_channel_debug(&self, ch: usize) -> [(u16, u32, u8, u8); 4] {
+        let mut out = [(0u16, 0u32, 0u8, 0u8); 4];
+        for i in 0..4 {
+            let opnum = fm::OPNA_OPERATOR_MAP[ch][i] as usize;
+            let op = &self.fm.operators[opnum];
+            out[i] = (
+                op.env_attenuation,
+                op.env_state,
+                op.key_state,
+                op.keyon_live,
+            );
+        }
+        out
+    }
+
     /// Load an OPNA drum/sample ROM image into the ADPCM sample memory.
     ///
     /// Follows how the open-source PC-98 players do it (libopna / 98fmplayer

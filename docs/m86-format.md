@@ -133,6 +133,22 @@ down against the rips:
   past the first cycle. The melody/bass rule above is confirmed; the
   accompaniment is a known, documented limitation.
 
+### `0x7c` HLFO operands (reference divergence)
+
+The 98fmplayer reference's `fmp_cmd7c_lfo_pan_fm` HLFO-parameters branch
+(`val1 & 0x01`, `val3 & 0x80 == 0`) loads a **fourth** operand
+(`hlfo_apms`). The hardware rip shows the real driver does not: YUNO_22B
+("Kanna", rip `25 Kanna.vgm`) FM1 carries `7c 07 72 06`, and the rip then
+plays a rest-24 followed by key-on note 61 (~0.83 s) — i.e. the command
+consumed only `val1 val2 val3`. Loading the fourth operand swallows the rest
+marker (`61 18`) and desyncs the stream: FM1 then plays note 24 (len 61) and
+every later note shifts, which is exactly the "wrong notes on FM1" artifact.
+The rip also shows no `0xB4` write after the preceding `7c c0` PAN, ruling
+out the alternative reading that `0x07` took the PAN branch. The port drops
+the `hlfo_apms` load (the field stays 0; `fmp_part_hlfo`'s `|= hlfo_apms`
+becomes a no-op). After the fix, YUNO_22B FM1 matches the rip key-for-key
+(`10895 9359 10895 10975 9294 9173 ...`, all intervals identical).
+
 ## Provenance and licensing
 
 Format facts were derived empirically from the YU-NO module set (Hoot archive,

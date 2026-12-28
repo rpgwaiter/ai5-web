@@ -2082,10 +2082,15 @@ impl Driver {
                     }
                 }
             } else {
-                // HLFO parameters
+                // HLFO parameters. Divergence from the reference: it also
+                // loads a fourth operand (hlfo_apms) here, but the hardware
+                // rip shows the real driver consumes only val1/val2/val3 in
+                // this branch — YUNO_22B FM1's `7c 07 72 06` is followed by
+                // a rest-24 + note-61 that the rip plays; loading a fourth
+                // operand swallows the rest marker and desyncs the stream
+                // (FM1 then plays note 24 instead of 61).
                 self.parts[pi].fm.hlfo_delay = val2;
                 self.parts[pi].fm.hlfo_freq = val3 | 0x08;
-                self.parts[pi].fm.hlfo_apms = self.cmdload(pi, false);
             }
         } else if val1 & 0x02 != 0 {
             // W (volume) LFO settings

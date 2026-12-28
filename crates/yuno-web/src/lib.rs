@@ -1094,6 +1094,11 @@ pub struct M86PlayerWasm {
     ssg_gain: u8,
     adpcm_a_gain: u8,
     adpcm_b_gain: u8,
+    // Overall music trim (multiplier, 1.0 = unity), applied to the mixed
+    // output in `generate`. The game's mixer scales music by the per-track
+    // loudness calibration (`music_gain`); the tool applies the same so it
+    // shows the level the game actually plays rather than raw chip scale.
+    music_gain: f32,
 }
 
 #[wasm_bindgen]
@@ -1109,6 +1114,7 @@ impl M86PlayerWasm {
             ssg_gain: 100,
             adpcm_a_gain: 100,
             adpcm_b_gain: 100,
+            music_gain: 1.0,
         }
     }
 
@@ -1161,6 +1167,13 @@ impl M86PlayerWasm {
         self.chip.set_adpcm_b_gain(pct);
     }
 
+    /// Overall music trim (multiplier, 1.0 = unity), applied to the mixed
+    /// output. Mirrors the game mixer's per-track `music_gain` so the tool
+    /// plays at the level the game does.
+    pub fn set_music_gain(&mut self, gain: f32) {
+        self.music_gain = gain.clamp(0.0, 8.0);
+    }
+
     /// Render `frames` stereo frames (interleaved i16 L/R) at the chip's
     /// 44 100 Hz output rate, advancing the driver and the chip in lockstep.
     /// With nothing loaded, returns silence.
@@ -1175,6 +1188,14 @@ impl M86PlayerWasm {
                 driver.render(&mut self.chip, chunk as u32, RATE);
                 self.chip.generate(&mut buf[done * 2..(done + chunk) * 2], chunk as u32);
                 done += chunk;
+            }
+        }
+        // Apply the overall music trim (the game's per-track loudness
+        // calibration) so the tool plays at the level the game does.
+        let g = self.music_gain;
+        if g != 1.0 {
+            for s in buf.iter_mut() {
+                *s = ((*s as f32) * g).clamp(-32768.0, 32767.0) as i16;
             }
         }
         buf

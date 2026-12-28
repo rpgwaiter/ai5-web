@@ -58,6 +58,9 @@ fn main() {
     let mut map_path = PathBuf::from("frontend/vgm-map.json");
     let mut out_path = PathBuf::from("frontend/vgm-gains.json");
     let mut seconds = 60u32;
+    // The real drum kit, loaded into the chip before each render so the
+    // calibration measures the same percussion level the module playback uses.
+    let mut kit_path = PathBuf::from("Games/YUNO-pc98/hoot/kit.bin");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -73,10 +76,21 @@ fn main() {
                 i += 1;
                 seconds = args[i].parse().unwrap_or(60);
             }
+            "--kit" => {
+                i += 1;
+                kit_path = PathBuf::from(&args[i]);
+            }
             _ => {}
         }
         i += 1;
     }
+    let kit = std::fs::read(&kit_path).unwrap_or_else(|e| {
+        panic!(
+            "read drum kit {}: {e} — calibration must use the real kit.bin, \
+             not the synthetic stand-in, or the gains come out too low",
+            kit_path.display()
+        )
+    });
 
     let map_txt = std::fs::read_to_string(&map_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", map_path.display()));
@@ -96,7 +110,7 @@ fn main() {
             continue;
         };
         let frames = seconds * 44_100;
-        let ours = render_rms(&data, frames);
+        let ours = render_rms(&data, frames, Some(&kit));
         let ref_rms = rms(&ref_pcm[..ref_pcm.len().min(frames as usize)]);
         let gain = if ours > 1e-6 { (ref_rms / ours).clamp(0.5, 4.0) } else { 1.0 };
         out.insert(name.clone(), (gain * 10.0).round() / 10.0);
@@ -121,12 +135,22 @@ fn main() {
     println!("wrote {} ({} tracks)", out_path.display(), out.len());
 }
 
-/// Render `frames` of the rip and return the RMS in 0..=1 scale.
-fn render_rms(data: &[u8], frames: u32) -> f32 {
+/// Render `frames` of the rip and return the RMS in 0..=1 scale. When `kit`
+/// is provided it is loaded into the chip's ADPCM-A sample memory before
+/// rendering, replacing the synthetic stand-in kit that `Opna::reset` installs.
+/// This matters: the stand-in renders percussion ~3x louder than the real
+/// kit.bin samples, so calibrating against it under-states the gain the real
+/// module playback (which always loads kit.bin) needs.
+fn render_rms(data: &[u8], frames: u32, kit: Option<&[u8]>) -> f32 {
     let Ok(p) = VgmPlayer::new(data.to_vec()) else {
         return 0.0;
     };
     let mut p = p;
+    if let Some(k) = kit {
+        let mem = p.chip_mut().sample_memory_mut();
+        let n = k.len().min(mem.len());
+        mem[..n].copy_from_slice(&k[..n]);
+    }
     let mut buf = vec![0i16; frames as usize * 2];
     let mut got = 0u32;
     while got < frames {
@@ -174,18 +198,14 @@ fn read_wav(path: &std::path::Path) -> Option<(Vec<i16>, u32)> {
         return None;
     }
     let data = data?;
-    let mut pcm = Vec::with_capacity(data.len() / 4);
-    let mut acc = 0i32;
-    let mut n = 0;
-    for chunk in data.chunks_exact(2 * channels as usize) {
+    let frame = 2 * channels as usize;
+    let mut pcm = Vec::with_capacity(data.len() / frame);
+    for chunk in data.chunks_exact(frame) {
+        let mut acc = 0i32;
         for i in 0..channels as usize {
             acc += i16::from_le_bytes(chunk[i * 2..i * 2 + 2].try_into().ok()?) as i32;
         }
-        n += 1;
-        if n % channels as usize == 0 {
-            pcm.push((acc / channels as i32) as i16);
-            acc = 0;
-        }
+        pcm.push((acc / channels as i32) as i16);
     }
     Some((pcm, 0))
 }

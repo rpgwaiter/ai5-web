@@ -1573,8 +1573,12 @@ impl Driver {
                 true
             }
             0x6e => {
-                // poke: raw OPNA register write
-                let mut port = self.cmdload16(pi, false);
+                // poke: raw OPNA register write. The reference loads the port
+                // with a single `fmp_part_cmdload` into a `uint16_t` — one
+                // byte, not two. Reading two desyncs the stream: the data byte
+                // lands in the port high half, the next command byte is eaten
+                // as data, and the following byte parses as a bogus note.
+                let mut port = self.cmdload(pi, false) as u16;
                 let data = self.cmdload(pi, false);
                 if self.parts[pi].keyon_out & 0x04 != 0 {
                     port |= 0x100;
@@ -2657,6 +2661,42 @@ mod tests {
             pos += blk as usize;
         }
         assert!(peak > 0, "synth note produced silence");
+    }
+
+    /// The `0x6e` "poke" command loads a one-byte register port followed by a
+    /// one-byte data value (`fmp_cmd6e_poke` reads two `fmp_part_cmdload`s).
+    /// Reading the port as a 16-bit word desyncs the stream: the data byte is
+    /// swallowed into the port and the *following command byte* parses as a
+    /// bogus note. That was the YUNO_13 FM1 "repeated wrong note" bug — the
+    /// poke's port byte (e.g. `0x48` = note 72) kept surfacing as a note.
+    #[test]
+    fn poke_consumes_one_byte_port() {
+        let mut data = synth_module();
+        // FM1 stream @0x60: tone 0, poke reg 0x40 <- 0x00, then note C len 0x40.
+        data[0x60] = 0x71; // tone command
+        data[0x61] = 0x00; // tone 0
+        data[0x62] = 0x6e; // poke
+        data[0x63] = 0x40; // port (one byte)
+        data[0x64] = 0x00; // data
+        data[0x65] = 0x0c; // note: C
+        data[0x66] = 0x40; // length
+        data[0x67] = 0x74; // end -> loop_ptr
+        data[0x16..0x18].copy_from_slice(&0x65u16.to_le_bytes()); // loop -> note
+        let mut d = Driver::load(&data).unwrap();
+        let mut chip = Opna::new();
+        let rate = 44100u32;
+        let blk = rate / 4;
+        let mut buf = [0i16; 44100 * 2];
+        for i in 0..4 {
+            d.render(&mut chip, blk, rate);
+            chip.generate(&mut buf[i as usize * blk as usize * 2..(i as usize + 1) * blk as usize * 2], blk);
+        }
+        // Note C (12): fm_freq(12) = FM_FREQTAB[0] + 1<<11 = 0x26a + 0x800.
+        // A two-byte port read would desync here and key on note 64 instead
+        // (fm_freq = 0x2b0b), because the data byte 0x00 and the command byte
+        // 0x0c get mis-consumed.
+        let freq = d.keyon_trace.first().map(|e| e.2);
+        assert_eq!(freq, Some(0xa6a), "poke desynced the stream");
     }
 
     /// Real-module smoke test (game data is git-ignored; env-gated).

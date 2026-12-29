@@ -52,7 +52,9 @@ wrap). At zero the stream resumes with the next event:
   tables differ). Implemented: `0x62` tempo, `0x63` volume/mix, `0x64/0x65`
   self-modifying counted-repeat loops, `0x66/0x7a` tie, `0x67` gate, `0x68`
   pitch bend, `0x69/0x6a/0x6b/0x73` volume up/down/relative, `0x6c` key-on
-  delay, `0x6d` detune, `0x6e` poke (raw register write), `0x6f/0x7d` sync,
+  delay, `0x6d` detune, `0x6e` poke (raw register write; the port is a **single** byte followed by a
+  data byte — reading it as a 16-bit word desyncs the stream and was the
+  YUNO_13 FM1 "repeated wrong note" bug), `0x6f/0x7d` sync,
   `0x70` wait, `0x71` tone (FM patch from the tone table / SSG env reset),
   `0x72` default length, `0x74` loop-point jump or part end, `0x75` LFO
   on/off + FM3 EON/EOFF, `0x76/0x77/0x78` LFO P/Q/R parameters, `0x79` LFO-A

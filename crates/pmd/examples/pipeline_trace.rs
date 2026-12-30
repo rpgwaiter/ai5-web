@@ -19,6 +19,18 @@
 //! seconds). Two writes sharing a timestamp landed in the same render chunk,
 //! i.e. with no FM-engine clock between them — the signature of a key-off and
 //! key-on that the engine never sees as a transition.
+//!
+//! CAVEAT — operator-state lag: the module trace renders each chunk in
+//! generate→render order, so the op-state view samples the chip *after* the
+//! driver has issued this chunk's writes, but those writes only reach the chip
+//! at the *next* chunk's generate. The traced envelope/key state therefore
+//! lags the write log by ~one chunk (one Timer B tick) and can read "held, no
+//! re-attack" for a part that is in fact re-triggering (YUNO_10 FM3 looked
+//! broken here but its audio matched the rip exactly). Use the op-state view
+//! only to see *which* writes landed together; for envelope-timing questions
+//! ("did this note re-attack / release?") render per-channel audio stems
+//! instead — `fmch_wav` (module) / `vgmch_wav` (rip), which use the
+//! production render→generate order and ground-truth the audio.
 
 use std::io::Write;
 
@@ -203,8 +215,13 @@ fn run_m86(
     while acc < total {
         let next = driver.samples_until_next_tick(rate) as usize;
         let chunk = next.min(total - acc).max(1);
-        driver.render(&mut chip, chunk as u32, rate);
+        // Render the chunk *first*, then advance the driver: a Timer B tick
+        // that fires at the end of this chunk must affect the next chunk
+        // (hardware ISR writes take effect immediately). Render-first also
+        // stamps write-log entries at their true native-sample position —
+        // render-first stamps them one chunk (one tick period) stale.
         chip.generate(&mut buf[acc * 2..(acc + chunk) * 2], chunk as u32);
+        driver.render(&mut chip, chunk as u32, rate);
         let pk = buf[acc * 2..(acc + chunk) * 2]
             .iter()
             .map(|s| s.abs())

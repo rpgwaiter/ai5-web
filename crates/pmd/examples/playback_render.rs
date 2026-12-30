@@ -18,10 +18,10 @@ fn wav_write(path: &str, samples: &[i16], rate: u32) {
     f.write_all(b"WAVEfmt ").unwrap();
     f.write_all(&16u32.to_le_bytes()).unwrap();
     f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
-    f.write_all(&1u16.to_le_bytes()).unwrap(); // stereo
+    f.write_all(&2u16.to_le_bytes()).unwrap(); // stereo
     f.write_all(&rate.to_le_bytes()).unwrap();
     f.write_all(&(rate * 4).to_le_bytes()).unwrap();
-    f.write_all(&2u16.to_le_bytes()).unwrap();
+    f.write_all(&4u16.to_le_bytes()).unwrap(); // block align: 2ch * 2 bytes
     f.write_all(&16u16.to_le_bytes()).unwrap();
     f.write_all(b"data").unwrap();
     f.write_all(&data_len.to_le_bytes()).unwrap();

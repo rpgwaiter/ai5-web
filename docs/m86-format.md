@@ -120,6 +120,33 @@ have to be modelled or the parse desyncs immediately). Results:
 `examples/strace` dumps a part's raw stream reads (time, pc, byte) for this
 kind of comparison.
 
+### Rhythm part (ADPCM-A) timing
+
+The rhythm part's drum spacing is pinned by `len_cnt` in `fmp_part_cmd_rhythm`
+(`if (--rhythm->len_cnt) return;` — **decrement before the check**). Checking
+first and decrementing after runs one extra tick per drum and drags the whole
+rhythm part off beat. After the fix the drum writes match the rips:
+
+- `YUNO_07B` (rip "07 Ayumi.vgm"): drum masks identical hit-for-hit, spacing
+  within ±0.0008 s (module 0.1454 s vs rip 0.1443–0.1461 s per hit).
+- `YUNO_11` (rip "11 Movement.vgm"): masks identical, spacing within ±0.001 s.
+- `YUNO_12`: the rip covers only the 20 s intro, which has no drums; the drum
+  section starts at ~31.6 s (len-5 notes, 0.1229 s spacing ≈ 5 ticks). No rip
+  coverage — verified internally consistent instead. Regression test:
+  `driver::tests::rhythm_len_counts_down_before_next_hit`.
+
+Two residual write-log differences vs the rips are **inaudible**:
+
+- The rips write drum key-ons with bit 6 set (`0x42`/`0x48`/`0x41`); the driver
+  writes `cmd & 0x3f` (C: `fmp_part_cmd_rhythm` masks with `rhythm->mask`,
+  initialised to `0x3f`). YM2608 ignores bit 6 of port 0x10 — only bits 0–5
+  key on, bit 7 is the dump/key-off bit (`adpcm_a_engine::write` in
+  ymfm_adpcm.cpp) — so both forms are behaviourally identical.
+- Rest drum commands (`0x00` bytes) make the driver write `0x10 = 0x00`
+  every ~79–96 ticks during drum-less sections; the rips never log these.
+  A write with no key-on bits set is a no-op (no channel keyed on or off), so
+  writing or not writing is indistinguishable.
+
 ### Tie behaviour (the subtle part)
 
 A `0x66` (tie) before a note makes that note *continue* the previous voice
@@ -139,6 +166,39 @@ down against the rips:
   past the first cycle. The melody/bass rule above is confirmed; the
   accompaniment is a known, documented limitation.
 
+**The re-key rule is not derivable from module data.** The hardware rips show a
+handful of tied notes that *are* re-keyed (fresh attack) where the rule above
+says legato, and reverse-engineering PLAY6 plus cross-referencing every tied
+event against the rips could not find a rule that separates them. Concrete
+cases, all "first tied note after a fresh key-on, pitch changed":
+
+- YUNO_13 FM1 note 20 (t=6.88s, len 48, tone 0): hardware **re-keys**; note 18
+  later in the same track is structurally identical (len 48, first-after-fresh,
+  pitch changed) but stays **legato** — the only difference is tone (0 vs 1).
+- YUNO152B FM2-FM5 (t=5.86s, len 192, tone 3): hardware **re-keys**; the
+  same parts' len-128 tone-3 tied note (t=18.9s, no pitch change) stays
+  **legato**.
+
+Every module-visible attribute was measured and ruled out as the separator:
+operator envelope state/attenuation at the decision point, tone index and tone
+parameters (DT/MUL, TL, KS, AR, DR, SL/RR incl. sustain level), tied-note
+length, preceding-note length, voice age in ticks, pitch-change, position in
+the tie chain, keyon_delay, and the raw stream bytes (note 20 vs note 18 are
+byte-identical apart from the note number). Note 20's envelope is
+`33:DEC 41:ATK 0:DEC 15:DEC`, shared by 61 other tone-0 events that all stay
+legato. The real driver's re-key decision therefore depends on internal
+runtime state (most likely a software envelope model the driver keeps per
+voice) that is not observable from the module. PLAY6's own disassembly is
+inconsistent with the rips here too: its `data_version >= 6` FM key-on path
+never writes 0x28 at all, and its `< 6 / == 0xa` path re-keys *every* tied
+note — neither reproduces the rips' selective re-keying.
+
+Decision: keep the "tied continuation never re-keys" rule. It matches the
+rips on 310/311 YUNO_13 key-ons and all previously validated regression cases
+(YUNO_01 248/248, YUNO152B FM1 459/459). The residual re-keys (YUNO_13 note
+20, YUNO152B FM2-FM5 len-192) are single-note attack transients; any heuristic
+that catches them also re-keys verified-legato notes, so none was added.
+
 ### `0x7c` HLFO operands (reference divergence)
 
 The 98fmplayer reference's `fmp_cmd7c_lfo_pan_fm` HLFO-parameters branch
@@ -154,6 +214,23 @@ out the alternative reading that `0x07` took the PAN branch. The port drops
 the `hlfo_apms` load (the field stays 0; `fmp_part_hlfo`'s `|= hlfo_apms`
 becomes a no-op). After the fix, YUNO_22B FM1 matches the rip key-for-key
 (`10895 9359 10895 10975 9294 9173 ...`, all intervals identical).
+
+### Pitch-bend (`0x68`) gate order (reference quirk)
+
+`fmp_part_pit` gates the glide with `if (--part->pit.delay) return;` —
+**decrement the delay first, then test** — and the same for `speed_cnt`
+(`if (--part->pit.speed_cnt) return;`). With `delay=1` the counter wraps to 0
+and falls through, so a `speed=1` bend steps **once per Timer B tick**; with
+`speed=1` and `delay>1` the first step lands `delay` ticks after the command.
+An earlier port checked-then-decremented (`if (delay != 0) { delay -= 1;
+return; }`), which made `delay=1` step only every *second* tick and halved the
+glide's write rate. YUNO_13 ("14 Activation") FM1 glissando pins this down:
+`68 0c 0e 01 ce` (note 12, delay 14, speed 1, rate 0xce = −50) ramps the fnum
+down 50 per tick; the rip writes reg 0x0a0 every ~17.9 ms
+(`a1 6f 3d 0b d9 a7 75 43 11 df 8f`), and the port now reproduces that sequence
+exactly. Note this gate order differs from `lfo_calc`, whose delay/speed gates
+are the Search-rip-verified check-then-decrement form (with `speed_cnt` reloaded
+to `speed-1`); the two were pinned independently and must not be "unified".
 
 ## Provenance and licensing
 

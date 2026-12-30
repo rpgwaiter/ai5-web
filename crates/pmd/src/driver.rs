@@ -346,7 +346,9 @@ pub struct Driver {
     pub trace_stream: bool,
     /// Debug event trace: (fm_time, part, kind, a, b). Kinds: 2 = note event
     /// (a = note, b = length), 3 = rest (b = length), 4 = 0x74 loop jump
-    /// (a/b = loop pointer lo/hi), 5 = part stopped. Gated by
+    /// (a/b = loop pointer lo/hi), 5 = part stopped, 6 = tie decision (a =
+    /// flags: bit0 tied, bit1 pitch changed, bit2 slur; b = note), 7 = tone
+    /// of the preceding kind-6 record (a = tone). Gated by
     /// [`Driver::trace_events`].
     pub event_trace: Vec<(f64, u8, u8, u8, u8)>,
     pub trace_events: bool,
@@ -1313,13 +1315,18 @@ impl Driver {
 
     /// `fmp_part_pit`.
     fn pit(&mut self, pi: usize) {
+        // C: `if (--part->pit.delay) return;` — decrement FIRST, then test.
+        // With delay=1 this falls through every tick (0 -> step -> reload 1),
+        // so a speed=1 bend steps once per tick. The check-then-decrement form
+        // instead made delay=1 step only every second tick (the rip's FM1
+        // glissando in YUNO_13 runs at one step per tick, ours lagged 2x).
+        self.parts[pi].pit.delay = self.parts[pi].pit.delay.wrapping_sub(1);
         if self.parts[pi].pit.delay != 0 {
-            self.parts[pi].pit.delay = self.parts[pi].pit.delay.wrapping_sub(1);
             return;
         }
         self.parts[pi].pit.delay = 1;
+        self.parts[pi].pit.speed_cnt = self.parts[pi].pit.speed_cnt.wrapping_sub(1);
         if self.parts[pi].pit.speed_cnt != 0 {
-            self.parts[pi].pit.speed_cnt = self.parts[pi].pit.speed_cnt.wrapping_sub(1);
             return;
         }
         self.parts[pi].pit.speed_cnt = self.parts[pi].pit.speed;
@@ -1923,8 +1930,13 @@ impl Driver {
     /// gets the rip's gentle block1/block2 vibrato. Reading rate as a 16-bit
     /// value instead (0x0312 = 786) drove the LFO ~14x too wide, and the
     /// octave fix then ratcheted FM1 two octaves up on sustained notes.
-    /// Enabling still happens through command 0x75; these commands only store
-    /// the parameters.
+    /// Unlike an earlier port that only stored the parameters and relied on
+    /// command 0x75 to enable the LFO, this matches the reference: C's
+    /// `fmp_cmd76_lfo_p` sets `part->lfo_f.p = true` and the shared
+    /// `fmp_cmd_lfo` reloads the counters via `fmp_part_init_lfo_pqr`.
+    /// YUNO_13's FM1-6 configure the pitch LFO with `76` alone (no preceding
+    /// `75`), so without the enable here the vibrato never started until a
+    /// later `75 e0` happened to set `lfo_f.p` via bit 5.
     fn cmd_lfo_param(&mut self, pi: usize, cmd: u8) -> bool {
         let idx = match cmd {
             0x76 => 0,
@@ -1934,13 +1946,17 @@ impl Driver {
         let delay = self.cmdload(pi, false);
         let speed = self.cmdload(pi, false);
         let rate_b = self.cmdload(pi, false);
-        let rate = if rate_b & 0x80 != 0 {
+        let mut rate = if rate_b & 0x80 != 0 {
             (rate_b as u16) | 0xff00
         } else {
             rate_b as u16
         };
         let depth = self.cmdload(pi, false);
         let waveform = self.cmdload(pi, false);
+        if waveform == 6 {
+            // `fmp_cmd_lfo`: RANDOM scales rate into the low-byte*depth range.
+            rate = (rate & 0xff) * depth as u16;
+        }
         self.parts[pi].lfo[idx] = FmpLfo {
             delay,
             speed,
@@ -1950,6 +1966,17 @@ impl Driver {
             waveform,
             ..FmpLfo::default()
         };
+        // `fmp_cmd76_lfo_p`/`fmp_cmd77_lfo_q`/`fmp_cmd78_lfo_r` enable the
+        // LFO directly; `fmp_cmd_lfo` then marks a pending fnum reset for the
+        // next key-on (`lfo_f.lfo`, consumed in `keyon`) and reloads the
+        // counters.
+        match idx {
+            0 => self.parts[pi].lfo_f.p = true,
+            1 => self.parts[pi].lfo_f.q = true,
+            _ => self.parts[pi].lfo_f.r = true,
+        }
+        self.parts[pi].lfo_f.lfo = true;
+        self.init_lfo_pqr(pi);
         true
     }
 
@@ -2270,7 +2297,27 @@ impl Driver {
         // is one key-on with mid-voice fnum updates (6+6+12 = 24 ticks),
         // not three key-ons. The frequency still updates via lfo_sync.
         let tied = self.parts[pi].status.tie_cont;
-        if !tied || note != self.parts[pi].prev_note {
+        let pitch_changed = note != self.parts[pi].prev_note;
+        if self.trace_events {
+            // Kind 6: tie decision for this note. a = flags: bit0 tied
+            // (tie_cont), bit1 pitch changed vs prev_note, bit2 slur.
+            // b = note. Kind 7 immediately follows with a = tone.
+            let mut flags = 0u8;
+            if tied {
+                flags |= 1;
+            }
+            if pitch_changed {
+                flags |= 2;
+            }
+            if self.parts[pi].status.slur {
+                flags |= 4;
+            }
+            self.event_trace
+                .push((self.fm_time, pi as u8, 6, flags, note));
+            self.event_trace
+                .push((self.fm_time, pi as u8, 7, self.parts[pi].tone, 0));
+        }
+        if !tied || pitch_changed {
             self.parts[pi].status.lfo_sync = true;
             self.parts[pi].status.tie_cont = false;
             if self.parts[pi].status.slur {
@@ -2295,8 +2342,12 @@ impl Driver {
             return;
         }
         if self.rhythm.sync == 1 {
+            // C: `if (--rhythm->len_cnt) return;` — decrement first, then
+            // check (fmp_part_cmd_rhythm). Checking first and decrementing
+            // after runs one extra tick per drum, dragging the whole rhythm
+            // part (a len-6 note became 7 ticks: 0.1696s vs the rip's 0.145s).
+            self.rhythm.len_cnt = self.rhythm.len_cnt.wrapping_sub(1);
             if self.rhythm.len_cnt != 0 {
-                self.rhythm.len_cnt = self.rhythm.len_cnt.wrapping_sub(1);
                 return;
             }
         }
@@ -2567,6 +2618,40 @@ mod tests {
     }
 
     #[test]
+    fn pitch_bend_speed_one_steps_every_tick() {
+        // YUNO_13 "14 Activation" FM1 glissando: `68 note delay=0x0e speed=1
+        // rate=0xce` ramps the fnum down by 50 once per Timer B tick (the rip
+        // writes 0xa0 every ~17.9 ms). C's `fmp_part_pit` decrements the delay
+        // FIRST (`if (--pit.delay) return;`), so delay=1 falls through every
+        // tick. The check-then-decrement port made delay=1 step only every
+        // second tick, halving the ramp's write count.
+        let mut d = Driver::load(&synth_module()).unwrap();
+        d.parts[0].pit = Pit {
+            target_note: 0x0c,
+            target_freq: d.fm_freq(0x0c),
+            delay: 1,
+            speed: 1,
+            speed_cnt: 1,
+            rate: 0xce, // -50
+        };
+        d.parts[0].actual_freq = 0x14a1;
+        d.parts[0].status.pitchbend = true;
+        let mut steps = Vec::new();
+        for _ in 0..6 {
+            let before = d.parts[0].actual_freq;
+            d.pit(0);
+            if d.parts[0].actual_freq != before {
+                steps.push(d.parts[0].actual_freq);
+            }
+        }
+        // delay=1, speed=1: a step on every one of the 6 ticks.
+        assert_eq!(steps.len(), 6, "speed=1 bend must step every tick");
+        // Each step is exactly -50 (0xce sign-extended) until the target.
+        assert_eq!(steps[0], 0x14a1u16.wrapping_sub(50));
+        assert_eq!(steps[1], 0x14a1u16.wrapping_sub(100));
+    }
+
+    #[test]
     fn part_fm_lfo_write_lands_in_step_tick() {
         // Full-path check of the Search FM1 vibrato: the stepped fnum must
         // be written in the SAME tick as the step (part_lfo runs before the
@@ -2600,6 +2685,69 @@ mod tests {
             d.part_fm(0, &mut chip);
             assert_eq!(d.freq_trace.last().map(|e| e.2), Some(want));
         }
+    }
+
+    #[test]
+    fn bare_lfo_param_command_starts_vibrato() {
+        // YUNO_13/YUNO_06-style stream: FM1 configures the pitch LFO with a
+        // bare `76` (no preceding `75`). The old port only stored the
+        // parameters, so `lfo_f.p` stayed false and the LFO never stepped —
+        // the hardware rip shows per-tick fnum writes for such parts (e.g.
+        // "14 Activation" reg 0x1a0 every ~18 ms). C's `fmp_cmd76_lfo_p`
+        // enables `lfo_f.p`, and `fmp_cmd_lfo` reloads the counters.
+        let mut data = synth_module();
+        // FM1 stream at 0x60: `76 delay=4 speed=1 rate=3 depth=3 wf=5`,
+        // tone 0, note C (0x0c) len 64, then loop back to the note.
+        data[0x60..0x6b].copy_from_slice(&[
+            0x76, 0x04, 0x01, 0x03, 0x03, 0x05, // P-LFO params (bare enable)
+            0x71, 0x00, // tone 0
+            0x0c, 0x40, // note C, 64 ticks
+            0x74, // loop
+        ]);
+        data[0x16..0x18].copy_from_slice(&0x68u16.to_le_bytes()); // loop -> note
+        let mut d = Driver::load(&data).unwrap();
+        let mut chip = Opna::new();
+        d.trace_freq = true;
+        // Default tempo (~64 ticks/s at timerb 0xca); render 2 s so the
+        // 64-tick note loops at least once.
+        let rate = 22050u32;
+        d.render(&mut chip, rate * 2, rate);
+        assert!(d.parts[0].lfo_f.p, "bare `76` must enable the pitch LFO");
+        // speed=1 steps every tick after the 4-tick delay: the note spans
+        // 64 ticks, so expect dozens of vibrato fnum writes per loop. The
+        // parameter-storing-only port produced one write per note.
+        assert!(
+            d.freq_trace.len() >= 40,
+            "expected per-tick vibrato writes, got {}",
+            d.freq_trace.len()
+        );
+    }
+
+    #[test]
+    fn lfo_param_random_waveform_rescales_rate() {
+        // `fmp_cmd_lfo`: waveform 6 (RANDOM) rescales `rate = (rate & 0xff)
+        // * depth`, sets `lfo_f.lfo` (pending fnum reset consumed by the next
+        // key-on), and reloads the P/Q/R counters via `fmp_part_init_lfo_pqr`.
+        let mut data = synth_module();
+        data[0x80..0x85].copy_from_slice(&[0x04, 0x01, 0x81, 0x03, 0x06]);
+        let mut d = Driver::load(&data).unwrap();
+        d.parts[0].current_ptr = 0x80;
+        d.cmd_lfo_param(0, 0x76);
+        assert!(d.parts[0].lfo_f.p, "`76` must enable the P LFO");
+        assert!(
+            d.parts[0].lfo_f.lfo,
+            "fmp_cmd_lfo sets the pending fnum reset"
+        );
+        let lfo = d.parts[0].lfo[0];
+        assert_eq!(lfo.delay, 4);
+        assert_eq!(lfo.speed, 1);
+        assert_eq!(lfo.rate, 0x81u16 * 3, "RANDOM rescales rate by depth");
+        assert_eq!(lfo.depth, 3);
+        assert_eq!(lfo.waveform, 6);
+        // init_lfo: RANDOM zeroes rate2; the delay counter reloads.
+        assert_eq!(lfo.rate2, 0);
+        assert_eq!(lfo.delay_cnt, 4);
+        assert_eq!(lfo.depth_cnt, 3 >> 1);
     }
 
     /// Minimal playable module for tests: FM1 with a tone + a long looping
@@ -2697,6 +2845,52 @@ mod tests {
         // 0x0c get mis-consumed.
         let freq = d.keyon_trace.first().map(|e| e.2);
         assert_eq!(freq, Some(0xa6a), "poke desynced the stream");
+    }
+
+    /// Rhythm `len_cnt` decrements BEFORE the check (`fmp_part_cmd_rhythm`:
+    /// `if (--rhythm->len_cnt) return;`). A len-6 drum note therefore spans
+    /// exactly 6 ticks; checking first and decrementing after runs one extra
+    /// tick per drum and drags the whole rhythm part off beat (YUNO_07B/11:
+    /// drum spacing 0.1454s vs the rip's 0.1448s after the fix, 0.1696s
+    /// before).
+    #[test]
+    fn rhythm_len_counts_down_before_next_hit() {
+        let mut data = synth_module();
+        // Rhythm part (header slot 9) stream @0x70: hit (mask 0x02) len 6,
+        // hit (mask 0x01) len 6, end.
+        data[0x14..0x16].copy_from_slice(&0x70u16.to_le_bytes()); // partptr[9]
+        data[0x28..0x2a].copy_from_slice(&0x70u16.to_le_bytes()); // loopptr[9]
+        data[0x70] = 0x02; // drum key-on, mask 0x02
+        data[0x71] = 0x06; // length 6 ticks
+        data[0x72] = 0x01; // drum key-on, mask 0x01
+        data[0x73] = 0x06; // length 6 ticks
+        data[0x74] = 0x93; // end
+        let mut d = Driver::load(&data).unwrap();
+        let mut chip = Opna::new();
+        chip.set_trace_writes(true);
+
+        // Tick 1: first hit; port 0x10 gets `cmd & mask` = 0x02.
+        d.part_cmd_rhythm(&mut chip);
+        assert_eq!(d.drum_keys, 1);
+        assert_eq!(d.rhythm.len_cnt, 6);
+        let keyon = chip
+            .take_write_log()
+            .iter()
+            .find(|(_, a, _)| *a == 0x10)
+            .map(|e| e.2);
+        assert_eq!(keyon, Some(0x02), "drum key-on wrote the wrong mask");
+
+        // Ticks 2-6: len_cnt counts 6 -> 1, no retrigger.
+        for tick in 2..=6 {
+            d.part_cmd_rhythm(&mut chip);
+            assert_eq!(d.drum_keys, 1, "drum retriggered on tick {tick}");
+        }
+        assert_eq!(d.rhythm.len_cnt, 1);
+
+        // Tick 7: --len_cnt hits 0, the next stream command parses.
+        d.part_cmd_rhythm(&mut chip);
+        assert_eq!(d.drum_keys, 2, "second drum did not fire 6 ticks later");
+        assert_eq!(d.rhythm.len_cnt, 6);
     }
 
     /// Real-module smoke test (game data is git-ignored; env-gated).

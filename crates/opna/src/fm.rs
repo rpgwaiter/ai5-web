@@ -1638,6 +1638,65 @@ mod tests {
     }
 
     #[test]
+    fn reattack_same_chunk_off_on() {
+        // M86 driver pattern: a note's key-off and the next note's key-on land
+        // in the same render chunk (no FM-engine clock between). The envelope
+        // must still re-attack (immediate key-off makes clock_keystate see the
+        // 0->1 transition).
+        let mut eng = FmEngine::new();
+        eng.reset();
+        eng.regs.regdata[0x40] = 0x00; // total level 0
+        eng.regs.regdata[0x50] = 0x1f; // AR 31 -> 62 == EG_ATTACK_FULL: instant attack
+        eng.regs.regdata[0x80] = 0x0f; // RR 15 -> fast release (drive att up)
+        // note 1: key on, instant attack
+        eng.write(0x28, 0xf0);
+        eng.clock(ALL_CHANNELS);
+        assert_eq!(eng.operators[0].env_attenuation, 0);
+        // key off; let the release run so att rises above 0
+        eng.write(0x28, 0x00);
+        for _ in 0..100 {
+            eng.clock(ALL_CHANNELS);
+        }
+        let att_before = eng.operators[0].env_attenuation;
+        assert!(att_before > 0, "release should raise att, got {att_before}");
+        // note 2: key-off and key-on in the same chunk (no clock between)
+        eng.write(0x28, 0x00);
+        eng.write(0x28, 0xf0);
+        eng.clock(ALL_CHANNELS);
+        assert_eq!(
+            eng.operators[0].env_attenuation, 0,
+            "same-chunk OFF+ON must re-attack (att was {att_before})"
+        );
+        assert_eq!(eng.operators[0].key_state, 1);
+    }
+
+    #[test]
+    fn reattack_diff_chunk_off_on() {
+        // hardware-rip pattern: key-off, engine clocks (release runs), then
+        // key-on. Must also re-attack.
+        let mut eng = FmEngine::new();
+        eng.reset();
+        eng.regs.regdata[0x40] = 0x00;
+        eng.regs.regdata[0x50] = 0x1f;
+        eng.regs.regdata[0x80] = 0x0f;
+        eng.write(0x28, 0xf0);
+        eng.clock(ALL_CHANNELS);
+        eng.write(0x28, 0x00);
+        for _ in 0..100 {
+            eng.clock(ALL_CHANNELS);
+        }
+        let att_before = eng.operators[0].env_attenuation;
+        assert!(att_before > 0);
+        eng.write(0x28, 0xf0);
+        eng.clock(ALL_CHANNELS);
+        assert_eq!(
+            eng.operators[0].env_attenuation, 0,
+            "different-chunk OFF..ON must re-attack (att was {att_before})"
+        );
+        assert_eq!(eng.operators[0].key_state, 1);
+    }
+
+    #[test]
     fn generate_silence_when_quiet() {
         // with no key-ons and LFO disabled, output should be silent
         let mut eng = FmEngine::new();

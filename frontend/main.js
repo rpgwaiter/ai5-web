@@ -12,6 +12,7 @@
 import { GameFileDownloader } from './downloader.js';
 import { AudioPlayer } from './audio.js';
 import { OpnaEngine } from './opna.js';
+import { MegaGRRL } from './megagrrl.js';
 import { SaveStore, base64ToBytes } from './saves.js';
 import { StateStore } from './states.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
@@ -48,7 +49,57 @@ audioPlayer.voiceProvider = (url) => downloader.voiceClipForUrl(url);
 // Single audio engine: the worker's mixer (YM2608 music, in-engine SE,
 // pushed voice PCM) with the main-thread pump playing the mixed stream.
 // Web Audio needs a user gesture, so the pump starts on the first input.
-const mixPump = new OpnaEngine((frames) => callEngine('mixer_generate', [frames]));
+// MegaGRRL passthrough: with hardware mode on, the engine mutes local music
+// and captures the OPNA writes instead; every rendered block also carries the
+// encoded bytecode, fed to the device's serial client (which streams it
+// stop-and-wait off the pump's path, so SE/voice never stall behind serial).
+const megagrrl = new MegaGRRL();
+let hwOn = false;
+let hwErr = '';
+const mixPump = new OpnaEngine(async (frames) => {
+  const data = await callEngine('mixer_generate', [frames]);
+  if (hwOn) {
+    // Poll after generate so this block's writes are already encoded; a
+    // failed poll must not drop the audio block.
+    try {
+      const bc = await callEngine('mixer_hw_poll', []);
+      if (bc && bc.length) megagrrl.feed(bc);
+    } catch { /* keep the audio stream alive */ }
+  }
+  return data;
+});
+// Hardware output toggle. WebSerial needs a user gesture and the checkbox
+// change is one. Enabling captures the current track's chip state (the
+// engine re-applies the driver's init writes mid-song); disabling stops
+// capture and resets the device's chips.
+const hwToggle = document.getElementById('hw-output');
+if (hwToggle) {
+  hwToggle.addEventListener('change', async () => {
+    if (hwToggle.checked) {
+      try {
+        hwErr = '';
+        await megagrrl.connect();
+        await megagrrl.start();
+        await callEngine('mixer_set_hw_capture', [true]);
+        hwOn = true;
+      } catch (e) {
+        hwToggle.checked = false;
+        hwOn = false;
+        hwErr = String(e.message || e);
+        megagrrl.disconnect().catch(() => {});
+      }
+    } else {
+      hwOn = false;
+      hwErr = '';
+      callEngine('mixer_set_hw_capture', [false]).catch(() => {});
+      megagrrl.disconnect().catch(() => {});
+    }
+  });
+  megagrrl.onStatus = (state, detail) => {
+    if (state === 'up') hwErr = '';
+    else if (detail) hwErr = detail;
+  };
+}
 let mixStarted = false;
 function startMixPump() {
   if (mixStarted) return;
@@ -72,7 +123,8 @@ setInterval(() => {
   const st = mixPump.stats;
   audioDiag.textContent =
     `build ${BUILD_STAMP} | music: ${audioPlayer.lastBgm ?? audioPlayer.lastBgmErr ?? 'none yet'}` +
-    ` | pump: ${st.blocks} blk/s peak ${st.peak.toFixed(2)} underruns ${st.underruns} q${mixPump.queue.length}`;
+    ` | pump: ${st.blocks} blk/s peak ${st.peak.toFixed(2)} underruns ${st.underruns} q${mixPump.queue.length}` +
+    ` | hw: ${hwOn ? 'on' : 'off'}${hwErr ? ` (${hwErr})` : ''}`;
 }, 1000);
 // Mix export: record 4 s of the pump's output for offline diagnosis.
 const mixExportBtn = document.getElementById('mix-export-btn');

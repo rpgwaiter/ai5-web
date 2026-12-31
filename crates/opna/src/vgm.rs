@@ -239,6 +239,27 @@ impl VgmPlayer {
         written
     }
 
+    /// Advance the command stream and the chip clock by up to `frames`
+    /// samples without rendering audio. Hardware passthrough mode: the
+    /// device synthesizes from the captured write trace, but the stream
+    /// position must keep moving so local playback resumes in sync when
+    /// capture is toggled off. Returns the frames advanced (may be less at
+    /// end of stream), like [`VgmPlayer::generate`].
+    pub fn generate_hw(&mut self, frames: u32) -> u32 {
+        let mut written = 0;
+        while (written as usize) < frames as usize && !self.done {
+            if self.wait_remaining > 0 {
+                let take = (frames - written).min(self.wait_remaining);
+                self.chip.advance_output(take, self.chip.sample_rate());
+                written += take;
+                self.wait_remaining -= take;
+            } else {
+                self.step();
+            }
+        }
+        written
+    }
+
     /// Decode and apply the next command (a write, or start a wait).
     fn step(&mut self) {
         if self.pos >= self.end {

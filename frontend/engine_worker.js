@@ -93,6 +93,12 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'mixer_set_fade':        return mod.mixer_set_fade(args[0], args[1], args[2]);
             case 'mixer_set_voice_enabled': return mod.mixer_set_voice_enabled(args[0]);
             case 'mixer_generate':        return mod.mixer_generate(args[0]);
+            // MegaGRRL hardware passthrough: the engine captures OPNA writes
+            // while capture is on; the page polls the encoded bytecode and
+            // streams it to the device over WebSerial (frontend/megagrrl.js).
+            case 'mixer_set_hw_capture':  return mod.mixer_set_hw_capture(args[0]);
+            case 'mixer_hw_capture_on':   return mod.mixer_hw_capture_on();
+            case 'mixer_hw_poll':         return mod.mixer_hw_poll();
             default:
                 throw new Error(`unknown engine call: ${fn}`);
         }

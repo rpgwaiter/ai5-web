@@ -11,11 +11,18 @@
 // The audio callback only resamples from a pre-buffered source — it never
 // waits on the chip.
 //
+// MegaGRRL passthrough (`enableHw`): with hardware mode on, the worker mutes
+// the local frames and returns the module's encoded chip writes instead, fed
+// to the device's real YM2608 over WebSerial; local output goes silent. The
+// serial client queues bytecode off the pump's path, so it never stalls audio.
+//
 // Resampling: the player emits at 44 100; AudioContexts are usually 48 000.
 // Output frames advance the source position by rate/ctxRate and linearly
 // interpolate, so pitch and tempo stay correct at any context rate. The source
 // buffer is bounded: consumed frames are dropped each callback, so long tracks
 // stay in KB. Looping tracks play until stopped.
+
+import { MegaGRRL } from './megagrrl.js';
 
 const CHUNK = 4096;     // frames generated per refill
 const BUF_CAP = 16384;  // initial source-buffer capacity, in frames
@@ -80,6 +87,10 @@ export class VgmPlayerTool {
     this.pendingGen = 0;     // generate requests in flight in the worker
     this.streamDone = false; // worker reported the module stream exhausted
     this.rate = 0;           // output rate, reported by the worker on load
+    // MegaGRRL hardware passthrough (see enableHw/disableHw).
+    this.hw = null;          // serial client (created on first enable)
+    this.hwOn = false;       // capture active
+    this.onHwStatus = null;  // status callback for the panel's diag line
   }
 
   // Set one mixer unit's gain (percent). Stored on the tool so every load
@@ -142,10 +153,13 @@ export class VgmPlayerTool {
       if (a) { this.awaiters.delete(msg.id); a.resolve(msg); }
       return;
     }
-    // generate reply: { id, audio (transferable ArrayBuffer|null), done }
+    // generate reply: { id, audio (transferable ArrayBuffer|null), done, hw? }
     this.pendingGen--;
     this.streamDone = msg.done;
     if (msg.audio) this.appendAudio(new Int16Array(msg.audio));
+    // Hardware passthrough: feed this block's bytecode to the device. The
+    // serial client queues it off the pump's path, so audio never stalls.
+    if (msg.hw && msg.hw.byteLength && this.hw) this.hw.feed(new Uint8Array(msg.hw));
     const a = this.awaiters.get(msg.id);
     if (a) { this.awaiters.delete(msg.id); a.resolve(msg); }
   }
@@ -309,6 +323,32 @@ export class VgmPlayerTool {
   elapsed() {
     return this.ctx ? this.playedFrames / this.ctx.sampleRate : 0;
   }
+
+  // ---- MegaGRRL hardware passthrough --------------------------------------
+
+  // Connect the device and turn capture on. Must run inside a user gesture
+  // (the checkbox change): WebSerial's requestPort needs transient activation,
+  // so `connect()` is the first await. The worker stores the flag and applies
+  // it to the live player (and to any player loaded later).
+  async enableHw() {
+    if (!this.hw) this.hw = new MegaGRRL();
+    this.hw.onStatus = (state, detail) => {
+      if (this.onHwStatus) this.onHwStatus(state, detail);
+    };
+    await this.hw.connect();
+    await this.hw.start();
+    await this.ensureWorker(); // wasm up before we message it
+    this.worker.postMessage({ type: 'hw', on: true });
+    this.hwOn = true;
+  }
+
+  // Turn capture off and release the serial port. Local playback resumes in
+  // sync (the chip clock advanced through the whole capture).
+  async disableHw() {
+    this.hwOn = false;
+    if (this.worker) this.worker.postMessage({ type: 'hw', on: false });
+    if (this.hw) await this.hw.disconnect().catch(() => {});
+  }
 }
 
 // Wire the "M86 player (OPNA test)" dev panel: track dropdown (dev server
@@ -365,6 +405,33 @@ export function initVgmPlayer(callEngine) {
     localStorage.removeItem(GAIN_KEY);
     status.textContent = 'gains reset to 100%';
   });
+
+  // MegaGRRL hardware passthrough toggle. The change event is the user
+  // gesture WebSerial needs. While on, the module's chip writes go to the
+  // device's real YM2608 and local output is silent; off restores local
+  // playback. This is a separate serial client from the Audio panel's — only
+  // one can hold the port at a time, so enable one before the other.
+  const hwToggle = document.getElementById('vgm-hw-output');
+  const hwStatus = document.getElementById('vgm-hw-status');
+  if (hwToggle) {
+    tool.onHwStatus = (state, detail) => {
+      if (hwStatus) hwStatus.textContent = detail ? `${state}: ${detail}` : state;
+    };
+    hwToggle.addEventListener('change', async () => {
+      if (hwToggle.checked) {
+        try {
+          await tool.enableHw();
+          if (hwStatus) hwStatus.textContent = 'connected — music to device';
+        } catch (e) {
+          hwToggle.checked = false;
+          if (hwStatus) hwStatus.textContent = String(e.message || e);
+        }
+      } else {
+        await tool.disableHw();
+        if (hwStatus) hwStatus.textContent = '';
+      }
+    });
+  }
 
   // Track list from the dev server; the file picker covers other setups.
   fetch('/api/m86-list')

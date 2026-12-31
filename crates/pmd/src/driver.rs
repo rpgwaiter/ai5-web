@@ -506,6 +506,17 @@ impl Driver {
         &self.hdr
     }
 
+    /// Force the next [`Driver::render`] to re-apply the init-time chip
+    /// writes (the inverse of `attach`'s one-shot latch). Hardware
+    /// passthrough uses it when capture starts mid-track, so the device
+    /// receives the patch/tempo register state even though it missed the
+    /// writes at module load. The writes are idempotent driver state, so
+    /// re-applying them mid-song is safe (rhythm blips off for a tick or
+    /// two at most).
+    pub fn detach(&mut self) {
+        self.init_pending = true;
+    }
+
     /// True while the song has not finished (all parts looped/running).
     pub fn playing(&self) -> bool {
         !self.stopped

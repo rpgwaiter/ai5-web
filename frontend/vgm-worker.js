@@ -10,19 +10,26 @@
 //
 //   main -> worker:  { type: 'load',     id, bytes, kit }   parse an M86 + drum kit
 //                    { type: 'gain',     method, ch, pct }  mixer gain
+//                    { type: 'hw',       on }               toggle MegaGRRL passthrough
 //                    { type: 'generate', id, frames }       render stereo frames
 //   worker -> main:  { type: 'ready' }                      wasm instantiated
 //                    { type: 'loaded',   id, rate }
-//                    { id, audio, done }                    generated i16 (transferable)
+//                    { id, audio, done, hw? }               generated i16 + captured bytecode
 //                    { type: 'error',    id, message }
 //
 // Generated audio travels as a detached ArrayBuffer (zero-copy transfer), so
-// the main thread only appends and resamples — it never runs the chip.
+// the main thread only appends and resamples — it never runs the chip. With
+// hardware passthrough on (`hw`), each generate reply also carries the encoded
+// MegaGRRL bytecode for that block (a second detached ArrayBuffer), which the
+// main thread feeds to the device's serial client.
 
 import('/wasm/yuno_web.js').then(async (mod) => {
     await mod.default('/wasm/yuno_web_bg.wasm');
 
     let player = null;
+    // MegaGRRL hardware passthrough flag (see the `hw` message). Stored here
+    // so a freshly loaded player picks it up; applied to the live player too.
+    let hwCapture = false;
 
     self.onmessage = (ev) => {
         const msg = ev.data;
@@ -32,11 +39,21 @@ import('/wasm/yuno_web.js').then(async (mod) => {
                     // A fresh player per load, so Play always restarts the track.
                     player = new mod.M86PlayerWasm();
                     player.load(msg.bytes, msg.kit || new Uint8Array(0)); // throws (JsValue) on non-M86 bytes
+                    // Re-apply hardware passthrough if it was enabled before this
+                    // load (the fresh player starts with capture off).
+                    if (hwCapture) player.set_hw_capture(true);
                     self.postMessage({
                         type: 'loaded',
                         id: msg.id,
                         rate: player.rate(),
                     });
+                    break;
+                }
+                case 'hw': {
+                    // Toggle MegaGRRL hardware passthrough: store the flag (so a
+                    // later load picks it up) and apply it to the live player.
+                    hwCapture = !!msg.on;
+                    if (player) player.set_hw_capture(hwCapture);
                     break;
                 }
                 case 'gain': {
@@ -57,7 +74,25 @@ import('/wasm/yuno_web.js').then(async (mod) => {
                     // memory across the wire.
                     const out = new Int16Array(arr.length);
                     out.set(arr);
-                    self.postMessage({ id: msg.id, audio: out.buffer, done: player.done() }, [out.buffer]);
+                    // Hardware passthrough: drain this block's encoded bytecode
+                    // too, copied to its own transferable buffer. Under capture
+                    // `arr` is silence — the music is on the device.
+                    const transfer = [out.buffer];
+                    let hwBuf = null;
+                    if (hwCapture) {
+                        const hw = player.hw_poll(); // Uint8Array over wasm memory
+                        if (hw.length) {
+                            hwBuf = new Uint8Array(hw.length);
+                            hwBuf.set(hw);
+                            transfer.push(hwBuf.buffer);
+                        }
+                    }
+                    self.postMessage({
+                        id: msg.id,
+                        audio: out.buffer,
+                        done: player.done(),
+                        hw: hwBuf ? hwBuf.buffer : null,
+                    }, transfer);
                     break;
                 }
                 default:

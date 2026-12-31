@@ -29,6 +29,12 @@ pub const GAIN_SE: u32 = 1;
 pub const GAIN_VOICE: u32 = 2;
 pub const GAIN_GROUPS: usize = 3;
 
+/// MegaGRRL hardware passthrough: the device's driver consumes bytecode on a
+/// 44 100 Hz timebase (`external/MegaGRRL/poc/PROTOCOL.md` §5), so captured
+/// register writes are converted to that rate — the chip's native counter
+/// ([`opna::NATIVE_RATE`]) is scaled by this ratio.
+const HW_RATE: u64 = 44_100;
+
 /// A linear gain ramp measured in rendered frames (no wall clock needed).
 #[derive(Clone, Copy)]
 struct Fade {
@@ -135,6 +141,17 @@ pub struct Mixer {
     music_ssg_gain: u8,
     music_adpcm_a_gain: u8,
     music_adpcm_b_gain: u8,
+    /// MegaGRRL hardware passthrough: while on, [`Mixer::generate`] still
+    /// advances the music driver — so register writes happen with correct
+    /// timestamps — but renders no audio locally. The captured writes are
+    /// encoded to device bytecode and drained by the page via
+    /// [`Mixer::hw_poll`]; SE and voice keep mixing locally.
+    hw_capture: bool,
+    /// `gen_nat` at capture start: trace timestamps are made relative to it
+    /// (the device's stream starts from zero).
+    hw_base: u64,
+    /// Encoded MegaGRRL bytecode waiting to be drained (see `hw_poll`).
+    hw_pending: Vec<u8>,
 }
 
 impl Default for Mixer {
@@ -154,6 +171,9 @@ impl Default for Mixer {
             music_ssg_gain: 100,
             music_adpcm_a_gain: 100,
             music_adpcm_b_gain: 100,
+            hw_capture: false,
+            hw_base: 0,
+            hw_pending: Vec::new(),
         }
     }
 }
@@ -166,6 +186,7 @@ impl Mixer {
     /// Load a raw .vgm as the music source, replacing whatever played before.
     pub fn music_load(&mut self, vgm: &[u8]) -> Result<(), String> {
         self.music = Some(VgmPlayer::new(vgm.to_vec()).map_err(|e| format!("{e:?}"))?);
+        self.start_hw_trace();
         Ok(())
     }
 
@@ -205,6 +226,7 @@ impl Mixer {
         chip.set_adpcm_a_gain(ad_a);
         chip.set_adpcm_b_gain(ad_b);
         self.module = Some(player);
+        self.start_hw_trace();
         Ok(())
     }
 
@@ -263,10 +285,79 @@ impl Mixer {
         self.music = None;
         self.module = None;
         self.chip = None;
+        // The chip (and its trace) is gone; don't leak the old track's
+        // captured bytecode into whatever loads next.
+        self.hw_pending.clear();
     }
 
     pub fn music_playing(&self) -> bool {
         self.music.is_some() || self.module.is_some()
+    }
+
+    /// The chip music currently plays on: the VGM player's chip when a VGM is
+    /// loaded (the module overlay drives that same chip), else the mixer-
+    /// owned chip. Hardware capture steers its write trace.
+    fn hw_chip_mut(&mut self) -> Option<&mut opna::Opna> {
+        match self.music.as_mut() {
+            Some(p) => Some(p.chip_mut()),
+            None => self.chip.as_mut(),
+        }
+    }
+
+    /// Point the hardware-capture trace at the current music chip (fresh
+    /// chip after a load, or an existing one): enable logging, drop stale
+    /// entries, and rebase timestamps to the chip's position now. No-op
+    /// while capture is off or no chip exists yet.
+    fn start_hw_trace(&mut self) {
+        if !self.hw_capture {
+            return;
+        }
+        if let Some(chip) = self.hw_chip_mut() {
+            chip.set_trace_writes(true);
+            chip.take_write_log();
+            self.hw_base = chip.position().1;
+        }
+    }
+
+    /// Toggle MegaGRRL hardware passthrough (see the `hw_capture` field).
+    ///
+    /// Turning capture on mid-song detaches the module driver
+    /// ([`pmd::Driver::detach`]), so the next render re-applies the init-
+    /// time chip writes and the device receives the current patch/tempo
+    /// state instead of a reset chip. Turning it off stops logging; the
+    /// chip clock has been advanced through [`opna::Opna::advance_output`]
+    /// all along, so local playback resumes in sync.
+    pub fn set_hw_capture(&mut self, on: bool) {
+        if on == self.hw_capture {
+            return;
+        }
+        self.hw_capture = on;
+        self.hw_pending.clear();
+        if on {
+            if let Some(d) = self.module.as_mut() {
+                d.detach();
+            }
+        }
+        if let Some(chip) = self.hw_chip_mut() {
+            chip.set_trace_writes(on);
+            chip.take_write_log();
+            if on {
+                self.hw_base = chip.position().1;
+            }
+        }
+    }
+
+    /// Whether hardware passthrough is active.
+    pub fn hw_capture_on(&self) -> bool {
+        self.hw_capture
+    }
+
+    /// Drain the encoded MegaGRRL bytecode captured since the last poll
+    /// (empty when capture is off or nothing new happened). The page chunks
+    /// it into ≤480-byte CMD packets and sends them stop-and-wait
+    /// (`external/MegaGRRL/poc/PROTOCOL.md` §4).
+    pub fn hw_poll(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.hw_pending)
     }
 
     /// Decode and play an SE clip (16-bit PCM WAV, mono or stereo) on the
@@ -393,7 +484,15 @@ impl Mixer {
                     let next = player.samples_until_next_tick(MIX_RATE) as usize;
                     let chunk = next.min(frames - done).max(1);
                     player.render(chip, chunk as u32, MIX_RATE);
-                    chip.generate(&mut music[done * 2..(done + chunk) * 2], chunk as u32);
+                    if self.hw_capture {
+                        // Hardware passthrough: no local samples — advance the
+                        // chip clock so the captured write timestamps (and the
+                        // position invariant `generate` relies on) track
+                        // musical time while the device synthesizes.
+                        chip.advance_output(chunk as u32, MIX_RATE);
+                    } else {
+                        chip.generate(&mut music[done * 2..(done + chunk) * 2], chunk as u32);
+                    }
                     done += chunk;
                 }
             } else {
@@ -403,16 +502,42 @@ impl Mixer {
                     let next = player.samples_until_next_tick(MIX_RATE) as usize;
                     let chunk = next.min(frames - done).max(1);
                     player.render(chip, chunk as u32, MIX_RATE);
-                    chip.generate(&mut music[done * 2..(done + chunk) * 2], chunk as u32);
+                    if self.hw_capture {
+                        chip.advance_output(chunk as u32, MIX_RATE);
+                    } else {
+                        chip.generate(&mut music[done * 2..(done + chunk) * 2], chunk as u32);
+                    }
                     done += chunk;
                 }
             }
             frames as u32
         } else if let Some(p) = self.music.as_mut() {
-            p.generate(&mut music, frames as u32)
+            if self.hw_capture {
+                // VGM-only stream under passthrough: keep the stream and
+                // chip clock moving — any writes the stream makes are still
+                // captured (the trace is on the same chip), while locally
+                // this renders silence and the track stays in sync when
+                // capture toggles off. Nothing on the page streams VGMs to
+                // the device today (game music is native modules).
+                p.generate_hw(frames as u32);
+                frames as u32
+            } else {
+                p.generate(&mut music, frames as u32)
+            }
         } else {
             0
         };
+        // Hardware passthrough: encode whatever the chip logged this block
+        // and hand it to the page. Runs after the music section so the
+        // writes above are already in the log.
+        if self.hw_capture {
+            if let Some(chip) = self.hw_chip_mut() {
+                let log = chip.take_write_log();
+                if !log.is_empty() {
+                    self.hw_pending.extend(hw_encode(&log, self.hw_base));
+                }
+            }
+        }
         if let Some(f) = self.music_fade {
             self.music_fade_elapsed += 1;
             self.gains[GAIN_MUSIC as usize] = f.at(self.music_fade_elapsed);
@@ -479,6 +604,60 @@ fn soft_clip(x: f32) -> f32 {
     let over = a - 0.7;
     let y = 0.7 + 0.3 * (over / (over + 0.3));
     x.signum() * y
+}
+
+/// Encode a captured write log into MegaGRRL bytecode
+/// (`external/MegaGRRL/poc/PROTOCOL.md` §5).
+///
+/// Each log entry is `(native sample, chip address, data)`, as logged by
+/// `opna`'s trace hook. Addresses below 0x100 are port-0 writes — SSG,
+/// rhythm/ADPCM-A, FM ch0–2 — and become `56 aa dd`; the upper bank
+/// (0x100–0x1FF: ADPCM-B, FM ch3–5) becomes `57 aa dd` with the register
+/// masked to eight bits, matching the device's port-1 addressing (its
+/// firmware intercepts the ADPCM-B registers and passes the rest to the
+/// real chip). Timestamps are chip-native ([`opna::NATIVE_RATE`]) and are
+/// scaled to the device's 44 100 Hz timebase, relative to `base` (the
+/// capture-start position — the device's stream starts from zero); gaps
+/// become `61 nn nn` waits, chained when longer than 65 535 samples (one
+/// wait is LE16). Writes sharing a timestamp emit no wait between them.
+/// Opcodes 0x66/0x67/0x68 are never produced — the device panics or
+/// corrupts on them (PROTOCOL.md §5.4), and the capture never logs them:
+/// they are stream commands, not chip writes.
+///
+/// `pub(crate)` so the standalone M86 player (`M86PlayerWasm`) reuses the
+/// exact same encoder for its hardware passthrough.
+pub(crate) fn hw_encode(log: &[(u64, u32, u8)], base: u64) -> Vec<u8> {
+    let nat = u64::from(opna::NATIVE_RATE);
+    let mut out = Vec::new();
+    let mut last: Option<u64> = None;
+    for &(t, addr, data) in log {
+        // Native counter -> device samples, relative to capture start,
+        // rounded to nearest.
+        let dev = (t.saturating_sub(base))
+            .saturating_mul(HW_RATE)
+            .saturating_add(nat / 2)
+            / nat;
+        if let Some(prev) = last {
+            let mut gap = dev.saturating_sub(prev);
+            while gap > 0 {
+                let take = gap.min(65_535);
+                out.push(0x61);
+                out.push(take as u8);
+                out.push((take >> 8) as u8);
+                gap -= take;
+            }
+        }
+        let (op, reg) = if addr < 0x100 {
+            (0x56u8, addr as u8)
+        } else {
+            (0x57u8, (addr & 0xff) as u8)
+        };
+        out.push(op);
+        out.push(reg);
+        out.push(data);
+        last = Some(dev);
+    }
+    out
 }
 
 /// Minimal RIFF/WAVE reader for the SE clips: 8- or 16-bit PCM, mono or
@@ -712,5 +891,196 @@ mod tests {
         assert!(pa > 1000, "no signal to scale: {pa}");
         let ratio = pb as f32 / pa as f32;
         assert!(ratio > 1.7 && ratio < 2.3, "gain ratio {ratio}");
+    }
+
+    // ---- MegaGRRL hardware passthrough ------------------------------------
+
+    /// Minimal one-note looping M86 module (same recipe as the pmd driver's
+    /// own test fixture): tone 0, note C, loops forever.
+    fn synth_module() -> Vec<u8> {
+        let mut d = vec![0u8; 0x100];
+        for i in 1..10 {
+            d[2 + 2 * i..4 + 2 * i].copy_from_slice(&0xffffu16.to_le_bytes());
+        }
+        d[0x2e..0x32].copy_from_slice(&[0x04; 4]); // DT
+        d[0x32..0x36].copy_from_slice(&[0x10; 4]); // TL
+        d[0x36..0x3a].copy_from_slice(&[0x1f; 4]); // KS/AR
+        d[0x3a..0x3e].copy_from_slice(&[0x00; 4]); // AM/DR
+        d[0x3e..0x42].copy_from_slice(&[0x00; 4]); // SR
+        d[0x42..0x46].copy_from_slice(&[0x0f; 4]); // SL/RR
+        d[0x46] = 0x30; // FB/ALG
+        d[0x60] = 0x71; // tone command
+        d[0x61] = 0x00; // tone 0
+        d[0x62] = 0x0c; // note: C
+        d[0x63] = 0x40; // length 64 ticks
+        d[0x64] = 0x74; // end -> loop_ptr
+        let magic = 0xf0usize;
+        d[0..2].copy_from_slice(&(magic as u16).to_le_bytes());
+        d[2..4].copy_from_slice(&0x60u16.to_le_bytes()); // FM1
+        d[0x16..0x18].copy_from_slice(&0x62u16.to_le_bytes()); // loop -> note
+        d[0x2a] = 0x40;
+        d[magic..magic + 4].copy_from_slice(b"ELF ");
+        d
+    }
+
+    #[test]
+    fn hw_encode_maps_ports_and_scales_timebase() {
+        // Port-0 addresses (SSG/FM ch0-2) become 0x56, the upper bank
+        // (ADPCM-B / FM ch3-5) becomes 0x57 with the register masked; the
+        // native counter (998 400 Hz) scales to the device's 44 100 Hz.
+        let log = vec![
+            (0, 0x2b, 0x11),       // FM block register, port 0
+            (22_640, 0x100, 0x03), // ADPCM-B -> port 1, reg 0x00
+            (45_280, 0x07, 0x3e),  // SSG mix
+        ];
+        let out = hw_encode(&log, 0);
+        // t = 0: first write, no wait. 22 640 native = 1 000 device samples.
+        assert_eq!(&out[0..3], &[0x56, 0x2b, 0x11]);
+        assert_eq!(&out[3..6], &[0x61, 0xe8, 0x03]); // 1 000 = 0x03e8 LE16
+        assert_eq!(&out[6..9], &[0x57, 0x00, 0x03]);
+        // 45 280 native = 2 000 device; gap from 1 000 is another 1 000.
+        assert_eq!(&out[9..12], &[0x61, 0xe8, 0x03]);
+        assert_eq!(&out[12..15], &[0x56, 0x07, 0x3e]);
+        assert_eq!(out.len(), 15);
+    }
+
+    #[test]
+    fn hw_encode_chains_waits_beyond_16_bits() {
+        // 200 000 device samples of silence: 61 nn nn holds at most 65 535,
+        // so the encoder chains waits (3 x 65 535 + 3 395).
+        let gap_nat = 200_000u64 * u64::from(opna::NATIVE_RATE) / HW_RATE;
+        let log = vec![(0, 0x2b, 0x00), (gap_nat, 0x2b, 0x11)];
+        let out = hw_encode(&log, 0);
+        let mut i = 3;
+        let mut total = 0u32;
+        while out[i] == 0x61 {
+            total += u16::from_le_bytes([out[i + 1], out[i + 2]]) as u32;
+            i += 3;
+        }
+        assert_eq!(total, 200_000);
+        assert_eq!(&out[i..], &[0x56, 0x2b, 0x11]);
+    }
+
+    #[test]
+    fn hw_encode_is_relative_to_capture_base() {
+        // Writes before the capture base collapse to "now" (the device's
+        // stream starts from zero); a write exactly at base emits no wait.
+        let log = vec![(998_400, 0x2b, 0x11), (998_400 + 22_640, 0x2b, 0x12)];
+        let out = hw_encode(&log, 998_400);
+        assert_eq!(out, vec![0x56, 0x2b, 0x11, 0x61, 0xe8, 0x03, 0x56, 0x2b, 0x12]);
+    }
+
+    #[test]
+    fn hw_encode_emits_no_forbidden_opcodes() {
+        // Whatever the log holds, only 0x56/0x57/0x61 may appear — the
+        // device panics or corrupts on 0x66/0x67/0x68 (PROTOCOL.md §5.4).
+        let log: Vec<(u64, u32, u8)> = (0..200)
+            .map(|i| (i * 50_000, (i % 2 == 0) as u32 * 0x100 + (i % 0x100) as u32, i as u8))
+            .collect();
+        let out = hw_encode(&log, 0);
+        let mut i = 0;
+        while i < out.len() {
+            match out[i] {
+                0x56 | 0x57 | 0x61 => i += 3,
+                other => panic!("forbidden opcode {other:#04x} at {i}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hw_capture_silences_local_music_and_streams_bytecode() {
+        // End to end: a loaded module under capture renders silence locally
+        // (SE/voice stay local, music goes to the device) and the polled
+        // bytecode is a well-formed 0x56/0x57/0x61 stream starting with the
+        // driver's init writes (the mid-track detach re-applies them).
+        let mut m = Mixer::new();
+        m.music_module_load(&synth_module(), &[]).unwrap();
+        m.set_hw_capture(true);
+        assert!(m.hw_capture_on());
+        let out = m.generate(4_410); // 100 ms
+        assert!(
+            out.iter().all(|&s| s.abs() < 100),
+            "local music must be silent under capture"
+        );
+        let bc = m.hw_poll();
+        assert!(!bc.is_empty(), "init writes must be captured");
+        assert_eq!(&bc[0..2], &[0x56, 0x07], "first init write is the SSG mix");
+        let mut i = 0;
+        while i < bc.len() {
+            match bc[i] {
+                0x56 | 0x57 | 0x61 => i += 3,
+                other => panic!("unexpected opcode {other:#04x} at {i}"),
+            }
+        }
+        // Draining empties the buffer until new writes are captured.
+        assert!(m.hw_poll().is_empty());
+    }
+
+    #[test]
+    fn hw_capture_toggles_off_and_music_resumes_in_sync() {
+        // The advance_output clock keeps the chip's position invariant, so
+        // toggling capture off resumes local playback at the same level as
+        // a control run instead of desyncing or staying silent. (The synth
+        // module's TL 0x10 makes it quiet in absolute terms — hence the
+        // control comparison rather than a fixed threshold.)
+        let mut ctrl = Mixer::new();
+        ctrl.music_module_load(&synth_module(), &[]).unwrap();
+        let mut ctrl_peak = 0i32;
+        for _ in 0..20 {
+            let out = ctrl.generate(4_410);
+            ctrl_peak = ctrl_peak.max(out.iter().map(|&s| s.abs() as i32).max().unwrap());
+        }
+        assert!(ctrl_peak > 0, "control produced silence — test module broken");
+        let mut m = Mixer::new();
+        m.music_module_load(&synth_module(), &[]).unwrap();
+        m.set_hw_capture(true);
+        m.generate(4_410);
+        assert!(!m.hw_poll().is_empty());
+        m.set_hw_capture(false);
+        assert!(!m.hw_capture_on());
+        assert!(m.hw_poll().is_empty(), "toggle off drops pending bytecode");
+        let mut peak = 0i32;
+        for _ in 0..20 {
+            let out = m.generate(4_410);
+            peak = peak.max(out.iter().map(|&s| s.abs() as i32).max().unwrap());
+        }
+        assert!(
+            peak * 2 >= ctrl_peak,
+            "music must resume after toggle off: hw {peak} vs control {ctrl_peak}"
+        );
+    }
+
+    #[test]
+    fn hw_capture_enabled_before_module_load_picks_up_chip() {
+        // Capture toggled on with no music: no chip to trace, generate is a
+        // silent no-op. Loading a module afterwards arms the trace on the
+        // fresh chip, so the init writes stream as bytecode from the start.
+        let mut m = Mixer::new();
+        m.set_hw_capture(true);
+        let out = m.generate(100);
+        assert!(out.iter().all(|&s| s.abs() < 100));
+        assert!(m.hw_poll().is_empty());
+        m.music_module_load(&synth_module(), &[]).unwrap();
+        m.generate(4_410);
+        let bc = m.hw_poll();
+        assert!(!bc.is_empty(), "module loaded under capture must stream writes");
+        assert_eq!(&bc[0..2], &[0x56, 0x07], "first init write is the SSG mix");
+    }
+
+    #[test]
+    fn hw_capture_vgm_path_silences_but_captures() {
+        // The VGM-only path under capture renders silence locally; the
+        // stream's back-to-back writes (no waits between them) still reach
+        // hw_poll as 0x56 commands.
+        let mut m = Mixer::new();
+        m.music_load(&fm_vgm()).unwrap();
+        m.set_hw_capture(true);
+        let out = m.generate(4);
+        assert!(out.iter().all(|&s| s.abs() < 100));
+        let bc = m.hw_poll();
+        assert!(!bc.is_empty());
+        assert_eq!(bc[0], 0x56);
+        // The first VGM command is 0x56 0xa4 0x3f (latch block/fnum).
+        assert_eq!(&bc[0..3], &[0x56, 0xa4, 0x3f]);
     }
 }

@@ -193,6 +193,29 @@ pub fn mixer_rate() -> u32 {
     MIX_RATE
 }
 
+/// Toggle MegaGRRL hardware passthrough: while on, music register writes are
+/// captured and encoded to device bytecode instead of being rendered locally
+/// (SE/voice keep mixing). The page drains the bytecode with
+/// [`mixer_hw_poll`] and streams it to the device over WebSerial
+/// (`frontend/megagrrl.js`, PROTOCOL.md in `external/MegaGRRL/poc`).
+#[wasm_bindgen]
+pub fn mixer_set_hw_capture(on: bool) {
+    MIXER.with(|m| m.borrow_mut().set_hw_capture(on));
+}
+
+/// Whether hardware passthrough is active.
+#[wasm_bindgen]
+pub fn mixer_hw_capture_on() -> bool {
+    MIXER.with(|m| m.borrow().hw_capture_on())
+}
+
+/// Drain the MegaGRRL bytecode captured since the last poll (empty when
+/// capture is off or nothing new happened).
+#[wasm_bindgen]
+pub fn mixer_hw_poll() -> Vec<u8> {
+    MIXER.with(|m| m.borrow_mut().hw_poll())
+}
+
 /// Drain the VM's audio events: the engine applies everything it can play
 /// itself (SE play/stop/volume/fade, music stop/volume/fade, voice stops) and
 /// returns JSON for the two events the page must serve — BGM play (fetch the
@@ -1099,6 +1122,16 @@ pub struct M86PlayerWasm {
     // loudness calibration (`music_gain`); the tool applies the same so it
     // shows the level the game actually plays rather than raw chip scale.
     music_gain: f32,
+    // MegaGRRL hardware passthrough (see `set_hw_capture`): while on, the
+    // chip's register-write trace feeds encoded bytecode to the device
+    // instead of local samples, and the chip clock advances through
+    // `advance_output` so capture timestamps track musical time.
+    hw_capture: bool,
+    // Capture-start native-sample position: the device's stream starts from
+    // zero, so `hw_encode` timestamps are relative to this.
+    hw_base: u64,
+    // Encoded bytecode waiting to be drained by `hw_poll`.
+    hw_pending: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -1115,6 +1148,9 @@ impl M86PlayerWasm {
             adpcm_a_gain: 100,
             adpcm_b_gain: 100,
             music_gain: 1.0,
+            hw_capture: false,
+            hw_base: 0,
+            hw_pending: Vec::new(),
         }
     }
 
@@ -1177,6 +1213,11 @@ impl M86PlayerWasm {
     /// Render `frames` stereo frames (interleaved i16 L/R) at the chip's
     /// 44 100 Hz output rate, advancing the driver and the chip in lockstep.
     /// With nothing loaded, returns silence.
+    ///
+    /// Under hardware passthrough (`set_hw_capture`) the local buffer stays
+    /// silent: the chip clock still advances (through `advance_output`, so
+    /// capture timestamps track musical time) and the driver's writes are
+    /// logged for `hw_poll`, while the device's real YM2608 synthesizes.
     pub fn generate(&mut self, frames: usize) -> Vec<i16> {
         let mut buf = vec![0i16; frames.saturating_mul(2)];
         if let Some(driver) = self.driver.as_mut() {
@@ -1186,8 +1227,25 @@ impl M86PlayerWasm {
                 let next = driver.samples_until_next_tick(RATE) as usize;
                 let chunk = next.min(frames - done).max(1);
                 driver.render(&mut self.chip, chunk as u32, RATE);
-                self.chip.generate(&mut buf[done * 2..(done + chunk) * 2], chunk as u32);
+                if self.hw_capture {
+                    // Hardware passthrough: no local samples — advance the
+                    // chip clock so the captured write timestamps (and the
+                    // position invariant `generate` relies on) track musical
+                    // time while the device synthesizes.
+                    self.chip.advance_output(chunk as u32, RATE);
+                } else {
+                    self.chip.generate(&mut buf[done * 2..(done + chunk) * 2], chunk as u32);
+                }
                 done += chunk;
+            }
+        }
+        // Hardware passthrough: encode whatever the chip logged this block
+        // and queue it for `hw_poll`. Runs after the loop so the writes above
+        // are already in the log.
+        if self.hw_capture {
+            let log = self.chip.take_write_log();
+            if !log.is_empty() {
+                self.hw_pending.extend(mixer::hw_encode(&log, self.hw_base));
             }
         }
         // Apply the overall music trim (the game's per-track loudness
@@ -1199,6 +1257,47 @@ impl M86PlayerWasm {
             }
         }
         buf
+    }
+
+    /// Toggle MegaGRRL hardware passthrough (see the `hw_capture` field).
+    ///
+    /// Turning capture on mid-track detaches the driver
+    /// ([`pmd::Driver::detach`]), so the next render re-applies the init-time
+    /// chip writes and the device receives the current patch/tempo state
+    /// instead of a reset chip. Turning it off stops logging; the chip clock
+    /// has been advanced through [`opna::Opna::advance_output`] all along, so
+    /// local playback resumes in sync. A freshly loaded driver applies its
+    /// init writes on the first render anyway, so `detach` is only load-
+    /// bearing when capture starts partway through a track.
+    pub fn set_hw_capture(&mut self, on: bool) {
+        if on == self.hw_capture {
+            return;
+        }
+        self.hw_capture = on;
+        self.hw_pending.clear();
+        if on {
+            if let Some(d) = self.driver.as_mut() {
+                d.detach();
+            }
+        }
+        self.chip.set_trace_writes(on);
+        self.chip.take_write_log();
+        if on {
+            self.hw_base = self.chip.position().1;
+        }
+    }
+
+    /// Whether hardware passthrough is active.
+    pub fn hw_capture_on(&self) -> bool {
+        self.hw_capture
+    }
+
+    /// Drain the encoded MegaGRRL bytecode captured since the last poll
+    /// (empty when capture is off or nothing new happened). The page chunks
+    /// it into ≤480-byte CMD packets and sends them stop-and-wait
+    /// (`external/MegaGRRL/poc/PROTOCOL.md` §4).
+    pub fn hw_poll(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.hw_pending)
     }
 
     /// Output rate in Hz (the chip's configured rate). `generate()` emits at
@@ -1301,5 +1400,49 @@ mod tests {
         // Bad bytes are rejected, not panicked on.
         let mut bad = M86PlayerWasm::new();
         assert!(bad.load(b"not an m86", &[]).is_err());
+    }
+
+    #[test]
+    fn m86_player_wasm_hw_capture_emits_bytecode() {
+        // Env-gated: needs a real module (same source as the on-page tool).
+        // Mirrors the engine mixer's hardware passthrough: with capture on the
+        // local buffer goes silent and the chip's register writes are encoded
+        // into MegaGRRL bytecode for `hw_poll`.
+        let dir = match std::env::var("PMD_GAME_DIR") {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let m86 = std::fs::read(format!("{dir}/YUNO152B.M86")).expect("read module");
+        let kit = std::fs::read(format!("{dir}/kit.bin")).unwrap_or_default();
+
+        let mut p = M86PlayerWasm::new();
+        p.load(&m86, &kit).expect("load");
+
+        // Capture off: local audio renders, nothing is captured.
+        assert!(!p.hw_capture_on());
+        let out = p.generate(44_100);
+        let peak = out.iter().map(|s| s.abs()).max().unwrap_or(0);
+        assert!(peak > 100, "local playback renders sound (peak {peak})");
+        assert!(p.hw_poll().is_empty(), "no bytecode while capture is off");
+
+        // Capture on: local output is silent, the chip's writes are captured.
+        // The driver was detached, so the next render re-applies the init-time
+        // writes — the first captured write is therefore a port-0 register
+        // write (opcode 0x56), never a forbidden stream command.
+        p.set_hw_capture(true);
+        assert!(p.hw_capture_on());
+        let out2 = p.generate(44_100);
+        assert!(out2.iter().all(|s| *s == 0), "local output silent under capture");
+        let bc = p.hw_poll();
+        assert!(!bc.is_empty(), "capture produced bytecode");
+        assert!(bc[0] == 0x56 || bc[0] == 0x57, "first opcode is a chip write, got {:02x}", bc[0]);
+        // Draining twice yields nothing new (the log was already taken).
+        assert!(p.hw_poll().is_empty(), "hw_poll drains the pending bytecode");
+
+        // Capture off again: local playback resumes in sync.
+        p.set_hw_capture(false);
+        let out3 = p.generate(44_100);
+        let peak3 = out3.iter().map(|s| s.abs()).max().unwrap_or(0);
+        assert!(peak3 > 100, "local playback resumes after capture (peak {peak3})");
     }
 }

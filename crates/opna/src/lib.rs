@@ -377,6 +377,43 @@ impl Opna {
         std::mem::take(&mut self.write_log)
     }
 
+    /// Current output / native sample positions (the counters [`Opna::generate`]
+    /// maintains; see its docs). Exposed for hardware-passthrough capture,
+    /// which syncs its own tick counter to the chip's timeline when a session
+    /// starts mid-playback.
+    pub fn position(&self) -> (u64, u64) {
+        (self.gen_out, self.gen_nat)
+    }
+
+    /// The host output rate [`Opna::generate`] renders at, Hz. The VGM
+    /// hardware passthrough needs it to advance the clock at the same rate
+    /// [`Opna::advance_output`] would.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Advance the output/native position counters by `frames` output samples
+    /// at `sample_rate`, without clocking the engine or producing samples.
+    ///
+    /// Hardware passthrough (the MegaGRRL bridge) needs the write-log
+    /// timestamps to track musical time while the emulated audio is never
+    /// mixed — the PLAY6 driver port is write-only towards the chip, so its
+    /// engine state is irrelevant while passthrough is active. The counters
+    /// stay on the same rational curve [`Opna::generate`] maintains
+    /// (`gen_nat == (gen_out - 1) * NATIVE_RATE / sample_rate + 2`), so a
+    /// later `generate()` call still advances the engine by exactly its own
+    /// output span — playback resumes cleanly when passthrough is toggled
+    /// off.
+    pub fn advance_output(&mut self, frames: u32, sample_rate: u32) {
+        if frames == 0 {
+            return;
+        }
+        let rate = u64::from(sample_rate.max(1));
+        let nat = u64::from(NATIVE_RATE);
+        self.gen_out = self.gen_out.wrapping_add(frames as u64);
+        self.gen_nat = ((self.gen_out - 1) * nat) / rate + 2;
+    }
+
     /// Load an OPNA drum/sample ROM image into the ADPCM sample memory.
     ///
     /// Follows how the open-source PC-98 players do it (libopna / 98fmplayer
@@ -896,6 +933,36 @@ mod tests {
         let opna = Opna::new();
         assert_eq!(opna.irq_enable, 0x1f);
         assert_eq!(opna.flag_control, 0x1c);
+    }
+
+    #[test]
+    fn advance_output_stamps_writes_and_stays_on_the_generate_curve() {
+        let mut opna = Opna::new();
+        opna.set_trace_writes(true);
+        // 4410 output samples at 44 100 Hz: gen_nat must land exactly where
+        // generate() would have left it — ((4410-1)*998400)/44100 + 2.
+        opna.advance_output(4410, 44_100);
+        assert_eq!(opna.position(), (4410, 99_819));
+        // Writes stamped after the advance carry the advanced position, so a
+        // passthrough capture sees them in musical order.
+        opna.write(0, 0x28);
+        opna.write(1, 0xf0);
+        let log = opna.take_write_log();
+        assert_eq!(log, vec![(99_819, 0x28, 0xf0)]);
+        // A generate() call after the advance still advances the engine by
+        // its own output span (the debug-asserted position invariant holds):
+        // gen_nat moves to ((4410+128-1)*998400)/44100 + 2 = 102_717.
+        let mut buf = vec![0i16; 128 * 2];
+        opna.generate(&mut buf, 128);
+        assert_eq!(opna.position().0, 4410 + 128);
+        assert_eq!(opna.position().1, 102_717);
+    }
+
+    #[test]
+    fn advance_output_zero_is_a_noop() {
+        let mut opna = Opna::new();
+        opna.advance_output(0, 44_100);
+        assert_eq!(opna.position(), (0, 0));
     }
 
     #[test]

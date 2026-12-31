@@ -134,6 +134,45 @@ app.get('/api/m86-list', async (_req, res) => {
 const VERSION_MEMO_MS = 5000;
 let versionMemo = { at: 0, value: null };
 
+// Build info for the page footer. Static serving has no build step, so the
+// de-facto "version" is the newest mtime among the files the page loads
+// (frontend sources + wasm output): any edit to a served file changes it,
+// which is exactly what "am I running a new version?" needs to answer.
+// Reported together with this process's uptime (a server restart shows even
+// when no frontend file changed). Memoized: the footer polls nothing, but
+// the endpoint may be hit on every reload.
+const BUILD_MEMO_MS = 5000;
+let buildMemo = { at: 0, value: null };
+const SERVER_START_MS = Date.now();
+async function buildInfo() {
+  if (buildMemo.value !== null && Date.now() - buildMemo.at < BUILD_MEMO_MS) {
+    return buildMemo.value;
+  }
+  let newest = 0;
+  for (const root of [__dirname, WASM_DIR]) {
+    let entries;
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch {
+      continue; // missing dir (fresh checkout): skip
+    }
+    for (const e of entries) {
+      if (!e.isFile() || !/\.(js|html|css|wasm)$/i.test(e.name)) continue;
+      const s = await stat(join(root, e.name));
+      if (s.mtimeMs > newest) newest = s.mtimeMs;
+    }
+  }
+  buildMemo = { at: Date.now(), value: newest ? new Date(newest).toISOString() : null };
+  return buildMemo.value;
+}
+app.get('/api/build-info', async (_req, res) => {
+  try {
+    res.json({ code: await buildInfo(), serverUpMs: Date.now() - SERVER_START_MS });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 async function gameFilesVersion() {
   if (versionMemo.value !== null && Date.now() - versionMemo.at < VERSION_MEMO_MS) {
     return versionMemo.value;
@@ -146,6 +185,7 @@ async function gameFilesVersion() {
     for (const entry of entries) {
       const p = join(dirPath, entry.name);
       if (entry.isFile()) {
+        if (isLegacyMusicFile(entry.name)) continue; // fingerprint what is served
         const s = await stat(p);
         lines.push(`${prefix}${entry.name}\t${s.size}\t${Math.round(s.mtimeMs)}`);
       } else if (entry.isDirectory()) {
@@ -182,6 +222,18 @@ function resolveGamePath(name) {
     throw new Error(`invalid path: ${name}`);
   }
   return resolved;
+}
+
+// Legacy music artifacts: MUSIC.ARC (the ~1.7 GB PC-98 BGM wav archive) and
+// loose top-level *.WAV files (old SE extracts, oggjack.wav). The OPNA/M86
+// port replaced both: BGM plays from M86 modules (/m86) and SE from the SFX/
+// wavs (/sfx), so nothing ever reads these again. They are excluded from the
+// file list, the version fingerprint and WS downloads so no client re-fetches
+// the archive; the wasm engine never opened them anyway.
+function isLegacyMusicFile(name) {
+  if (name.includes('/')) return false;
+  const lower = name.toLowerCase();
+  return lower === 'music.arc' || lower.endsWith('.wav');
 }
 
 async function dirStats(dirPath) {
@@ -225,6 +277,7 @@ wss.on('connection', (ws) => {
     const dirs = [];
     for (const entry of entries) {
       if (entry.isFile()) {
+        if (isLegacyMusicFile(entry.name)) continue; // not served anymore
         const s = await stat(join(GAMES_DIR, entry.name));
         files.push({ name: entry.name, size: s.size });
       } else if (entry.isDirectory()) {
@@ -239,6 +292,10 @@ wss.on('connection', (ws) => {
   // Resolves when the file has been fully sent, errored, or aborted.
   function streamFile(name) {
     return new Promise((resolvePromise) => {
+      if (isLegacyMusicFile(name)) {
+        sendJson({ type: 'error', name, message: 'legacy music files are no longer served (OPNA/M86 playback replaced them)' });
+        return resolvePromise();
+      }
       let filePath;
       try {
         filePath = resolveGamePath(name);

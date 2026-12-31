@@ -27,6 +27,7 @@
 import { hwLink } from './hw-link.js';
 
 const CHUNK = 4096;     // frames generated per refill
+const HW_RACE_INFLIGHT = 4; // generate requests in flight while racing capture to the device
 const BUF_CAP = 16384;  // initial source-buffer capacity, in frames
 const DROP_KEEP = 1024; // frames kept when dropping the consumed prefix
 
@@ -80,6 +81,7 @@ export class VgmPlayerTool {
     this.need = CHUNK + 8;   // source frames to keep buffered
     this.target = 0;         // source frames buffered ahead (set on play)
     this.topUpTimer = null;  // async buffer top-up loop handle
+    this.hwRace = null;      // hardware-mode capture race loop handle
     this.ended = false;
     this.onEnded = null;     // status callback when the stream runs out
     this.gains = {};         // per-unit mixer percent, reapplied on every load
@@ -99,9 +101,14 @@ export class VgmPlayerTool {
     hwLink.register('m86', {
       onStatus: (state, detail) => {
         if (this.onHwStatus) this.onHwStatus(state, detail);
+        // A lost link mid-playback must not look like playback: the race
+        // would silently drop every block. Stop it; Play restarts cleanly
+        // (and re-STARTs the device) once the link is back.
+        if (state === 'down' && this.hwRace) this.stop();
       },
       onStandDown: (by) => {
         this.hwOn = false;
+        this.stop(); // a capture race must not keep rendering for a lost link
         if (this.worker) this.worker.postMessage({ type: 'hw', on: false });
         if (this.onHwStandDown) this.onHwStandDown(by);
       },
@@ -171,7 +178,10 @@ export class VgmPlayerTool {
     // generate reply: { id, audio (transferable ArrayBuffer|null), done, hw? }
     this.pendingGen--;
     this.streamDone = msg.done;
-    if (msg.audio) this.appendAudio(new Int16Array(msg.audio));
+    // In hardware mode the local audio is muted and the device's chip clock is
+    // the master: drop the rendered PCM (it would only grow the source buffer
+    // without ever being heard) and keep just the bytecode.
+    if (msg.audio && !this.hwOn) this.appendAudio(new Int16Array(msg.audio));
     // Hardware passthrough: feed this block's bytecode to the shared link.
     // It queues off the pump's path, so audio never stalls. The hwOn gate
     // drops blocks still in flight when capture was turned off or the link
@@ -245,6 +255,15 @@ export class VgmPlayerTool {
     if (!ctx) ctx = this.ctx = new AudioContext();
     this.ctx = ctx;
     if (ctx.state === 'suspended') ctx.resume();
+    // Hardware mode: no audio pump at all — the device's chips are the only
+    // output, and the capture race below feeds them ahead of real time.
+    if (this.hwOn) {
+      // Idempotent START: re-arms the device after a Stop() halted its driver
+      // (and after any external stand-down), so Play always begins clean.
+      await hwLink.acquire('m86');
+      this.startHwRace();
+      return;
+    }
     this.ratio = this.rate / ctx.sampleRate;
     this.need = Math.ceil(2048 * Math.max(this.ratio, 1)) + 8;
     // Pre-buffer ~0.5 s in the worker before the pump starts, so the audio
@@ -261,6 +280,7 @@ export class VgmPlayerTool {
   // Stop the pump. The loaded track is kept; Play restarts it from the top.
   stop() {
     this.stopTopUp();
+    if (this.hwRace) { clearTimeout(this.hwRace); this.hwRace = null; }
     if (this.processor) {
       try { this.processor.disconnect(); } catch { /* already gone */ }
       this.processor.onaudioprocess = null;
@@ -286,6 +306,36 @@ export class VgmPlayerTool {
 
   stopTopUp() {
     if (this.topUpTimer) { clearTimeout(this.topUpTimer); this.topUpTimer = null; }
+  }
+
+  // Hardware-mode capture race: render the module as fast as the worker can
+  // and push every block's bytecode to the device, instead of pacing capture
+  // to the (muted) audio clock. The bytecode is self-timed — the device's
+  // driver executes waits off its own chip clock — so arriving early is free,
+  // and the 40 KB device queue plus stop-and-wait flow control absorb worker
+  // and main-thread jitter that used to starve the chips and pulse the music.
+  startHwRace() {
+    this.stopTopUp();
+    this.streamDone = false;
+    this.ended = false;
+    const tick = () => {
+      if (!this.hwOn) { this.hwRace = null; return; } // capture toggled off mid-race
+      let guard = 4;
+      while (!this.streamDone && this.pendingGen < HW_RACE_INFLIGHT && guard-- > 0) {
+        this.requestGenerate(CHUNK);
+      }
+      if (this.streamDone && this.pendingGen === 0) {
+        // Whole module handed to the device; it is finishing from its buffer.
+        this.hwRace = null;
+        if (!this.ended) {
+          this.ended = true;
+          if (this.onEnded) this.onEnded();
+        }
+        return;
+      }
+      this.hwRace = setTimeout(tick, 5);
+    };
+    this.hwRace = setTimeout(tick, 0);
   }
 
   reset() {
@@ -343,23 +393,28 @@ export class VgmPlayerTool {
 
   // ---- MegaGRRL hardware passthrough --------------------------------------
 
-  // Take the shared serial link and turn capture on. Must run inside a user
-  // gesture (the checkbox change): acquire() calls WebSerial's requestPort
-  // synchronously, and the gesture is what it needs. If the link is already
-  // up (the Audio panel owns it) no second picker/open happens — the device
-  // is handed over and START resets the chips. The worker stores the flag and
-  // applies it to the live player (and to any player loaded later).
+  // Take the shared serial link (a device must already be selected via the
+  // "Select device…" button — acquire() never pops the picker) and turn
+  // capture on. START resets the device's chips, so a previous owner is stood
+  // down first. The worker stores the flag and applies it to the live player
+  // (and to any player loaded later).
   async enableHw() {
     await hwLink.acquire('m86');
     this.hwOn = true;
     await this.ensureWorker(); // wasm up before we message it
     this.worker.postMessage({ type: 'hw', on: true });
+    // Speaker playback and push-to-device are mutually exclusive: capture
+    // mutes the local output and the worker's position would jump, so stop
+    // any running pump — Play restarts cleanly in hardware mode.
+    if (this.processor) this.stop();
   }
 
-  // Turn capture off and release the link. Local playback resumes in sync
-  // (the chip clock advanced through the whole capture).
+  // Turn capture off and release the link. A race in flight fed a
+  // half-rendered player state, so stop cleanly; Play reloads from the top.
   async disableHw() {
+    const racing = !!this.hwRace;
     this.hwOn = false;
+    if (racing) this.stop();
     if (this.worker) this.worker.postMessage({ type: 'hw', on: false });
     await hwLink.release('m86');
   }
@@ -379,7 +434,9 @@ export function initVgmPlayer(callEngine) {
   const tool = new VgmPlayerTool();
   tool.callEngine = callEngine;
   tool.onEnded = () => {
-    status.textContent = `${tool.name}: ended (${fmtTime(tool.elapsed())})`;
+    status.textContent = tool.hwOn
+      ? `${tool.name}: pushed to MegaGRRL — device is finishing its buffer`
+      : `${tool.name}: ended (${fmtTime(tool.elapsed())})`;
   };
 
   // Channel mixer: one slider per unit, seeded from localStorage and
@@ -420,15 +477,21 @@ export function initVgmPlayer(callEngine) {
     status.textContent = 'gains reset to 100%';
   });
 
-  // MegaGRRL hardware passthrough toggle. The change event is the user
-  // gesture WebSerial needs. While on, the module's chip writes go to the
-  // device's real YM2608 and local output is silent; off restores local
-  // playback. The serial link is shared with the Audio panel's toggle
-  // (hw-link.js): enabling this takes the device from the engine, which
-  // stands down (its toggle unchecks itself); enabling the engine's toggle
-  // takes it back.
+  // MegaGRRL hardware passthrough. Device selection is its own step (the
+  // "Select device…" button — WebSerial's picker needs a user gesture, and
+  // the checkbox must not double as the picker). While the box is checked the
+  // module's chip writes go to the device's real YM2608 and local output is
+  // silent; if the device is not connected, Play is BLOCKED with an error —
+  // there is deliberately no silent fallback to the speakers. The serial link
+  // is shared with the Audio panel's toggle (hw-link.js): enabling this takes
+  // the device from the engine, which stands down (its toggle unchecks
+  // itself); enabling the engine's toggle takes it back.
   const hwToggle = document.getElementById('vgm-hw-output');
+  const hwSelect = document.getElementById('vgm-hw-select');
   const hwStatus = document.getElementById('vgm-hw-status');
+  const hwConnectedText = () => (tool.processor
+    ? 'connected — music to device'
+    : 'connected — press Play to send this module to the device');
   if (hwToggle) {
     tool.onHwStatus = (state, detail) => {
       if (hwStatus) hwStatus.textContent = detail ? `${state}: ${detail}` : state;
@@ -439,24 +502,55 @@ export function initVgmPlayer(callEngine) {
     };
     hwToggle.addEventListener('change', async () => {
       if (hwToggle.checked) {
+        if (!hwLink.connected) {
+          // No device picked yet: record the intent (stay checked) and say
+          // what to do. Play stays blocked until the link is up.
+          if (hwStatus) hwStatus.textContent = 'no MegaGRRL device selected — click "Select device…" first; Play will not fall back to the speakers';
+          return;
+        }
         try {
           await tool.enableHw();
-          // Say what will actually happen: capture only carries audio while
-          // this panel's pump runs — connecting with nothing playing sends
-          // silence (the chip writes only start at Play).
-          if (hwStatus) {
-            hwStatus.textContent = tool.processor
-              ? 'connected — music to device'
-              : 'connected — press Play to send this module to the device';
-          }
+          if (hwStatus) hwStatus.textContent = hwConnectedText();
         } catch (e) {
           console.error('[hw] m86: connect failed', e);
-          hwToggle.checked = false;
+          // Stay checked (the intent stands); Play is blocked until this
+          // clears — e.g. pick a device, or select "Live Stream" on the box.
           if (hwStatus) hwStatus.textContent = String(e.message || e);
         }
       } else {
         await tool.disableHw();
         if (hwStatus) hwStatus.textContent = '';
+      }
+    });
+  }
+  if (hwSelect) {
+    hwSelect.addEventListener('click', async () => {
+      hwSelect.disabled = true; // ECHO verification can take up to 25 s
+      try {
+        const r = await hwLink.selectDevice();
+        if (r === 'disconnected') {
+          if (hwToggle?.checked) {
+            hwToggle.checked = false;
+            await tool.disableHw().catch(() => {});
+          }
+          if (hwStatus) hwStatus.textContent = 'MegaGRRL disconnected';
+          return;
+        }
+        if (hwStatus) hwStatus.textContent = 'MegaGRRL selected — tick "music to MegaGRRL" to route audio';
+        // Box already checked (intent recorded while nothing was selected)?
+        // Connect now — acquire() needs no picker, so no gesture required.
+        if (hwToggle?.checked && !tool.hwOn) {
+          try {
+            await tool.enableHw();
+            if (hwStatus) hwStatus.textContent = hwConnectedText();
+          } catch (e) {
+            if (hwStatus) hwStatus.textContent = String(e.message || e);
+          }
+        }
+      } catch (e) {
+        if (hwStatus) hwStatus.textContent = String(e.message || e);
+      } finally {
+        hwSelect.disabled = false;
       }
     });
   }
@@ -485,6 +579,12 @@ export function initVgmPlayer(callEngine) {
   }
 
   playBtn.addEventListener('click', () => {
+    // MegaGRRL output requested but the link is down: fail loudly instead of
+    // playing on the speakers (the box stays checked; fix the link, then Play).
+    if (hwToggle?.checked && !tool.hwOn) {
+      status.textContent = `blocked: MegaGRRL output is on but not connected — ${hwStatus?.textContent || 'select the device, then try again'}`;
+      return;
+    }
     // Create/resume the AudioContext synchronously: the click is the user
     // gesture the autoplay policy wants (same reasoning as audio.js).
     if (!tool.ctx) tool.ctx = new AudioContext();
@@ -512,6 +612,9 @@ export function initVgmPlayer(callEngine) {
 
   stopBtn.addEventListener('click', () => {
     tool.stop();
+    // Hardware mode: halt the device too, or the last note it was given
+    // rings forever (the chip sustains until told otherwise).
+    if (tool.hwOn) hwLink.stopPlayback('m86');
     status.textContent = tool.name ? `stopped ${tool.name}` : 'stopped';
   });
 

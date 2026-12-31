@@ -55,14 +55,36 @@ export class GameFileDownloader {
     this.reconnectTimer = null;
     this.onUpdate = null;         // called after aggregate progress changes
 
+    // The subset of server files the page actually plans to use (archives +
+    // first save slot for the chosen variant). "Download all" fetches only
+    // these; everything else on the server is legacy or opt-in (voice).
+    this.needed = new Set();
+    // WS lifecycle: the socket exists only for downloads. It opens on demand
+    // (ensureOpen) and closes itself once the list + freshness check verified
+    // the cache, so an idle page holds no socket. `wantOpen` distinguishes an
+    // intentional close from a dropped connection (only the latter retries).
+    this.wantOpen = false;
+    this.connecting = null;
+    this._openResolve = null;
+    this._openReject = null;
+
     // Freshness state: the server's game-files fingerprint we cached
     // against. Set when the endpoint's fingerprint changes; committed to
     // localStorage once everything is cached again (commitVersion).
     this.pendingVersion = null;
   }
 
+  // Declare which server files the page plans to use (main.js sets this per
+  // game variant). Downloads and the "all done" state key off this set.
+  setNeeded(names) {
+    this.needed = new Set(names);
+  }
+
   async init() {
     await this.openIndexedDB();
+    // Open eagerly at boot (wantOpen so a failed first open retries), then
+    // the post-verification close() puts the socket back to idle.
+    this.wantOpen = true;
     this.connect();
   }
 
@@ -271,6 +293,8 @@ export class GameFileDownloader {
       this.log('WebSocket connected');
       this.setStatus('Connected');
       this.send({ type: 'list' });
+      const r = this._openResolve; this._openResolve = null; this._openReject = null;
+      if (r) r();
     };
 
     this.ws.onmessage = (event) => {
@@ -286,11 +310,59 @@ export class GameFileDownloader {
     this.ws.onclose = () => {
       this.connected = false;
       this.current = null;
-      this.setStatus('Disconnected — retrying in 2s');
-      this.log('WebSocket closed');
+      const rj = this._openReject; this._openResolve = null; this._openReject = null;
+      if (rj) rj(new Error('WebSocket closed before it opened'));
       clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = setTimeout(() => this.connect(), 2000);
+      if (this.wantOpen) {
+        // A download needed the socket and it dropped: retry.
+        this.setStatus('Disconnected — retrying in 2s');
+        this.log('WebSocket closed');
+        this.reconnectTimer = setTimeout(() => this.connect(), 2000);
+      } else {
+        // Intentional close (cache verified, nothing downloading): stay down.
+        this.setStatus('Idle — socket closed (reopens for downloads)');
+      }
     };
+  }
+
+  // Open the socket on demand (the only reason it exists is downloading).
+  // Resolves once connected; rejects if the open fails, so callers surface it.
+  ensureOpen() {
+    if (this.connected) return Promise.resolve();
+    if (this.connecting) return this.connecting;
+    this.wantOpen = true;
+    this.connecting = new Promise((resolve, reject) => {
+      this._openResolve = resolve;
+      this._openReject = reject;
+      this.connect();
+    });
+    return this.connecting.finally(() => { this.connecting = null; });
+  }
+
+  // Close the socket deliberately: verification is done and nothing is
+  // transferring. A later download re-opens it via ensureOpen().
+  close() {
+    this.wantOpen = false;
+    clearTimeout(this.reconnectTimer);
+    try { this.ws?.close(); } catch { /* already gone */ }
+  }
+
+  // Verification finished (list + freshness check, nothing in flight): report
+  // what is still missing and let the socket go.
+  finishVerification() {
+    const missing = [...this.needed].filter(
+      (n) => !this.cached.has(n) && !this.state.get(n)?.done);
+    this.setStatus(missing.length
+      ? `Verified — missing: ${missing.join(', ')} (download to fetch)`
+      : 'Verified — all needed files cached');
+    this.close();
+  }
+
+  // Called after each completed transfer: when the queue drains and nothing
+  // is in flight, verification state is stale — re-report and close.
+  maybeFinishVerification() {
+    if (this.current || this.pendingPuts.length > 0) return;
+    if (this.connected && this.wantOpen) this.finishVerification();
   }
 
   send(obj) {
@@ -311,8 +383,12 @@ export class GameFileDownloader {
         this.renderFileList();
         this.renderOverall();
         // Freshness check against the server's game-files fingerprint
-        // (async; invalidates stale cache entries when it changed).
-        this.checkGameFilesVersion().catch((err) => this.log(`version check failed: ${err}`));
+        // (async; invalidates stale cache entries when it changed). Once it
+        // settles and nothing is transferring, verification is done: report
+        // the missing needed files and let the socket go idle.
+        this.checkGameFilesVersion()
+          .catch((err) => this.log(`version check failed: ${err}`))
+          .finally(() => this.maybeFinishVerification());
         break;
 
       case 'download-start':
@@ -412,6 +488,7 @@ export class GameFileDownloader {
       this.log(`IndexedDB write failed for ${name}: ${err}`);
     }
     this.renderOverall();
+    this.maybeFinishVerification();
   }
 
   async onDirComplete(msg) {
@@ -425,48 +502,48 @@ export class GameFileDownloader {
     this.dirDone.add(name);
     this.updateDirRow(name, true);
     this.renderOverall();
+    this.maybeFinishVerification();
   }
 
   // ---------------------------------------------------------------- Actions
 
-  // Queue every file that is not already cached or finished. The server
-  // serializes downloads per connection, so this streams one file at a time.
-  downloadAll() {
+  // Queue every NEEDED file that is not already cached or finished. The
+  // server serializes downloads per connection, so this streams one file at
+  // a time. Legacy music files are gone from the server entirely; voice dirs
+  // stay opt-in via their own button.
+  async downloadAll() {
+    await this.ensureOpen();
     let queued = 0;
-    for (const file of this.files) {
-      const key = `f:${file.name}`;
+    for (const name of this.needed) {
+      const key = `f:${name}`;
       if (this.queued.has(key)) continue;
-      if (this.cached.has(file.name) || this.state.get(file.name)?.done) continue;
+      if (this.cached.has(name) || this.state.get(name)?.done) continue;
       this.queued.add(key);
-      this.send({ type: 'download', name: file.name });
+      this.send({ type: 'download', name });
       queued++;
     }
-    for (const dir of this.dirs) {
-      const key = `d:${dir.name}`;
-      if (this.queued.has(key)) continue;
-      if ((this.cachedDirCounts.get(dir.name) || 0) >= dir.count || this.dirDone.has(dir.name)) continue;
-      this.queued.add(key);
-      this.send({ type: 'download-dir', name: dir.name });
-      queued++;
-    }
-    this.log(`Queued ${queued} item(s) for download`);
+    this.log(`Queued ${queued} needed file(s) for download`);
+    if (queued === 0) this.maybeFinishVerification();
   }
 
+  // Everything the page plans to use is cached (or done in flight).
   allDone() {
-    const filesDone = this.files.every((f) =>
-      this.cached.has(f.name) || this.state.get(f.name)?.done);
-    const dirsDone = this.dirs.every((d) =>
-      this.dirDone.has(d.name) || (this.cachedDirCounts.get(d.name) || 0) >= d.count);
-    return this.files.length + this.dirs.length > 0 && filesDone && dirsDone;
+    if (this.needed.size === 0) return false;
+    for (const name of this.needed) {
+      if (!this.cached.has(name) && !this.state.get(name)?.done) return false;
+    }
+    return true;
   }
 
   // Per-file button (debug mode): ask the server to stream one file.
-  downloadOne(name) {
+  async downloadOne(name) {
+    await this.ensureOpen();
     this.send({ type: 'download', name });
   }
 
   // Per-directory button (debug mode): stream every entry under the prefix.
-  downloadDirOne(dir) {
+  async downloadDirOne(dir) {
+    await this.ensureOpen();
     this.send({ type: 'download-dir', name: dir });
   }
 
@@ -477,7 +554,8 @@ export class GameFileDownloader {
   // plays clips from the dev server's /voice route as they come up.
 
   // Bulk download: queue the three voice directories from the server.
-  downloadVoice() {
+  async downloadVoice() {
+    await this.ensureOpen();
     let queued = 0;
     for (const dir of VOICE_DIRS) {
       if (!this.dirs.some((d) => d.name === dir)) continue;

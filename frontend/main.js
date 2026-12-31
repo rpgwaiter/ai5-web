@@ -75,9 +75,10 @@ const hwStatusEl = document.getElementById('hw-status');
 function renderHwStatus() {
   if (hwStatusEl) hwStatusEl.textContent = hwErr;
 }
-// Hardware output toggle. WebSerial needs a user gesture and the checkbox
-// change is one. Enabling captures the current track's chip state (the
-// engine re-applies the driver's init writes mid-song); disabling stops
+// Hardware output toggle. Device selection is separate (the "Select device…"
+// button below runs the WebSerial picker); this checkbox only routes an
+// already-selected link. Enabling captures the current track's chip state
+// (the engine re-applies the driver's init writes mid-song); disabling stops
 // capture and resets the device's chips.
 const hwToggle = document.getElementById('hw-output');
 hwLink.register('engine', {
@@ -101,6 +102,15 @@ hwLink.register('engine', {
 if (hwToggle) {
   hwToggle.addEventListener('change', async () => {
     if (hwToggle.checked) {
+      if (!hwLink.connected) {
+        // No device picked yet: fail loudly instead of leaving the box
+        // checked while game music keeps playing on the speakers.
+        hwToggle.checked = false;
+        hwErr = 'no MegaGRRL device selected — click "Select device…" first ' +
+          '(game music stays on the speakers until a device is selected)';
+        renderHwStatus();
+        return;
+      }
       try {
         hwErr = '';
         await hwLink.acquire('engine');
@@ -122,6 +132,42 @@ if (hwToggle) {
     }
   });
 }
+// Dedicated device picker: opens + verifies the serial link (ECHO) without
+// touching playback. The click is the user gesture WebSerial's picker needs.
+const hwSelectBtn = document.getElementById('hw-select');
+if (hwSelectBtn) {
+  hwSelectBtn.addEventListener('click', async () => {
+    hwSelectBtn.disabled = true; // ECHO verification can take up to 25 s
+    try {
+      const r = await hwLink.selectDevice();
+      if (r === 'disconnected') {
+        hwErr = 'MegaGRRL disconnected';
+        renderHwStatus();
+        return;
+      }
+      // Box already checked (intent recorded while nothing was selected)?
+      // Route now — acquire() needs no picker, so no extra gesture required.
+      if (hwToggle?.checked && !hwOn) {
+        try {
+          hwErr = '';
+          await hwLink.acquire('engine');
+          await callEngine('mixer_set_hw_capture', [true]);
+          hwOn = true;
+        } catch (e) {
+          hwErr = String(e.message || e);
+        }
+      } else {
+        hwErr = 'MegaGRRL selected — tick "music to MegaGRRL (serial)" to route game music';
+      }
+      renderHwStatus();
+    } catch (e) {
+      hwErr = String(e.message || e);
+      renderHwStatus();
+    } finally {
+      hwSelectBtn.disabled = false;
+    }
+  });
+}
 let mixStarted = false;
 function startMixPump() {
   if (mixStarted) return;
@@ -139,6 +185,26 @@ document.addEventListener('keydown', startMixPump, { once: true });
 // stale page (cached modules or an old server build) is obvious at a glance.
 const BUILD_STAMP = 'audio-diag-v1';
 console.log(`[ui] build ${BUILD_STAMP}`);
+// Page footer build stamp: the manual tag plus the server's auto code stamp
+// (newest mtime among served frontend/wasm files) and process uptime, so a
+// stale page — cached modules or an old server — is obvious at a glance.
+fetch('/api/build-info')
+  .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+  .then((info) => {
+    const el = document.getElementById('build-stamp');
+    if (!el) return;
+    const up = Math.max(0, Math.floor((info.serverUpMs ?? 0) / 1000));
+    const upText = up >= 3600
+      ? `${Math.floor(up / 3600)}h${Math.floor((up % 3600) / 60)}m`
+      : up >= 60 ? `${Math.floor(up / 60)}m${up % 60}s` : `${up}s`;
+    const code = info.code ? new Date(info.code).toLocaleString() : 'unknown';
+    el.textContent = `build ${BUILD_STAMP} · code ${code} · server up ${upText}`;
+    console.log(`[ui] ${el.textContent}`);
+  })
+  .catch((err) => {
+    const el = document.getElementById('build-stamp');
+    if (el) el.textContent = `build ${BUILD_STAMP} · build-info unavailable (${err.message})`;
+  });
 const audioDiag = document.getElementById('audio-diag');
 // The wasm's own capture flag, polled each tick: if the page says hw on but
 // the engine's wasm says off, the worker is running a stale wasm (page loaded
@@ -634,6 +700,17 @@ const VARIANTS = {
   en: { label: 'English', mes: 'zMES.ARC', data: 'zDATA.ARC', bg: 'zBG.ARC' },
 };
 
+// The files the page actually plans to use for the selected variant: its
+// three archives plus the first save slot. The downloader's "Download all"
+// fetches only this set — legacy music files are gone from the server and
+// voice clips stay opt-in via their own button.
+function neededGameFiles() {
+  const variant = VARIANTS[variantSelect ? variantSelect.value : 'jp'] || VARIANTS.jp;
+  return [variant.mes, variant.data, variant.bg, 'FLAG00'];
+}
+downloader.setNeeded(neededGameFiles());
+variantSelect?.addEventListener('change', () => downloader.setNeeded(neededGameFiles()));
+
 // Register a cached file with the engine. `cacheName` is the file as stored
 // in IndexedDB; `engineName` is the logical name the engine reads under
 // (they differ when a variant's z* files fill the engine's fixed slots).
@@ -793,7 +870,7 @@ async function loadEngine() {
 function updateDownloadButton() {
   const allDone = downloader.allDone();
   downloadAllBtn.disabled = allDone;
-  downloadAllBtn.textContent = allDone ? 'All files cached' : 'Download all';
+  downloadAllBtn.textContent = allDone ? 'Needed files cached' : 'Download needed files';
   // Once everything is cached again, a pending game-files fingerprint (set
   // when the server's version changed and stale entries were invalidated)
   // becomes the one the cache matches.
@@ -1205,8 +1282,12 @@ function wireDisclaimer() {
 
 async function main() {
   wireDisclaimer();
-  downloadAllBtn.addEventListener('click', () => downloader.downloadAll());
-  voiceDlBtn.addEventListener('click', () => downloader.downloadVoice());
+  downloadAllBtn.addEventListener('click', () => {
+    downloader.downloadAll().catch((e) => downloader.log(`download failed: ${e}`));
+  });
+  voiceDlBtn.addEventListener('click', () => {
+    downloader.downloadVoice().catch((e) => downloader.log(`voice download failed: ${e}`));
+  });
   downloader.onUpdate = updateDownloadButton;
   runTitleBtn.addEventListener('click', runTitleScript);
   clearTraceBtn.addEventListener('click', clearTrace);

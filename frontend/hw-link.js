@@ -1,28 +1,27 @@
 // The page's single MegaGRRL serial link, shared by every hardware-passthrough
 // source (the Audio panel's engine music and the M86 player's module playback).
 //
-// A WebSerial port can only be open once: two independent clients would each
-// call requestPort()+open() on the same device, and the second open() fails
-// with "Failed to open serial port". Instead, sources register and take turns
-// OWNING the link:
+// Device selection is its own step, bound to a "Select device…" button:
+// `selectDevice()` runs the WebSerial picker (needs a user gesture), opens the
+// port and verifies it with ECHO — nothing else. Sources then take turns
+// OWNING an already-selected link:
 //
-//   * `acquire(owner)` — call it synchronously from the checkbox change event
-//     (that is the user gesture WebSerial's requestPort needs). If the link is
-//     already up it is reused — no second picker, no second open(). START is
-//     idempotent (PROTOCOL.md §4.1: stop -> reset chips -> clear stream ->
-//     start), so a new owner always begins from a clean chip state. The
-//     previous owner's `onStandDown` fires first, so its capture stops before
-//     the device resets.
+//   * `acquire(owner)` — START the session for `owner` (idempotent:
+//     PROTOCOL.md §4.1 stop -> reset chips -> clear stream -> start), so a new
+//     owner always begins from a clean chip state. Requires a device to have
+//     been selected first; it never pops the picker itself. The previous
+//     owner's `onStandDown` fires first, so its capture stops before the
+//     device resets.
 //   * `release(owner)` — a no-op unless `owner` currently owns the link (a
 //     stood-down source must not close the link out from under its thief);
-//     otherwise STOP + close.
+//     otherwise STOP, but keep the port open so the device stays selected.
 //   * `feed(owner, bytes)` — bytecode from the owner only; anything else is
 //     dropped (a source that was just stood down may still have a block in
 //     flight, and its registers must not reach the device).
 //   * Link status (`onStatus`) routes to whoever owns the link.
 //
-// The link closes on the last release, so the device is free for other tools
-// and a later acquire asks for the port again.
+// The port stays open until "Select device…" is clicked again (or the device
+// is unplugged), so re-enabling a panel never re-prompts.
 
 import { MegaGRRL } from './megagrrl.js';
 
@@ -33,8 +32,7 @@ class HWLink {
     this.hw = new MegaGRRL();
     this.owner = null;             // owner name, or null when the link is free
     this.handlers = new Map();     // owner -> { onStatus?, onStandDown? }
-    this.connecting = null;        // in-flight connect promise (guards races)
-    this.releasing = null;         // in-flight disconnect promise
+    this.releasing = null;         // in-flight STOP promise
   }
 
   // Register a source's callbacks. Idempotent; safe to call on every enable.
@@ -55,38 +53,66 @@ class HWLink {
     };
   }
 
+  // Dedicated device picker — bound to the "Select device…" button (a user
+  // gesture, which WebSerial's requestPort requires). Selecting only opens
+  // and verifies the link (ECHO); it does NOT start playback or take
+  // ownership. Clicking it again while a device is selected disconnects.
+  async selectDevice() {
+    if (this.releasing) await this.releasing.catch(() => {});
+    if (this.hw.connected) {
+      await this.hw.disconnect();
+      this.hw.onStatus = null;
+      return 'disconnected';
+    }
+    if (this.owner) throw new Error(`the ${this.label(this.owner)} panel already has the device`);
+    this.hw.onStatus = null; // no owner yet; the button reports the result itself
+    await this.hw.select();
+    return 'selected';
+  }
+
   async acquire(owner) {
     // Don't race our own recent release (toggle off, then straight back on).
     if (this.releasing) await this.releasing.catch(() => {});
-    // Don't double-request the port while another source is still connecting.
-    if (this.connecting) await this.connecting.catch(() => {});
     // Hand-over: the current owner stands down before the chips reset.
     if (this.owner && this.owner !== owner) {
       const prev = this.handlers.get(this.owner);
       this.owner = null;
       if (prev && prev.onStandDown) prev.onStandDown(owner);
     }
-    this.hw.onStatus = this._routeStatus(owner);
+    // Routing is explicit: a device must already be selected via the
+    // "Select device…" button. Never pop the picker from here — the old
+    // implicit flow made "checked but never connected" silently fall back
+    // to the speakers.
     if (!this.hw.connected) {
-      this.connecting = this.hw.connect().finally(() => { this.connecting = null; });
-      await this.connecting;
+      throw new Error('no MegaGRRL device selected — click "Select device…" first');
     }
+    this.hw.onStatus = this._routeStatus(owner);
     try {
       await this.hw.start(); // idempotent: resets the chips and clears the stream
     } catch (e) {
-      await this.hw.disconnect().catch(() => {});
+      this.hw.onStatus = null;
       throw e;
     }
     this.owner = owner;
   }
 
-  // Give up ownership. Returns the disconnect promise (optional to await).
+  // Give up ownership: stop playback but KEEP the port open, so the device
+  // stays selected for the next enable (selection lives on its own button).
   release(owner) {
     if (this.owner !== owner) return Promise.resolve(); // stolen or never owned
     this.owner = null;
     this.hw.onStatus = null;
-    this.releasing = this.hw.disconnect().finally(() => { this.releasing = null; });
+    this.releasing = this.hw.stop().finally(() => { this.releasing = null; });
     return this.releasing;
+  }
+
+  // Stop the owner's session WITHOUT releasing the port or ownership: send
+  // STOP so the device halts the driver and resets its chips — otherwise the
+  // last note written to the YM2608 rings forever after a local Stop. A later
+  // acquire() re-STARTs idempotently (PROTOCOL.md §4.1), so Play just works.
+  stopPlayback(owner) {
+    if (this.owner !== owner) return Promise.resolve();
+    return this.hw.stop().catch(() => {});
   }
 
   // Queue captured bytecode. Only the current owner's bytes get through.

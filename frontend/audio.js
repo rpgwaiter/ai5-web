@@ -74,7 +74,13 @@ export class AudioPlayer {
     const mod = map[String(name).toUpperCase()];
     if (!mod) {
       this.lastBgmErr = `no module mapped for ${name}`;
-      console.warn(`[audio] no M86 module for ${name}; music silent`);
+      // Warn once per unmapped name: BGM play events can repeat (menu loops),
+      // and a per-event warn spams the console for a documented, silent state.
+      this._noModuleWarned ??= new Set();
+      if (!this._noModuleWarned.has(name)) {
+        this._noModuleWarned.add(name);
+        console.warn(`[audio] no M86 module for ${name}; music silent`);
+      }
       return;
     }
     this.lastBgm = `${name} -> ${mod}`;

@@ -1130,6 +1130,9 @@ pub struct M86PlayerWasm {
     // Capture-start native-sample position: the device's stream starts from
     // zero, so `hw_encode` timestamps are relative to this.
     hw_base: u64,
+    // Previous encoded write's device-sample position, kept across `hw_poll`
+    // calls so chunk-boundary waits survive (see `mixer::hw_encode`).
+    hw_last: Option<u64>,
     // Encoded bytecode waiting to be drained by `hw_poll`.
     hw_pending: Vec<u8>,
 }
@@ -1150,6 +1153,7 @@ impl M86PlayerWasm {
             music_gain: 1.0,
             hw_capture: false,
             hw_base: 0,
+            hw_last: None,
             hw_pending: Vec::new(),
         }
     }
@@ -1245,7 +1249,7 @@ impl M86PlayerWasm {
         if self.hw_capture {
             let log = self.chip.take_write_log();
             if !log.is_empty() {
-                self.hw_pending.extend(mixer::hw_encode(&log, self.hw_base));
+                self.hw_pending.extend(mixer::hw_encode(&log, self.hw_base, &mut self.hw_last));
             }
         }
         // Apply the overall music trim (the game's per-track loudness
@@ -1284,6 +1288,7 @@ impl M86PlayerWasm {
         self.chip.take_write_log();
         if on {
             self.hw_base = self.chip.position().1;
+            self.hw_last = None;
         }
     }
 

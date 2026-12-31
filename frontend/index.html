@@ -402,7 +402,7 @@
     <div id="debug-panel">
       <details class="panel" open>
         <summary>Downloads</summary>
-        <button id="download-all" disabled>Download all</button>
+        <button id="download-all" disabled>Download needed files</button>
         <button id="voice-dl-btn" disabled>Download voice lines</button>
         <div class="progress-wrap overall"><div id="overall-bar" class="progress-bar"></div></div>
         <div id="overall-text">—</div>
@@ -444,6 +444,7 @@
           <label><input type="checkbox" id="hw-output"> music to MegaGRRL (serial)</label>
           <button id="mix-export-btn" type="button">export mix (4 s)</button>
         </label>
+        <div style="margin-top:4px;"><button id="hw-select" type="button" title="Pick the MegaGRRL's serial device (WebSerial picker) and verify it answers ECHO. Selection is separate from the checkbox: select once, then tick “music to MegaGRRL (serial)” to route game music. Click again to disconnect.">Select device…</button></div>
         <div id="hw-status" style="font-size:11px;color:#ffb86c;margin-top:4px;user-select:text;" title="MegaGRRL status / errors — selectable, copy freely"></div>
         <div id="audio-diag" style="font-size:11px;color:#aaa;margin-top:4px;user-select:text;"></div>
         <div id="audio-engine-note">YM2608 emulation for music (VGM rips), in-engine SE/voice mixing; per-source gains above. MegaGRRL: routes music register writes to the device's real YM2608 over WebSerial (Chrome/Edge); SE/voice stay local; ADPCM drum samples cannot cross the wire, so M86 drums are silent on the device. The device is shared with the M86 player panel's toggle — the last one enabled owns it.</div>
@@ -460,9 +461,12 @@
           <button id="vgm-gain-reset-btn" title="Reset all channel gains to 100%">Reset</button>
         </div>
         <div id="vgm-mixer" title="Per-channel output gains: FM1-6, ADPCM-A/B, SSG. These drive BOTH this tool and the in-game music chip, so tuned levels carry over to the game. 100% is the chip's original level; changes apply live and are remembered."></div>
-        <label class="debug-toggle" title="Route this module's YM2608 register writes to the MegaGRRL device's real chip over WebSerial (Chrome/Edge); local output goes silent. ADPCM drum samples cannot cross the wire, so drums are silent on the device. Shares the device with the Audio panel's toggle — enabling this hands the device to the M86 player and the Audio panel stands down.">
-          <input type="checkbox" id="vgm-hw-output"> music to MegaGRRL (serial)
-        </label>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap;">
+          <button id="vgm-hw-select" type="button" title="Pick the MegaGRRL's serial device (WebSerial picker) and verify it answers ECHO. Selection is separate from the output checkbox: select once, then tick the box to route music. Click again to disconnect.">Select device…</button>
+          <label class="debug-toggle" title="Route this module's YM2608 register writes to the MegaGRRL device's real chip over WebSerial (Chrome/Edge); local output goes silent. Requires a device picked with “Select device…” first — if it is not connected, Play is blocked rather than falling back to the speakers. ADPCM drum samples cannot cross the wire, so drums are silent on the device. Shares the device with the Audio panel's toggle — enabling this hands the device to the M86 player and the Audio panel stands down.">
+            <input type="checkbox" id="vgm-hw-output"> music to MegaGRRL (serial)
+          </label>
+        </div>
         <div id="vgm-hw-status" style="font-size:11px;color:#aaa;margin-top:2px;user-select:text;" title="Status / errors — selectable, copy freely"></div>
         <div id="vgm-status">Loading module list…</div>
       </details>
@@ -472,6 +476,7 @@
       </details>
     </div>
   </div>
+  <div id="build-stamp" style="font-size:10px;color:#666;padding:6px 2px;text-align:right;user-select:text;" title="Snapshot taken once at page load (no polling): manual build tag · newest mtime among the served frontend/wasm files (auto code stamp) · server uptime at load time. Reload to refresh.">build …</div>
   <script type="module" src="/main.js"></script>
 </body>
 </html>

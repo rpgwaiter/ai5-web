@@ -150,6 +150,9 @@ pub struct Mixer {
     /// `gen_nat` at capture start: trace timestamps are made relative to it
     /// (the device's stream starts from zero).
     hw_base: u64,
+    /// Previous encoded write's device-sample position, kept across
+    /// `hw_poll` calls so chunk-boundary waits survive (see [`hw_encode`]).
+    hw_last: Option<u64>,
     /// Encoded MegaGRRL bytecode waiting to be drained (see `hw_poll`).
     hw_pending: Vec<u8>,
 }
@@ -173,6 +176,7 @@ impl Default for Mixer {
             music_adpcm_b_gain: 100,
             hw_capture: false,
             hw_base: 0,
+            hw_last: None,
             hw_pending: Vec::new(),
         }
     }
@@ -316,6 +320,7 @@ impl Mixer {
             chip.set_trace_writes(true);
             chip.take_write_log();
             self.hw_base = chip.position().1;
+            self.hw_last = None;
         }
     }
 
@@ -343,6 +348,7 @@ impl Mixer {
             chip.take_write_log();
             if on {
                 self.hw_base = chip.position().1;
+                self.hw_last = None;
             }
         }
     }
@@ -534,7 +540,7 @@ impl Mixer {
             if let Some(chip) = self.hw_chip_mut() {
                 let log = chip.take_write_log();
                 if !log.is_empty() {
-                    self.hw_pending.extend(hw_encode(&log, self.hw_base));
+                    self.hw_pending.extend(hw_encode(&log, self.hw_base, &mut self.hw_last));
                 }
             }
         }
@@ -624,12 +630,17 @@ fn soft_clip(x: f32) -> f32 {
 /// corrupts on them (PROTOCOL.md §5.4), and the capture never logs them:
 /// they are stream commands, not chip writes.
 ///
+/// `last` is the previous write's device-sample position, kept ACROSS calls
+/// (the page polls per rendered chunk): without it every chunk's first write
+/// loses the wait spanning the chunk boundary and the device plays the track
+/// compressed by the sum of those gaps. Callers reset it together with `base`
+/// when capture starts or the timeline restarts.
+///
 /// `pub(crate)` so the standalone M86 player (`M86PlayerWasm`) reuses the
 /// exact same encoder for its hardware passthrough.
-pub(crate) fn hw_encode(log: &[(u64, u32, u8)], base: u64) -> Vec<u8> {
+pub(crate) fn hw_encode(log: &[(u64, u32, u8)], base: u64, last: &mut Option<u64>) -> Vec<u8> {
     let nat = u64::from(opna::NATIVE_RATE);
     let mut out = Vec::new();
-    let mut last: Option<u64> = None;
     for &(t, addr, data) in log {
         // Native counter -> device samples, relative to capture start,
         // rounded to nearest.
@@ -637,7 +648,7 @@ pub(crate) fn hw_encode(log: &[(u64, u32, u8)], base: u64) -> Vec<u8> {
             .saturating_mul(HW_RATE)
             .saturating_add(nat / 2)
             / nat;
-        if let Some(prev) = last {
+        if let Some(prev) = *last {
             let mut gap = dev.saturating_sub(prev);
             while gap > 0 {
                 let take = gap.min(65_535);
@@ -655,7 +666,7 @@ pub(crate) fn hw_encode(log: &[(u64, u32, u8)], base: u64) -> Vec<u8> {
         out.push(op);
         out.push(reg);
         out.push(data);
-        last = Some(dev);
+        *last = Some(dev);
     }
     out
 }
@@ -933,7 +944,7 @@ mod tests {
             (22_640, 0x100, 0x03), // ADPCM-B -> port 1, reg 0x00
             (45_280, 0x07, 0x3e),  // SSG mix
         ];
-        let out = hw_encode(&log, 0);
+        let out = hw_encode(&log, 0, &mut None);
         // t = 0: first write, no wait. 22 640 native = 1 000 device samples.
         assert_eq!(&out[0..3], &[0x56, 0x2b, 0x11]);
         assert_eq!(&out[3..6], &[0x61, 0xe8, 0x03]); // 1 000 = 0x03e8 LE16
@@ -950,7 +961,7 @@ mod tests {
         // so the encoder chains waits (3 x 65 535 + 3 395).
         let gap_nat = 200_000u64 * u64::from(opna::NATIVE_RATE) / HW_RATE;
         let log = vec![(0, 0x2b, 0x00), (gap_nat, 0x2b, 0x11)];
-        let out = hw_encode(&log, 0);
+        let out = hw_encode(&log, 0, &mut None);
         let mut i = 3;
         let mut total = 0u32;
         while out[i] == 0x61 {
@@ -966,7 +977,7 @@ mod tests {
         // Writes before the capture base collapse to "now" (the device's
         // stream starts from zero); a write exactly at base emits no wait.
         let log = vec![(998_400, 0x2b, 0x11), (998_400 + 22_640, 0x2b, 0x12)];
-        let out = hw_encode(&log, 998_400);
+        let out = hw_encode(&log, 998_400, &mut None);
         assert_eq!(out, vec![0x56, 0x2b, 0x11, 0x61, 0xe8, 0x03, 0x56, 0x2b, 0x12]);
     }
 
@@ -977,7 +988,7 @@ mod tests {
         let log: Vec<(u64, u32, u8)> = (0..200)
             .map(|i| (i * 50_000, (i % 2 == 0) as u32 * 0x100 + (i % 0x100) as u32, i as u8))
             .collect();
-        let out = hw_encode(&log, 0);
+        let out = hw_encode(&log, 0, &mut None);
         let mut i = 0;
         while i < out.len() {
             match out[i] {

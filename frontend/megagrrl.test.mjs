@@ -12,6 +12,11 @@
 //   5. feed() while disconnected is a no-op (bytecode dropped, no throw).
 //
 // Run: node frontend/megagrrl.test.mjs
+//
+// The fake device and serial stub are exported so hw-link.test.mjs can reuse
+// them; main() only runs when this file is the entry point.
+
+import { pathToFileURL } from 'node:url';
 
 import { MegaGRRL } from './megagrrl.js';
 
@@ -53,8 +58,9 @@ function crc8(bytes) {
 // with 90 EB ACKs on the readable stream. `echoDrops` ignores that many ECHO
 // packets (booting device); `cmdStatuses` scripts the status of successive
 // CMD packets (default 0 = OK), letting the test inject FULL/CRC retries.
-function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
+export function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
   const receivedCmds = [];
+  const receivedTypes = []; // every frame's type, for packet-sequence checks
   let ackCtrl = null;
   let buf = new Uint8Array(0);
 
@@ -78,6 +84,7 @@ function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
       const crc = buf[i + 5 + len];
       if (crc8(body) !== crc) { i++; continue; }     // corrupt: device stays silent
       const payload = buf.slice(i + 5, i + 5 + len);
+      receivedTypes.push(type);
       if (type === 0x01) {                            // ECHO
         if (echoDrops > 0) echoDrops--; else sendAck(type, 0x00);
       } else if (type === 0x03 || type === 0x04) {    // START / STOP
@@ -98,10 +105,10 @@ function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
     close: async () => { try { ackCtrl?.close(); } catch { /* already */ } },
     addEventListener: () => {},
   };
-  return { port, receivedCmds };
+  return { port, receivedCmds, receivedTypes };
 }
 
-function installSerial(device) {
+export function installSerial(device) {
   globalThis.navigator.serial = { requestPort: async () => device.port };
 }
 
@@ -204,4 +211,6 @@ async function main() {
   console.log('\nall megagrrl tests passed');
 }
 
-main();
+// Only auto-run when this file is the entry point (hw-link.test.mjs imports
+// the fake-device harness from here).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

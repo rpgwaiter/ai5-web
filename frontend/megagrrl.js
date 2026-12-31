@@ -59,6 +59,7 @@ export class MegaGRRL {
   constructor() {
     this.port = null;
     this.writer = null;
+    this.reader = null;
     this.ackHandler = null;
     this.readerActive = false;
     this.queue = [];          // pending CMD byte chunks (Uint8Array)
@@ -87,8 +88,9 @@ export class MegaGRRL {
   // (boot logs, noise). Garbage resilience per PROTOCOL.md §4.2.
   startReader() {
     this.readerActive = true;
+    this.reader = this.port.readable.getReader();
+    const reader = this.reader;
     (async () => {
-      const reader = this.port.readable.getReader();
       let buf = new Uint8Array(0);
       try {
         while (true) {
@@ -143,7 +145,20 @@ export class MegaGRRL {
     this.port = await navigator.serial.requestPort({
       filters: [{ usbVendorId: 0x1a86, usbProductId: 0x7523 }], // CH340G
     });
-    await this.port.open({ baudRate: BAUD });
+    try {
+      await this.port.open({ baudRate: BAUD });
+    } catch (e) {
+      // Two usual causes: the device is already open in another tab/window of
+      // this browser (a port can only be open once), or the browser process
+      // lacks permission on the node (dialout group not in its session, or a
+      // udev rule is missing — see the MegaGRRL setup notes). Keep the
+      // browser's own message so the raw error stays identifiable.
+      console.error('[megagrrl] port open failed', e);
+      throw new Error(`failed to open serial port (${e.message || e}) — ` +
+        `either another tab/window still has the device open, or the browser ` +
+        `lacks permission on it (dialout group / udev rule); close other tabs ` +
+        `or apply the udev rule, then retry`);
+    }
     this.writer = this.port.writable.getWriter();
     this.startReader();
     const deadline = Date.now() + 25000;
@@ -185,6 +200,11 @@ export class MegaGRRL {
     this.connected = false;
     try { this.writer?.releaseLock(); } catch { /* already gone */ }
     this.writer = null;
+    // Cancel the reader BEFORE closing: an active read can make close() fail
+    // and leave the port open, which would make the next open() fail with
+    // "Failed to open serial port".
+    try { await this.reader?.cancel(); } catch { /* already gone */ }
+    this.reader = null;
     try { await this.port?.close(); } catch { /* already gone */ }
     this.port = null;
   }

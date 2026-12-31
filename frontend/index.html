@@ -443,9 +443,10 @@
           <label>voice <input type="range" id="gain-voice" min="0" max="1.5" step="0.05" value="1"> <span id="gain-voice-val">100%</span></label>
           <label><input type="checkbox" id="hw-output"> music to MegaGRRL (serial)</label>
           <button id="mix-export-btn" type="button">export mix (4 s)</button>
-          <div id="audio-diag" style="font-size:11px;color:#aaa;margin-top:4px;"></div>
         </label>
-        <div id="audio-engine-note">YM2608 emulation for music (VGM rips), in-engine SE/voice mixing; per-source gains above. MegaGRRL: routes music register writes to the device's real YM2608 over WebSerial (Chrome/Edge); SE/voice stay local; ADPCM drum samples cannot cross the wire, so M86 drums are silent on the device.</div>
+        <div id="hw-status" style="font-size:11px;color:#ffb86c;margin-top:4px;user-select:text;" title="MegaGRRL status / errors — selectable, copy freely"></div>
+        <div id="audio-diag" style="font-size:11px;color:#aaa;margin-top:4px;user-select:text;"></div>
+        <div id="audio-engine-note">YM2608 emulation for music (VGM rips), in-engine SE/voice mixing; per-source gains above. MegaGRRL: routes music register writes to the device's real YM2608 over WebSerial (Chrome/Edge); SE/voice stay local; ADPCM drum samples cannot cross the wire, so M86 drums are silent on the device. The device is shared with the M86 player panel's toggle — the last one enabled owns it.</div>
       </details>
       <details class="panel" open>
         <summary>M86 player (OPNA test)</summary>
@@ -459,10 +460,10 @@
           <button id="vgm-gain-reset-btn" title="Reset all channel gains to 100%">Reset</button>
         </div>
         <div id="vgm-mixer" title="Per-channel output gains: FM1-6, ADPCM-A/B, SSG. These drive BOTH this tool and the in-game music chip, so tuned levels carry over to the game. 100% is the chip's original level; changes apply live and are remembered."></div>
-        <label class="debug-toggle" title="Route this module's YM2608 register writes to the MegaGRRL device's real chip over WebSerial (Chrome/Edge); local output goes silent. ADPCM drum samples cannot cross the wire, so drums are silent on the device. Separate from the Audio panel's toggle — only one can hold the serial port at a time.">
+        <label class="debug-toggle" title="Route this module's YM2608 register writes to the MegaGRRL device's real chip over WebSerial (Chrome/Edge); local output goes silent. ADPCM drum samples cannot cross the wire, so drums are silent on the device. Shares the device with the Audio panel's toggle — enabling this hands the device to the M86 player and the Audio panel stands down.">
           <input type="checkbox" id="vgm-hw-output"> music to MegaGRRL (serial)
         </label>
-        <div id="vgm-hw-status" style="font-size:11px;color:#aaa;margin-top:2px;"></div>
+        <div id="vgm-hw-status" style="font-size:11px;color:#aaa;margin-top:2px;user-select:text;" title="Status / errors — selectable, copy freely"></div>
         <div id="vgm-status">Loading module list…</div>
       </details>
       <details class="panel" open>

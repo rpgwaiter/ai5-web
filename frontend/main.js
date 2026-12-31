@@ -12,7 +12,7 @@
 import { GameFileDownloader } from './downloader.js';
 import { AudioPlayer } from './audio.js';
 import { OpnaEngine } from './opna.js';
-import { MegaGRRL } from './megagrrl.js';
+import { hwLink } from './hw-link.js';
 import { SaveStore, base64ToBytes } from './saves.js';
 import { StateStore } from './states.js';
 import { streamScript, streamParkedChunks, CHUNK_MS } from './streaming.js';
@@ -51,9 +51,10 @@ audioPlayer.voiceProvider = (url) => downloader.voiceClipForUrl(url);
 // Web Audio needs a user gesture, so the pump starts on the first input.
 // MegaGRRL passthrough: with hardware mode on, the engine mutes local music
 // and captures the OPNA writes instead; every rendered block also carries the
-// encoded bytecode, fed to the device's serial client (which streams it
-// stop-and-wait off the pump's path, so SE/voice never stall behind serial).
-const megagrrl = new MegaGRRL();
+// encoded bytecode, fed to the shared serial link (which streams it stop-and-
+// wait off the pump's path, so SE/voice never stall behind serial). The link
+// is shared with the M86 player's toggle (hw-link.js): whoever was enabled
+// last owns the device; the other stands down.
 let hwOn = false;
 let hwErr = '';
 const mixPump = new OpnaEngine(async (frames) => {
@@ -63,42 +64,63 @@ const mixPump = new OpnaEngine(async (frames) => {
     // failed poll must not drop the audio block.
     try {
       const bc = await callEngine('mixer_hw_poll', []);
-      if (bc && bc.length) megagrrl.feed(bc);
+      if (bc && bc.length) hwLink.feed('engine', bc);
     } catch { /* keep the audio stream alive */ }
   }
   return data;
 });
+// Hardware status/errors get their own line: the audio diag line below is
+// rewritten every second, which collapses a text selection mid-copy.
+const hwStatusEl = document.getElementById('hw-status');
+function renderHwStatus() {
+  if (hwStatusEl) hwStatusEl.textContent = hwErr;
+}
 // Hardware output toggle. WebSerial needs a user gesture and the checkbox
 // change is one. Enabling captures the current track's chip state (the
 // engine re-applies the driver's init writes mid-song); disabling stops
 // capture and resets the device's chips.
 const hwToggle = document.getElementById('hw-output');
+hwLink.register('engine', {
+  onStatus: (state, detail) => {
+    if (state === 'up') hwErr = '';
+    else if (detail) hwErr = detail;
+    renderHwStatus();
+  },
+  onStandDown: (by) => {
+    // The M86 player took the link: stop capture before its START resets
+    // the chips, so no stale game writes leak into the new source's music.
+    // Local music resumes here (capture off) — say so, it reads as "the
+    // music came back on the speakers" otherwise.
+    hwOn = false;
+    if (hwToggle) hwToggle.checked = false;
+    hwErr = `stood down — ${hwLink.label(by)} has the device; game music back on local speakers`;
+    renderHwStatus();
+    callEngine('mixer_set_hw_capture', [false]).catch(() => {});
+  },
+});
 if (hwToggle) {
   hwToggle.addEventListener('change', async () => {
     if (hwToggle.checked) {
       try {
         hwErr = '';
-        await megagrrl.connect();
-        await megagrrl.start();
+        await hwLink.acquire('engine');
         await callEngine('mixer_set_hw_capture', [true]);
         hwOn = true;
       } catch (e) {
+        console.error('[hw] engine: connect failed', e);
         hwToggle.checked = false;
         hwOn = false;
         hwErr = String(e.message || e);
-        megagrrl.disconnect().catch(() => {});
+        renderHwStatus();
       }
     } else {
       hwOn = false;
       hwErr = '';
+      renderHwStatus();
       callEngine('mixer_set_hw_capture', [false]).catch(() => {});
-      megagrrl.disconnect().catch(() => {});
+      hwLink.release('engine');
     }
   });
-  megagrrl.onStatus = (state, detail) => {
-    if (state === 'up') hwErr = '';
-    else if (detail) hwErr = detail;
-  };
 }
 let mixStarted = false;
 function startMixPump() {
@@ -118,13 +140,24 @@ document.addEventListener('keydown', startMixPump, { once: true });
 const BUILD_STAMP = 'audio-diag-v1';
 console.log(`[ui] build ${BUILD_STAMP}`);
 const audioDiag = document.getElementById('audio-diag');
+// The wasm's own capture flag, polled each tick: if the page says hw on but
+// the engine's wasm says off, the worker is running a stale wasm (page loaded
+// before the capture build) — the one way the toggle can connect yet never
+// silence local music. null = not asked yet / engine absent.
+let hwWasmOn = null;
 setInterval(() => {
   if (!audioDiag || !mixPump) return;
+  if (worker && hwOn) {
+    callEngine('mixer_hw_capture_on', []).then((v) => { hwWasmOn = !!v; }).catch(() => {});
+  } else {
+    hwWasmOn = null;
+  }
   const st = mixPump.stats;
   audioDiag.textContent =
     `build ${BUILD_STAMP} | music: ${audioPlayer.lastBgm ?? audioPlayer.lastBgmErr ?? 'none yet'}` +
     ` | pump: ${st.blocks} blk/s peak ${st.peak.toFixed(2)} underruns ${st.underruns} q${mixPump.queue.length}` +
-    ` | hw: ${hwOn ? 'on' : 'off'}${hwErr ? ` (${hwErr})` : ''}`;
+    ` | hw: ${hwOn ? 'on' : 'off'}` +
+    (hwOn && hwWasmOn === false ? ' (wasm says OFF — reload the page)' : '');
 }, 1000);
 // Mix export: record 4 s of the pump's output for offline diagnosis.
 const mixExportBtn = document.getElementById('mix-export-btn');

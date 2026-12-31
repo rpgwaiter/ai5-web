@@ -40,3 +40,36 @@ nix build .#
 ## run the dev server (will need your own game files)
 nix run .#dev-server
 ```
+
+## MegaGRRL hardware output (optional)
+
+The "music to MegaGRRL (serial)" toggles (Audio panel + M86 player) route the
+YM2608's register writes to a real device (ESP32 + CH340G) over WebSerial
+(Chrome/Edge). Each toggle routes only its own panel's music: the game's BGM
+goes through the Audio panel's toggle, the M86 player tool's tracks through
+the M86 panel's. Both toggles share one serial link (`frontend/hw-link.js`):
+whoever is enabled last owns the device, the other stands down — and its
+music resumes on the local speakers. ADPCM drum samples cannot cross the
+wire, so drums are silent on the device (FM/SSG/rhythm writes go through).
+
+If opening fails with "Failed to open serial port", it's usually one of:
+
+1. Another tab/window of the page still holds the port — close it. (A port can
+   only be open once; the two toggles themselves share the link, so they
+   can't conflict.)
+2. The browser process lacks permission on `/dev/ttyUSB0` (`root:dialout`,
+   mode 660). Group membership is snapshotted when your user session starts,
+   so adding yourself to `dialout` does not fix already-running processes —
+   and a browser launched from the (boot-time) user manager keeps the old
+   snapshot even after a desktop re-login. A udev rule sidesteps all of that:
+
+```sh
+sudo tee /etc/udev/rules.d/99-megagrrl-serial.rules >/dev/null <<'EOF'
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", MODE="0666"
+EOF
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=tty --action=change
+```
+
+Then unplug/replug the device. (Quickest possible test: `sudo chmod 666
+/dev/ttyUSB0` — resets on replug.)

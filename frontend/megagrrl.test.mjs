@@ -342,6 +342,36 @@ async function testSessionBoundaryDiscardsStaleBytecode() {
   await mg.disconnect();
 }
 
+async function testSongSwapAbortsStaleDrainAndHandsOff() {
+  // Epoch regression (hw passthrough): a drain stuck in FULL retries (device
+  // ring full) must abort the moment the queue is cleared — mid-packet, not
+  // just between chunks — so the old song's bytes stop hitting the wire after
+  // a swap. And the new song's bytes must not strand behind the `sending`
+  // guard (the stale task's drain() calls were rejected): the aborted task
+  // has to hand off to a fresh drain.
+  const device = makeDevice({ cmdStatuses: [0x03, 0x03, 0x03, 0x03] }); // 4 FULLs, then OK
+  installSerial(device);
+  const mg = new MegaGRRL();
+  await mg.select();
+  await mg.start();
+  mg.feed(new Uint8Array(960).fill(0xaa)); // song A: 2 packets
+  await sleep(150); // the drain burns FULL retries on packet A1
+  await mg.start(); // song swap: clearQueue bumps the epoch
+  mg.feed(new Uint8Array(960).fill(0xbb)); // song B: rejected by the `sending` guard
+  const ok = await waitFor(() => mg.bufferedBytes() === 0 &&
+    device.receivedCmds.some((p) => p[0] === 0xbb),
+    'swap: song B delivered after the stale drain aborted', 8000);
+  check(ok, `swap: song B delivered (got ${mg.bufferedBytes()} B queued, ` +
+    `${device.receivedCmds.length} packets received)`);
+  // No A bytes on the wire after the first B byte: the aborted drain never
+  // rewrote its stale packet past the boundary.
+  const firstB = device.receivedCmds.findIndex((p) => p[0] === 0xbb);
+  const lastA = device.receivedCmds.map((p) => p[0]).lastIndexOf(0xaa);
+  check(firstB >= 0 && lastA < firstB,
+    'swap: stale song A bytes stop hitting the wire at the boundary');
+  await mg.disconnect();
+}
+
 async function testFeedWhileDisconnectedIsNoop() {
   const device = makeDevice();
   installSerial(device);
@@ -455,6 +485,7 @@ async function main() {
   await testBufferedBytesAccountsQueue();
   await testQueueOverflowDropsBacklog();
   await testSessionBoundaryDiscardsStaleBytecode();
+  await testSongSwapAbortsStaleDrainAndHandsOff();
   await testFeedWhileDisconnectedIsNoop();
   await testPickerDismissedFallsBackToGrantedPort();
   await testPickerDismissedNoGrantedPort();

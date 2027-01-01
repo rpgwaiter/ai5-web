@@ -109,6 +109,9 @@ export class MegaGRRL {
     this.readerActive = false;
     this.queue = [];          // pending CMD byte chunks (Uint8Array)
     this.pendingBytes = 0;    // running total of queued chunk lengths
+    this.epoch = 0;           // queue generation: bumped by clearQueue; an
+                              // in-flight drain aborts and hands off to a
+                              // fresh drain for the new generation
     this.sending = false;     // consumer task in flight
     this.connected = false;
     this.selecting = false;    // a select() is in flight (guards double-clicks)
@@ -187,11 +190,17 @@ export class MegaGRRL {
     })();
   }
 
-  async sendPacket(type, payload, { timeout = ACK_TIMEOUT, tries = SEND_TRIES } = {}) {
+  // `stale` (optional): a predicate the caller uses to retire this send —
+  // when it fires the packet is NOT (re)written and sendPacket resolves
+  // null instead of an ACK. Only the drain task passes it, so a song swap
+  // mid-FULL-retry can't keep pushing the previous song's bytes into the
+  // device START has just reset.
+  async sendPacket(type, payload, { timeout = ACK_TIMEOUT, tries = SEND_TRIES, stale = null } = {}) {
     const pkt = packet(type, payload);
     let i = 0;   // error retries spent (no ACK / stale / CRC)
     let full = 0; // FULL retries — flow control, separate budget (see FULL_TRIES)
     for (;;) {
+      if (stale?.()) return null;
       const ackP = this.waitForAck(timeout); // arm BEFORE writing
       await this.writer.write(pkt);
       const ack = await ackP;
@@ -545,8 +554,10 @@ export class MegaGRRL {
     // session. START resets the device's chips and ring, so stale bytes
     // delivered afterwards would land on a blank chip — the old song's tail
     // without its patch/volume setup, i.e. most instruments silent (the
-    // song-swap bug). The in-flight drain task finishes at most its current
-    // (small) chunk, then sees the empty queue and exits.
+    // song-swap bug). The in-flight drain task aborts at its next epoch
+    // check (mid-packet FULL retries included); at most the one packet
+    // already on the wire can still land, and the device's ring reset drops
+    // it if the driver hasn't consumed it yet.
     this.clearQueue();
     const deadline = Date.now() + 60000;
     for (;;) {
@@ -574,11 +585,15 @@ export class MegaGRRL {
   }
 
   // Drop undelivered bytecode (session boundary: start/stop/disconnect, or
-  // the stall backstop). The in-flight drain task exits once its current
-  // chunk finishes and it sees the empty queue.
+  // the stall backstop). The epoch bump aborts any in-flight drain task at
+  // its next check — including mid-packet FULL retries — so a wedged-device
+  // drain can't keep re-writing the old session's bytes after the device has
+  // been reset. If the queue is refilled (a new session), the aborted task
+  // hands off to a fresh drain instead of stranding the bytes.
   clearQueue() {
     this.queue.length = 0;
     this.pendingBytes = 0;
+    this.epoch++;
   }
 
   async disconnect() {
@@ -626,13 +641,20 @@ export class MegaGRRL {
   async drain() {
     if (this.sending) return;
     this.sending = true;
+    // This task belongs to the queue generation it started in. clearQueue()
+    // (session boundary, stall backstop) bumps the epoch: the task then
+    // stops writing — including aborting a FULL-retry send mid-packet —
+    // and hands off below if a newer generation has queued work.
+    const epoch = this.epoch;
+    const stale = () => this.epoch !== epoch;
     try {
-      while (this.queue.length && this.connected) {
+      while (this.queue.length && this.connected && !stale()) {
         const chunk = this.queue.shift();
         this.pendingBytes -= chunk.length;
         for (let off = 0; off < chunk.length; off += CHUNK) {
-          if (!this.connected) break;
-          await this.sendPacket(PKT.CMD, chunk.subarray(off, Math.min(off + CHUNK, chunk.length)));
+          if (!this.connected || stale()) break;
+          await this.sendPacket(PKT.CMD, chunk.subarray(off, Math.min(off + CHUNK, chunk.length)), { stale });
+          if (stale()) break;
         }
       }
     } catch (e) {
@@ -647,6 +669,10 @@ export class MegaGRRL {
     } finally {
       this.sending = false;
     }
+    // Handoff: a newer generation queued work while we were sending — its
+    // feed() calls were rejected by the `sending` guard above. Pick it up
+    // now, or the bytes sit until the next feed().
+    if (this.connected && this.epoch !== epoch && this.queue.length) this.drain();
   }
 
   status(detail) {

@@ -10,7 +10,11 @@
 #
 #   services.yuno-web = {
 #     enable = true;
-#     gameDir = "/var/lib/yuno-web/game";    # required: game files on disk
+#     # gameDir/hootDir default to the gameFiles flake package, served
+#     # read-only from the Nix store — no hand-placed data directory. Set
+#     # either one to override with a local directory (e.g. testing):
+#     #   gameDir = "/var/lib/yuno-web/game";
+#     #   hootDir = "/var/lib/yuno-web/hoot";
 #     audioDir = "/var/lib/yuno-web/audio";  # optional: audio_extract output
 #     enableNginx = true;                    # optional: nginx reverse proxy
 #   };
@@ -22,9 +26,11 @@
   ...
 }: let
   cfg = config.services.yuno-web;
-  # The flake's web/wasm packages for the system doing the evaluation.
+  # The flake's web/wasm/gameFiles packages for the system doing the
+  # evaluation.
   webPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.web;
   wasmPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.wasm;
+  gameFilesPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.gameFiles;
 in {
   options.services.yuno-web = {
     enable = lib.mkEnableOption "the YU-NO web game server (frontend + WASM engine)";
@@ -43,13 +49,29 @@ in {
     };
 
     gameDir = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.nullOr lib.types.path;
+      default = null;
       description = ''
-        Directory with the game files (MES.ARC, DATA.ARC, BG.ARC, FLAG00-99,
-        VOICE_A/B/C, ...). Required, placed on disk by hand — the flake
-        neither packages nor fetches them. Must be readable by user/group.
+        Directory with the game files: the Japanese (BG/MES/DATA.ARC) and
+        English (zBG/zMES/zDATA.ARC) archives, SFX/, FLAG00, msgothic.ttc.
+        Left null (the default), the gameFiles flake package is served
+        read-only from the Nix store — no hand-placed directory, nothing to
+        chown. Set it to override with a local directory (must be readable
+        by user/group), e.g. while testing modified game files.
       '';
       example = "/var/lib/yuno-web/game";
+    };
+
+    hootDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        Directory with the M86 music modules and kit.bin (the hoot set),
+        served at /m86 — the game's BGM. Left null (the default), the
+        gameFiles package's hoot/ directory is served from the store. Set
+        it to override with a local directory.
+      '';
+      example = "/var/lib/yuno-web/hoot";
     };
 
     audioDir = lib.mkOption {
@@ -95,7 +117,7 @@ in {
     user = lib.mkOption {
       type = lib.types.str;
       default = "yuno-web";
-      description = "User the server runs as; needs read access to gameDir (and audioDir).";
+      description = "User the server runs as; needs read access to gameDir, hootDir (and audioDir).";
     };
 
     group = lib.mkOption {
@@ -118,10 +140,15 @@ in {
       after = ["network.target"];
 
       # server.js reads these; unset ones fall back to the in-repo layout
-      # (frontend/server.js), which does not exist in the store.
+      # (frontend/server.js), which does not exist in the store. The string
+      # interpolation tracks the packages as derivation inputs, so the
+      # deploy closure carries them to the target.
       environment =
         {
-          YUNO_GAME_DIR = cfg.gameDir;
+          YUNO_GAME_DIR =
+            if cfg.gameDir != null then cfg.gameDir else "${gameFilesPackage}/game";
+          HOOT_DIR =
+            if cfg.hootDir != null then cfg.hootDir else "${gameFilesPackage}/hoot";
           WASM_DIR = cfg.wasmDir;
           PORT = toString cfg.port;
           # With nginx in front the server binds localhost only; nginx

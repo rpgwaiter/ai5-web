@@ -97,6 +97,12 @@
       # fetches rather than flake inputs; only the hashes are committed.
       packages.vgm = import ./nix/vgm-files.nix {inherit pkgs;};
 
+      # Extracted game files for hosting: the non-voice runtime set built by
+      # tools/package-game-files.sh, pinned from a URL by hash in
+      # nix/game-files.nix (only the hash is committed, never the zip).
+      # The NixOS module serves $out/game and $out/hoot from the store.
+      packages.gameFiles = import ./nix/game-files.nix {inherit pkgs;};
+
       devShells.default = devShell;
 
       apps.dev-server = {

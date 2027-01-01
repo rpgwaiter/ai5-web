@@ -10,6 +10,8 @@ Games/
 
 #nix build
 result
+# Packaging output (tools/package-game-files.sh)
+/dist
 
 **node_modules/
 # Pre-extracted game cursor images (cursor_extract example output)

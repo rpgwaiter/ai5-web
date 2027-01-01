@@ -57,6 +57,16 @@ const ST = { OK: 0, CRC: 1, BIG: 2, FULL: 3, TIMEOUT: 4, BADTYPE: 5, INACTIVE: 6
 const CHUNK = 480;            // < 512 max payload (verified)
 const ACK_TIMEOUT = 4000;
 const SEND_TRIES = 5;
+// FULL is flow control, not a link error: the device ring (40 KB) accepts a
+// 480 B packet only once the driver has consumed ~480 B, and music bytecode
+// drains slowly (measured worst stretch < 480 B over the six real tracks:
+// ~1.1 s; average densities 950–2900 B/s). So a FULL retry must NOT spend
+// the SEND_TRIES error budget — 5 FULL tries free only ~280 B, which can
+// never unblock a full ring, and the resulting throw tears the link down
+// ~1 s into playback (the Firefox underrun bug; Chromium's baud bug merely
+// throttles the feed enough to hide it). FULL_TRIES is a wedge detector only:
+// ~2 min at 50 ms backoff, ~100x the worst measured legitimate stall.
+const FULL_TRIES = 2400;
 const QUEUE_LIMIT = 1 << 20;  // 1 MiB of bytecode; overflow => link is dead
 
 // Wire tracing (debug aid): with `window.__mgTrace = true` set in the
@@ -98,6 +108,7 @@ export class MegaGRRL {
     this.ackHandler = null;
     this.readerActive = false;
     this.queue = [];          // pending CMD byte chunks (Uint8Array)
+    this.pendingBytes = 0;    // running total of queued chunk lengths
     this.sending = false;     // consumer task in flight
     this.connected = false;
     this.selecting = false;    // a select() is in flight (guards double-clicks)
@@ -178,15 +189,28 @@ export class MegaGRRL {
 
   async sendPacket(type, payload, { timeout = ACK_TIMEOUT, tries = SEND_TRIES } = {}) {
     const pkt = packet(type, payload);
-    for (let i = 1; i <= tries; i++) {
+    let i = 0;   // error retries spent (no ACK / stale / CRC)
+    let full = 0; // FULL retries — flow control, separate budget (see FULL_TRIES)
+    for (;;) {
       const ackP = this.waitForAck(timeout); // arm BEFORE writing
       await this.writer.write(pkt);
       const ack = await ackP;
-      if (!ack || ack.type !== type) continue; // no ACK / stale -> retry
-      if (ack.status === ST.FULL) { await sleep(50); continue; } // back off
+      if (!ack || ack.type !== type) { // no ACK / stale -> retry (error budget)
+        if (++i >= tries) break;
+        continue;
+      }
+      if (ack.status === ST.FULL) {
+        // Device ring full: back off and resend the same packet. This is the
+        // driver catching up, not a failure — keep the error budget intact.
+        if (++full >= FULL_TRIES) break;
+        await sleep(50);
+        continue;
+      }
       return ack;
     }
-    throw new Error(`type 0x${type.toString(16)} failed after ${tries} tries`);
+    throw new Error(full >= FULL_TRIES
+      ? `type 0x${type.toString(16)}: device ring full for ${Math.round((FULL_TRIES * 50) / 1000)}s — not draining`
+      : `type 0x${type.toString(16)} failed after ${tries} tries`);
   }
 
   // ---- session ------------------------------------------------------------
@@ -517,6 +541,13 @@ export class MegaGRRL {
     if (!this.connected) {
       throw new Error('no MegaGRRL device selected — click "Select device…" first');
     }
+    // Session boundary: discard any undelivered bytecode from the previous
+    // session. START resets the device's chips and ring, so stale bytes
+    // delivered afterwards would land on a blank chip — the old song's tail
+    // without its patch/volume setup, i.e. most instruments silent (the
+    // song-swap bug). The in-flight drain task finishes at most its current
+    // (small) chunk, then sees the empty queue and exits.
+    this.clearQueue();
     const deadline = Date.now() + 60000;
     for (;;) {
       const a = await this.sendPacket(PKT.START);
@@ -535,13 +566,25 @@ export class MegaGRRL {
     // Port dead (unplugged, reader ended): nothing to stop, and sending
     // would just burn the retry budget on a closed link.
     if (!this.connected || !this.readerActive) return;
+    // Session boundary: the queued bytecode belongs to the session that just
+    // ended. STOP resets the device's chips, so delivering it afterwards
+    // would write the old song's tail onto a blank chip.
+    this.clearQueue();
     try { await this.sendPacket(PKT.STOP); } catch { /* link may be gone */ }
+  }
+
+  // Drop undelivered bytecode (session boundary: start/stop/disconnect, or
+  // the stall backstop). The in-flight drain task exits once its current
+  // chunk finishes and it sees the empty queue.
+  clearQueue() {
+    this.queue.length = 0;
+    this.pendingBytes = 0;
   }
 
   async disconnect() {
     this.stopHeartbeat();
     await this.stop();
-    this.queue.length = 0;
+    this.clearQueue();
     this.connected = false;
     try { this.writer?.releaseLock(); } catch { /* already gone */ }
     this.writer = null;
@@ -562,16 +605,22 @@ export class MegaGRRL {
   feed(bytes) {
     if (!this.connected || bytes.length === 0) return;
     this.queue.push(bytes);
-    let len = 0;
-    for (const c of this.queue) len += c.length;
-    if (len > QUEUE_LIMIT) {
+    this.pendingBytes += bytes.length;
+    if (this.pendingBytes > QUEUE_LIMIT) {
       // The device is not consuming (unplugged / wedged): drop the backlog
       // and flag it — replaying stale bytecode would play the wrong tune.
-      this.queue.length = 0;
+      this.clearQueue();
       this.status('device not consuming — link stalled');
       return;
     }
     this.drain();
+  }
+
+  // Bytecode queued for delivery (the packet currently on the wire aside).
+  // Feeders pace themselves against this so a fast producer can't run away
+  // from the device's consumption rate (the hw race's lookahead cap).
+  bufferedBytes() {
+    return this.pendingBytes;
   }
 
   async drain() {
@@ -580,13 +629,14 @@ export class MegaGRRL {
     try {
       while (this.queue.length && this.connected) {
         const chunk = this.queue.shift();
+        this.pendingBytes -= chunk.length;
         for (let off = 0; off < chunk.length; off += CHUNK) {
           if (!this.connected) break;
           await this.sendPacket(PKT.CMD, chunk.subarray(off, Math.min(off + CHUNK, chunk.length)));
         }
       }
     } catch (e) {
-      this.queue.length = 0;
+      this.clearQueue();
       // A write/ACK failure mid-stream means the link is gone (unplug, bus
       // drop, zombie link): tear down and auto-reconnect. Flipping
       // `connected` here instead would strand the port AND win the race

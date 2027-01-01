@@ -8,7 +8,9 @@
 //      dropped first ping, the booting-device case);
 //   2. start()/stop(): lifecycle packets ACK;
 //   3. feed(): bytecode streams as <=480-byte CMD packets, in order, whole;
-//   4. FULL status: the client backs off ~50 ms and resends the same packet;
+//   4. FULL status: the client backs off ~50 ms and resends the same packet —
+//      and a FULL storm (ring full, > SEND_TRIES FULLs) retries without
+//      spending the error budget, while true no-ACK retries stay bounded;
 //   5. feed() while disconnected is a no-op (bytecode dropped, no throw);
 //   6. picker dismissed ("No port selected"): falls back to the already-
 //      granted port when one exists, friendly error when none does;
@@ -63,9 +65,11 @@ function crc8(bytes) {
 
 // Simulates the board: parses EB 90 frames off the writable stream, answers
 // with 90 EB ACKs on the readable stream. `echoDrops` ignores that many ECHO
-// packets (booting device); `cmdStatuses` scripts the status of successive
-// CMD packets (default 0 = OK), letting the test inject FULL/CRC retries.
-export function makeDevice({ echoDrops = 0, cmdStatuses = [], openFails = false } = {}) {
+// packets (booting device); `cmdDrops` ignores that many CMD packets (a wedged
+// audio task: bytes received, no ACK ever — Infinity for "never");
+// `cmdStatuses` scripts the status of successive CMD packets (default 0 = OK),
+// letting the test inject FULL/CRC retries.
+export function makeDevice({ echoDrops = 0, cmdDrops = 0, cmdStatuses = [], openFails = false } = {}) {
   const receivedCmds = [];
   const receivedTypes = []; // every frame's type, for packet-sequence checks
   let ackCtrl = null;
@@ -105,7 +109,8 @@ export function makeDevice({ echoDrops = 0, cmdStatuses = [], openFails = false 
         sendAck(type, 0x00);
       } else if (type === 0x02) {                     // CMD
         receivedCmds.push(payload);
-        sendAck(type, cmdStatuses.length ? cmdStatuses.shift() : 0x00);
+        if (cmdDrops > 0) { cmdDrops--; }             // wedged: silent, no ACK
+        else sendAck(type, cmdStatuses.length ? cmdStatuses.shift() : 0x00);
       }
       i += 6 + len;
     }
@@ -227,6 +232,116 @@ async function testFullBackoffResends() {
   await mg.disconnect();
 }
 
+async function testFullStormSurvives() {
+  // Regression for the Firefox underrun bug: once the device's 40 KB ring is
+  // full, EVERY CMD answers FULL until the driver consumes ~480 B — on sparse
+  // music bytecode that stretches past a second, i.e. well over SEND_TRIES
+  // (5) FULLs. The old client spent its error budget on FULL and threw, so
+  // drain() tore the link down ~1 s into playback (chip then hung on its last
+  // note). FULL is flow control: the client must keep retrying, the link must
+  // stay up, and the chunk must eventually get through.
+  const FULLS = 30; // > SEND_TRIES; at ~50 ms backoff that's ~1.5 s of FULLs
+  const device = makeDevice({ cmdStatuses: Array(FULLS).fill(0x03).concat([0x00]) });
+  installSerial(device);
+  const mg = new MegaGRRL();
+  const statuses = [];
+  mg.onStatus = (state, detail) => statuses.push([state, detail]);
+  await mg.select();
+  await mg.start();
+  mg.feed(new Uint8Array([0x56, 0x07, 0x3e, 0x61, 0x10, 0x00]));
+  const ok = await waitFor(() => device.receivedCmds.length === 2,
+    'FULL storm: chunk gets through after more FULLs than SEND_TRIES', 10000);
+  check(ok, 'FULL storm: client retries past SEND_TRIES instead of throwing');
+  check(mg.connected, 'FULL storm: link stays up');
+  check(!statuses.some(([s]) => s === 'down'), 'FULL storm: no teardown status');
+  await mg.disconnect();
+}
+
+async function testNoAckRetriesStayBounded() {
+  // The FULL budget is separate on purpose — genuine no-ACK retries must
+  // STILL be bounded by SEND_TRIES, or a wedged device would spin forever
+  // instead of surfacing the failure.
+  const device = makeDevice({ cmdDrops: Infinity }); // bytes received, never ACKed
+  installSerial(device);
+  const mg = new MegaGRRL();
+  await mg.select();
+  await mg.start();
+  let err = null;
+  const t0 = Date.now();
+  try {
+    await mg.sendPacket(0x02, new Uint8Array([0x56, 0x07, 0x3e]), { timeout: 60 });
+  } catch (e) { err = e; }
+  check(err && /failed after 5 tries/.test(err.message),
+    `no-ACK: gives up after SEND_TRIES (got: ${err?.message ?? 'no throw'})`);
+  check(device.receivedCmds.length === 5, 'no-ACK: exactly SEND_TRIES writes on the wire');
+  check(Date.now() - t0 < 5000, 'no-ACK: gives up promptly, no infinite spin');
+  await mg.disconnect();
+}
+
+async function testBufferedBytesAccountsQueue() {
+  // bufferedBytes() is the pacing signal the hw race gates on: it must track
+  // the queued bytecode exactly and drain back to zero once delivered.
+  const device = makeDevice();
+  installSerial(device);
+  const mg = new MegaGRRL();
+  await mg.select();
+  await mg.start();
+  mg.feed(new Uint8Array(1200));
+  const ok = await waitFor(() => mg.bufferedBytes() === 0 && device.receivedCmds.length === 3,
+    'bufferedBytes: drains to zero after delivery', 5000);
+  check(ok, `bufferedBytes(): queue accounted, drains to 0 (got ${mg.bufferedBytes()})`);
+  await mg.disconnect();
+}
+
+async function testQueueOverflowDropsBacklog() {
+  // A wedged device (bytes received, never ACKed) must not grow the feed
+  // queue without bound: past QUEUE_LIMIT the backlog is dropped and the
+  // panel is told — replaying stale bytecode minutes later would play the
+  // wrong tune. (The hw race's HW_AHEAD cap keeps this path rare in
+  // practice; it is the last-resort backstop.)
+  const device = makeDevice({ cmdDrops: Infinity });
+  installSerial(device);
+  const mg = new MegaGRRL();
+  const statuses = [];
+  mg.onStatus = (state, detail) => statuses.push([state, detail]);
+  await mg.select();
+  await mg.start();
+  const chunk = new Uint8Array(4096).fill(0x56);
+  let stalled = false;
+  for (let i = 0; i < 400 && !stalled; i++) { // 1.6 MiB worst case
+    mg.feed(chunk);
+    stalled = statuses.some(([, d]) => /link stalled/.test(String(d)));
+  }
+  check(stalled, 'QUEUE_LIMIT: wedged device -> backlog dropped + status flagged');
+  // The dropping feed clears the queue and returns; nothing re-queues after
+  // it (drain is blocked on the wedged device), so the counter sits at zero.
+  check(mg.bufferedBytes() === 0,
+    `QUEUE_LIMIT: queue emptied by the drop (got ${mg.bufferedBytes()} B)`);
+  await mg.disconnect();
+}
+
+async function testSessionBoundaryDiscardsStaleBytecode() {
+  // Song-swap regression (hw passthrough): the feed queue holds undelivered
+  // lookahead from the current song; a session restart — start() on re-acquire,
+  // stop() on Stop — must discard it. Otherwise the old song's tail arrives at
+  // the device AFTER START/STOP reset its chips: the tail lacks the opening
+  // patch/volume/key state, so most instruments stay silent and the new song
+  // sits behind it in the queue.
+  const device = makeDevice({ cmdDrops: Infinity }); // wedged: backlog accumulates
+  installSerial(device);
+  const mg = new MegaGRRL();
+  await mg.select();
+  await mg.start();
+  for (let i = 0; i < 25; i++) mg.feed(new Uint8Array(4096)); // ~98 KB queued
+  check(mg.bufferedBytes() > 64 * 1024, 'stale bytecode: backlog queued before the swap');
+  await mg.start(); // song swap: play() -> acquire -> start()
+  check(mg.bufferedBytes() === 0, "start(): discards the previous session's queued bytecode");
+  for (let i = 0; i < 10; i++) mg.feed(new Uint8Array(4096));
+  await mg.stop(); // Stop button: stopPlayback -> stop()
+  check(mg.bufferedBytes() === 0, 'stop(): discards queued bytecode too');
+  await mg.disconnect();
+}
+
 async function testFeedWhileDisconnectedIsNoop() {
   const device = makeDevice();
   installSerial(device);
@@ -335,6 +450,11 @@ async function main() {
   await testLifecycle();
   await testFeedChunksInOrder();
   await testFullBackoffResends();
+  await testFullStormSurvives();
+  await testNoAckRetriesStayBounded();
+  await testBufferedBytesAccountsQueue();
+  await testQueueOverflowDropsBacklog();
+  await testSessionBoundaryDiscardsStaleBytecode();
   await testFeedWhileDisconnectedIsNoop();
   await testPickerDismissedFallsBackToGrantedPort();
   await testPickerDismissedNoGrantedPort();

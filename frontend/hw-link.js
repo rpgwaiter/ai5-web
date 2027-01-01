@@ -133,6 +133,12 @@ class HWLink {
     this.hw.feed(bytes);
   }
 
+  // Bytecode queued on the link for delivery (0 when idle/disconnected).
+  // Fast producers (the hw race) pace their lookahead against this.
+  bufferedBytes() {
+    return this.hw.bufferedBytes();
+  }
+
   get connected() {
     return this.hw.connected;
   }

@@ -28,6 +28,15 @@ import { hwLink } from './hw-link.js';
 
 const CHUNK = 4096;     // frames generated per refill
 const HW_RACE_INFLIGHT = 4; // generate requests in flight while racing capture to the device
+// Lookahead cap for the hw race, in queued bytecode bytes. The race generates
+// ~74x realtime (4 chunks of 4096 frames per 5 ms tick) but the device only
+// consumes at the music's bytecode density (measured 950–2900 B/s over the
+// real tracks) — unbounded, the feed queue hits QUEUE_LIMIT (1 MiB) within
+// 5–15 s and drops the backlog, and looping tracks (done() never fires) would
+// generate forever. Capping the queued lookahead at 128 KiB ≈ 45–140 s of
+// music keeps the race's jitter absorption (its whole point) while pacing
+// generation to the device's own consumption rate.
+const HW_AHEAD = 128 * 1024;
 const BUF_CAP = 16384;  // initial source-buffer capacity, in frames
 const DROP_KEEP = 1024; // frames kept when dropping the consumed prefix
 
@@ -314,6 +323,10 @@ export class VgmPlayerTool {
   // driver executes waits off its own chip clock — so arriving early is free,
   // and the 40 KB device queue plus stop-and-wait flow control absorb worker
   // and main-thread jitter that used to starve the chips and pulse the music.
+  // "Early" is bounded by HW_AHEAD: past that lookahead the race waits for
+  // the device to consume, which also paces looping tracks (they never reach
+  // done(), so without the cap the queue would grow until the link's stall
+  // backstop dropped the backlog mid-song).
   startHwRace() {
     this.stopTopUp();
     this.streamDone = false;
@@ -321,7 +334,8 @@ export class VgmPlayerTool {
     const tick = () => {
       if (!this.hwOn) { this.hwRace = null; return; } // capture toggled off mid-race
       let guard = 4;
-      while (!this.streamDone && this.pendingGen < HW_RACE_INFLIGHT && guard-- > 0) {
+      while (!this.streamDone && this.pendingGen < HW_RACE_INFLIGHT
+             && hwLink.bufferedBytes() < HW_AHEAD && guard-- > 0) {
         this.requestGenerate(CHUNK);
       }
       if (this.streamDone && this.pendingGen === 0) {
@@ -343,6 +357,10 @@ export class VgmPlayerTool {
     this.srcPos = 0;
     this.playedFrames = 0;
     this.ended = false;
+    // The freshly loaded player is by definition not finished; a stale
+    // streamDone from the previous track's last generate reply must not
+    // suppress the top-up loop.
+    this.streamDone = false;
   }
 
   // One pump callback: resample `src` into the output buffer at the

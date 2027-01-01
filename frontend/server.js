@@ -37,6 +37,12 @@ const VGM_DIR = process.env.VGM_DIR ?? join(__dirname, '..', 'vgm');
 // M86 modules + drum kit for native playback (Hoot set, git-ignored user
 // data); the NixOS service overrides via environment like the others.
 const HOOT_DIR = process.env.HOOT_DIR ?? join(__dirname, '..', 'Games', 'YUNO-pc98', 'hoot');
+// Fan-pack voice overlay root (docs/voice-lines.md): the VOICE_* dirs live
+// inside the game dir by default (dev layout). The NixOS service points this
+// at the separate voiceFiles package store path, so the ~700 MB overlay is
+// its own closure input.
+const VOICE_DIRS = ['VOICE_A', 'VOICE_B', 'VOICE_C'];
+const VOICE_DIR = process.env.VOICE_DIR ? resolve(process.env.VOICE_DIR) : GAMES_DIR;
 const PORT = Number(process.env.PORT ?? 8081);
 const HOST = process.env.HOST ?? '0.0.0.0';
 
@@ -125,12 +131,12 @@ function fileIgnoreCaseIn(root, file) {
 // file case-insensitively. Restricted to .ogg inside the three VOICE_* dirs.
 app.get('/voice/:dir/:file', (req, res) => {
   const dir = req.params.dir.toUpperCase();
-  if (!['VOICE_A', 'VOICE_B', 'VOICE_C'].includes(dir)) return res.status(404).end();
+  if (!VOICE_DIRS.includes(dir)) return res.status(404).end();
   const file = req.params.file;
   if (!/\.ogg$/i.test(file)) return res.status(404).end();
   // Express decodes params after matching, so %2F in the raw path becomes
   // a separator here; keep the joined path inside the voice dir.
-  const root = join(GAMES_DIR, dir);
+  const root = join(VOICE_DIR, dir);
   const p = join(root, file);
   if (!resolve(p).startsWith(root + sep)) return res.status(404).end();
   if (existsSync(p)) return res.sendFile(p);
@@ -279,6 +285,14 @@ async function gameFilesVersion() {
     }
   }
   await walk(GAMES_DIR, '');
+  // The voice pack may live under its own root (VOICE_DIR); fingerprint it
+  // too so the client re-checks its clip cache when the overlay changes.
+  if (VOICE_DIR !== GAMES_DIR) {
+    for (const dir of VOICE_DIRS) {
+      const p = join(VOICE_DIR, dir);
+      if (existsSync(p)) await walk(p, `${dir}/`);
+    }
+  }
   versionMemo = { at: Date.now(), value: createHash('sha256').update(lines.join('\n')).digest('hex') };
   return versionMemo.value;
 }
@@ -297,13 +311,19 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`YU-NO Web Engine server running at http://localhost:${PORT}/`);
   console.log(`Game-files WebSocket: ws://localhost:${PORT}/ws`);
   console.log(`Game files: ${GAMES_DIR}`);
+  console.log(`Voice pack: ${VOICE_DIR}`);
 });
 
 // Resolve a client-supplied relative name to a path inside GAMES_DIR,
-// rejecting anything that escapes (path traversal).
+// rejecting anything that escapes (path traversal). Voice-pack dirs resolve
+// under VOICE_DIR instead when it is a separate root (NixOS voiceFiles
+// package); with the default layout VOICE_DIR === GAMES_DIR and this is
+// unchanged.
 function resolveGamePath(name) {
-  const resolved = resolve(GAMES_DIR, name);
-  if (resolved !== GAMES_DIR && !resolved.startsWith(GAMES_DIR + sep)) {
+  const head = name.split('/')[0].toUpperCase();
+  const root = VOICE_DIRS.includes(head) ? VOICE_DIR : GAMES_DIR;
+  const resolved = resolve(root, name);
+  if (resolved !== root && !resolved.startsWith(root + sep)) {
     throw new Error(`invalid path: ${name}`);
   }
   return resolved;
@@ -379,6 +399,19 @@ wss.on('connection', (ws) => {
         const { count, size } = await dirStats(join(GAMES_DIR, entry.name));
         dirs.push({ name: entry.name, count, size });
       }
+    }
+    // The voice pack may live under its own root (VOICE_DIR); list its dirs
+    // alongside the game ones so the client's bulk download and cache stats
+    // see them.
+    if (VOICE_DIR !== GAMES_DIR) {
+      for (const dir of VOICE_DIRS) {
+        if (dirs.some((d) => d.name === dir)) continue;
+        const p = join(VOICE_DIR, dir);
+        if (!existsSync(p)) continue;
+        const { count, size } = await dirStats(p);
+        dirs.push({ name: dir, count, size });
+      }
+      dirs.sort((a, b) => a.name.localeCompare(b.name));
     }
     sendJson({ type: 'list', files, dirs });
   }

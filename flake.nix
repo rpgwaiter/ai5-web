@@ -103,6 +103,11 @@
       # The NixOS module serves $out/game and $out/hoot from the store.
       packages.gameFiles = import ./nix/game-files.nix {inherit pkgs;};
 
+      # The fan-pack voice overlay (VOICE_A/B/C), same pinned-zip treatment
+      # (tools/package-voice-files.sh -> nix/voice-files.nix). The NixOS
+      # module serves it via VOICE_DIR.
+      packages.voiceFiles = import ./nix/voice-files.nix {inherit pkgs;};
+
       devShells.default = devShell;
 
       apps.dev-server = {

@@ -42,6 +42,7 @@ browser. No C toolchain is used anywhere in the build.
 | `crates/ai5-core/examples/hexdump.rs` | Dev tool: decoded bytes of one archive entry |
 | `crates/ai5-core/examples/run_script.rs` | Dev tool: run a script from a game dir and print the syscall trace |
 | `tools/package-game-files.sh` | Build tool: stages the non-voice runtime game files (both variants + M86 set) into `dist/yuno-game-files.zip` with a SHA-256 manifest |
+| `tools/package-voice-files.sh` | Build tool: stages the fan-pack voice overlay (VOICE_A/B/C) into `dist/yuno-voice-files.zip` with a SHA-256 manifest |
 | `crates/yuno-web/` | wasm-bindgen glue. Only crate allowed to use `wasm-bindgen`. |
 | `wasm/` | Compiled WebAssembly output (`wasm/pkg/` is build output, git-ignored) |
 | `frontend/` | Web UI (HTML, JS, CSS) for the hosted application |

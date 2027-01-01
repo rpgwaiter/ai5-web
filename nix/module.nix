@@ -10,11 +10,13 @@
 #
 #   services.yuno-web = {
 #     enable = true;
-#     # gameDir/hootDir default to the gameFiles flake package, served
-#     # read-only from the Nix store — no hand-placed data directory. Set
-#     # either one to override with a local directory (e.g. testing):
+#     # gameDir/hootDir/voiceDir default to the gameFiles/voiceFiles flake
+#     # packages, served read-only from the Nix store — no hand-placed data
+#     # directories. Set any of them to override with a local directory
+#     # (e.g. testing):
 #     #   gameDir = "/var/lib/yuno-web/game";
 #     #   hootDir = "/var/lib/yuno-web/hoot";
+#     #   voiceDir = "/var/lib/yuno-web/voice";
 #     audioDir = "/var/lib/yuno-web/audio";  # optional: audio_extract output
 #     enableNginx = true;                    # optional: nginx reverse proxy
 #   };
@@ -31,6 +33,7 @@
   webPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.web;
   wasmPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.wasm;
   gameFilesPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.gameFiles;
+  voiceFilesPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.voiceFiles;
 in {
   options.services.yuno-web = {
     enable = lib.mkEnableOption "the YU-NO web game server (frontend + WASM engine)";
@@ -72,6 +75,18 @@ in {
         it to override with a local directory.
       '';
       example = "/var/lib/yuno-web/hoot";
+    };
+
+    voiceDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        Root of the fan-pack voice overlay (VOICE_A/B/C, served at /voice —
+        the optional voice lines the page toggles on and bulk-downloads).
+        Left null (the default), the voiceFiles package is served from the
+        store. Set it to override with a local directory.
+      '';
+      example = "/var/lib/yuno-web/voice";
     };
 
     audioDir = lib.mkOption {
@@ -117,7 +132,7 @@ in {
     user = lib.mkOption {
       type = lib.types.str;
       default = "yuno-web";
-      description = "User the server runs as; needs read access to gameDir, hootDir (and audioDir).";
+      description = "User the server runs as; needs read access to gameDir, hootDir, voiceDir (and audioDir).";
     };
 
     group = lib.mkOption {
@@ -149,6 +164,8 @@ in {
             if cfg.gameDir != null then cfg.gameDir else "${gameFilesPackage}/game";
           HOOT_DIR =
             if cfg.hootDir != null then cfg.hootDir else "${gameFilesPackage}/hoot";
+          VOICE_DIR =
+            if cfg.voiceDir != null then cfg.voiceDir else "${voiceFilesPackage}";
           WASM_DIR = cfg.wasmDir;
           PORT = toString cfg.port;
           # With nginx in front the server binds localhost only; nginx

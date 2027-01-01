@@ -556,15 +556,21 @@ export function initVgmPlayer(callEngine) {
   }
 
   // Track list from the dev server; the file picker covers other setups.
+  // Labels carry the friendly title when known — "Celes (YUNO153.M86)" —
+  // while the option VALUE stays the filename (loadFromServer fetches
+  // /m86/<name>, and Play reads trackSel.value).
   fetch('/api/m86-list')
     .then((r) => r.json())
-    .then(({ files }) => {
+    .then(({ files, titles = {} }) => {
       if (!files.length) {
         trackSel.disabled = true;
         status.textContent = 'no modules on the dev server — use the file picker';
         return;
       }
-      for (const f of files) trackSel.append(new Option(f, f));
+      for (const f of files) {
+        const t = titles[f.toUpperCase()];
+        trackSel.append(new Option(t ? `${t} (${f})` : f, f));
+      }
       status.textContent = `${files.length} modules available`;
     })
     .catch(() => {
@@ -582,7 +588,12 @@ export function initVgmPlayer(callEngine) {
     // MegaGRRL output requested but the link is down: fail loudly instead of
     // playing on the speakers (the box stays checked; fix the link, then Play).
     if (hwToggle?.checked && !tool.hwOn) {
-      status.textContent = `blocked: MegaGRRL output is on but not connected — ${hwStatus?.textContent || 'select the device, then try again'}`;
+      if (hwLink.hw?.recovering) {
+        status.textContent = 'blocked: MegaGRRL link is down and reconnecting… ' +
+          '— Play works again once it is back (or click "Select device…")';
+      } else {
+        status.textContent = `blocked: MegaGRRL output is on but not connected — ${hwStatus?.textContent || 'select the device, then try again'}`;
+      }
       return;
     }
     // Create/resume the AudioContext synchronously: the click is the user

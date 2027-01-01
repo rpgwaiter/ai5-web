@@ -24,6 +24,34 @@
 //     busy page can hiccup. PROTOCOL.md §7.
 
 const BAUD = 921600;
+// Open options. `flowControl: "none"` is deliberate: a previous session (or
+// tool) can leave the CRTSCTS flag set on the tty, and with CTS floating LOW
+// on this board that gates TX forever — writes vanish into a buffer that
+// never drains, close() hangs on the blocked writer, and the port stays
+// wedged (the "device has been lost" era). Asking for "none" explicitly
+// clears the flag where the browser supports the option; WebIDL ignores
+// unknown dictionary members, so browsers whose SerialOptions lack
+// flowControl simply do the plain open.
+const OPEN_OPTS = { baudRate: BAUD, flowControl: 'none' };
+
+// Chromium-based browsers on Linux: builds compiled against glibc >= 2.42
+// headers silently mis-program the UART for WebSerial. glibc 2.42 redefined
+// the Bxxx macros from legacy termios constants (B921600 = 0o10007) to
+// literal baud values (B921600 = 921600), and Chromium's
+// BitrateToSpeedConstant() ORs that literal straight into c_cflag — verified
+// via strace + post-open termios dump: requesting 921600 lands the wire at
+// 19200/9600, the device hears garbage and never ACKs. Flathub's
+// ungoogled-chromium is affected (SDK 26.08, no distro patch); patched distro
+// builds (Arch carries glibc-2.42-baud-rate-fix.patch) and vendor binaries
+// built on older sysroots may work. Firefox >= 151 (Rust implementation) is
+// unaffected — verified end-to-end at 921600. This only shapes the failure
+// message; we never hard-gate on UA, so Chromium builds that do work keep
+// working.
+function linuxChromiumUA() {
+  const ua = navigator.userAgent || '';
+  return /Linux/.test(ua) && /Chrome\/\d/.test(ua);
+}
+
 const PKT = { ECHO: 0x01, CMD: 0x02, START: 0x03, STOP: 0x04 };
 const ST = { OK: 0, CRC: 1, BIG: 2, FULL: 3, TIMEOUT: 4, BADTYPE: 5, INACTIVE: 6 };
 const CHUNK = 480;            // < 512 max payload (verified)
@@ -75,6 +103,8 @@ export class MegaGRRL {
     this.selecting = false;    // a select() is in flight (guards double-clicks)
     this.recovering = false;   // auto-reconnect after a USB drop is running
     this.strayBytes = 0;       // reader saw bytes that never formed an ACK
+    this.lastAckAt = 0;        // ms of the last valid ACK (heartbeat liveness)
+    this.heartbeat = null;     // zombie-link detector interval handle
     // Optional status callback: (state, detail) for the UI diag line.
     this.onStatus = null;
   }
@@ -102,6 +132,7 @@ export class MegaGRRL {
     const reader = this.reader;
     (async () => {
       let buf = new Uint8Array(0);
+      let readErr = null;
       try {
         while (true) {
           const { value, done } = await reader.read();
@@ -115,6 +146,7 @@ export class MegaGRRL {
             if (buf[i] === 0x90 && buf[i + 1] === 0xEB) {
               const type = buf[i + 2], status = buf[i + 3], crc = buf[i + 4];
               if (crc8([type, status]) === crc) {
+                this.lastAckAt = Date.now(); // any ACK proves the link is live
                 const h = this.ackHandler; this.ackHandler = null;
                 if (h) h({ type, status });
                 i += 5;
@@ -128,13 +160,18 @@ export class MegaGRRL {
           if (buf.length > 4096) buf = buf.slice(-16);
         }
       } catch (e) {
-        // Port closed / reader cancelled — fall through to cleanup.
+        // Port closed / reader cancelled / device lost — fall through to cleanup.
         if (TRACE()) console.warn('[mg-wire] reader error:', e);
+        readErr = e;
       } finally {
         this.readerActive = false;
         // A reader that ends while the link is supposed to be up means the
         // USB side went away (unplug / bus drop): tear down and reconnect.
-        if (this.connected) this.onLinkLost('link lost');
+        // Carry Chrome's own wording when it gives one ("The device has
+        // been lost.") so the panel shows what actually happened.
+        if (this.connected) {
+          this.onLinkLost(readErr?.message ? `link lost (${readErr.message})` : 'link lost');
+        }
       }
     })();
   }
@@ -163,51 +200,156 @@ export class MegaGRRL {
     if (this.selecting) throw new Error('device selection already in progress — wait for it to finish');
     this.selecting = true;
     try {
-      // Recover from a half-open port (a previous selection that opened the
-      // port but never got an ECHO answer, or whose reader died): close it
-      // first, or open() below fails with "The port is already open".
-      if (this.port) await this.disconnect();
-      this.stopRecovery(); // a manual select supersedes any auto-reconnect
+      // A manual select supersedes any auto-reconnect in flight.
+      this.stopRecovery();
+      // Open the picker FIRST, before touching any old port: requestPort()
+      // needs the click's transient user activation, and tearing a zombie
+      // port down first (STOP retries alone can burn ~20 s) can outlive that
+      // window — Chrome then rejects the call and the click looks like it
+      // never happened. Picker-first also means the dialog answers instantly,
+      // which is what the button promises.
       let port;
+      let viaGranted = false;
       try {
         port = await navigator.serial.requestPort({
           filters: [{ usbVendorId: 0x1a86, usbProductId: 0x7523 }], // CH340G
         });
       } catch (e) {
-        // The picker was dismissed without a selection (cancel/Escape/clicked
-        // away). Say what to do instead of the raw browser message.
-        if (/No port selected/i.test(String(e.message || e))) {
-          console.warn('[megagrrl] device picker dismissed', e);
-          throw new Error('device picker dismissed — click "Select device…", ' +
-            'then pick the CH340 "USB Serial" device in the dialog');
+        const msg = String(e?.message ?? e);
+        if (/No port selected/i.test(msg)) {
+          // The picker closed without handing us a port. Users report this
+          // even when they DID click the device: a stale USB list after an
+          // unplug/replug, or a selection Chrome dropped, surfaces as this
+          // same rejection. Before giving up, reuse the port this origin was
+          // already granted — that needs no gesture and no picker, so the
+          // click still ends in a connected device.
+          console.warn('[megagrrl] device picker dismissed — falling back to the granted port', e);
+          port = await this.grantedCh340();
+          if (!port) {
+            throw new Error('device picker dismissed — click "Select device…", ' +
+              'then pick the CH340 "USB Serial" device in the dialog');
+          }
+          viaGranted = true;
+        } else if (/user gesture/i.test(msg)) {
+          // Transient activation lapsed (the page was busy between the click
+          // and requestPort): the click was real, just too old for Chrome.
+          throw new Error('the browser dropped the device picker (it must open ' +
+            'right after a click) — click "Select device…" again');
+        } else {
+          throw e;
         }
-        throw e;
+      }
+      // Only now tear down anything half-open from a previous session (a
+      // port that was opened but never answered ECHO, or whose reader died):
+      // a locked or zombie port would make open() fail with "already open".
+      if (this.port || this.readerActive) {
+        try { await this.disconnect(); } catch { /* zombie: already gone */ }
       }
       await this.openAndVerify(port);
+      if (viaGranted) {
+        console.warn('[megagrrl] reconnected via the previously granted port (picker skipped)');
+      }
     } finally {
       this.selecting = false;
     }
+  }
+
+  // An already-granted CH340 (selected in an earlier session): attached and
+  // usable without the picker or a user gesture. Null when none is granted.
+  async grantedCh340() {
+    try {
+      const ports = await navigator.serial.getPorts();
+      for (const p of ports) {
+        const i = p.getInfo?.() ?? {};
+        if (i.usbVendorId === 0x1a86 && i.usbProductId === 0x7523) return p;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Another granted CH340 handle for the same device. Chrome can hand out a
+  // SerialPort object that went stale when the USB device dropped: open() on
+  // it fails forever, while a handle from getPorts() (built against the live
+  // USB state) still works. Returns one that isn't `except`, or null.
+  async _freshCh340(except) {
+    try {
+      const ports = await navigator.serial.getPorts();
+      for (const p of ports) {
+        if (p === except) continue;
+        const i = p.getInfo?.() ?? {};
+        if (i.usbVendorId === 0x1a86 && i.usbProductId === 0x7523) return p;
+      }
+    } catch { /* getPorts unavailable */ }
+    return null;
+  }
+
+  // Drop a dead handle's grant (best effort). The device itself is fine —
+  // this only clears Chrome's unusable cached entry so the next select
+  // starts from a clean grant instead of a zombie.
+  async _forgetPort(port) {
+    try { await port?.forget?.(); } catch { /* already gone */ }
   }
 
   // Open a chosen port and verify it with ECHO (budget ms). Shared by the
   // picker flow and the USB-drop auto-reconnect, which reuses the already
   // granted port from getPorts() — so reconnecting after a replug needs no
   // user gesture. Assigns this.port on success; on failure releases whatever
-  // was opened and throws.
-  async openAndVerify(port, echoBudgetMs = 25000) {
+  // was opened and throws. `allowForget` (default true) permits dropping a
+  // dead handle's grant when no fresh one exists — the recovery loop passes
+  // false so an unplug/replug never kills the gesture-free auto-reconnect.
+  async openAndVerify(port, echoBudgetMs = 25000, allowForget = true) {
+    // `recovery` callers pass allowForget=false: a failed open there must
+    // NOT forget the grant, or an unplug/replug would kill auto-reconnect
+    // (the grant is what makes the reconnect gesture-free). The manual
+    // select flow may forget — it can always re-pick afterwards.
+    let opened;
     try {
-      await port.open({ baudRate: BAUD });
+      await port.open(OPEN_OPTS);
+      opened = port;
     } catch (e) {
-      // Two usual causes: the device is already open in another tab/window of
-      // this browser (a port can only be open once), or the browser process
-      // lacks permission on the node (dialout group not in its session, or a
-      // udev rule is missing — see the MegaGRRL setup notes). Keep the
-      // browser's own message so the raw error stays identifiable.
+      const msg = String(e?.message ?? e);
       console.error('[megagrrl] port open failed', e);
-      throw new Error(`failed to open serial port (${e.message || e}) — ` +
-        `either another tab/window still has the device open, or the browser ` +
-        `lacks permission on it (dialout group / udev rule); close other tabs ` +
-        `or apply the udev rule, then retry`);
+      if (/already open/i.test(msg)) {
+        // The grant is fine; ANOTHER tab/window (or a previous page load)
+        // legitimately holds the device open. Retrying here can't help.
+        throw new Error(`the serial port is already open (${msg}) — close the ` +
+          `other tab/window that has the MegaGRRL connected, then retry`);
+      }
+      // Zombie handle: the USB device dropped at some point and Chrome's
+      // cached SerialPort for it is dead — open() on it fails forever even
+      // though the device itself answers fine (verified: the board ACKs ECHO
+      // in ms while a stale page handle stays unopenable). Try a fresh
+      // handle from the granted list — same device, built against the live
+      // USB state — before giving up on this one.
+      let healed = null;
+      for (let i = 0; i < 2 && !healed; i++) {
+        const fresh = await this._freshCh340(port);
+        if (!fresh) break;
+        try {
+          await fresh.open(OPEN_OPTS);
+          healed = fresh;
+        } catch (e2) {
+          console.warn('[megagrrl] fresh-handle open failed', e2);
+        }
+      }
+      if (!healed) {
+        if (allowForget) {
+          // No fresh handle exists: drop the dead grant so the next select
+          // (or a page reload) starts from a clean state instead of
+          // re-hitting the zombie, and say exactly what to do.
+          await this._forgetPort(port);
+          throw new Error(`the browser's handle for this device went stale after ` +
+            `the disconnect (${msg}) — reload the page (F5), then click ` +
+            `"Select device…" again; the grant survives the reload`);
+        }
+        // Recovery path: keep the grant, throw, and let the retry loop try
+        // again — a replug brings a live handle back through getPorts().
+        throw new Error(`cannot open the serial port yet (${msg}) — retrying`);
+      }
+      opened = healed;
+      console.warn('[megagrrl] stale port handle healed via a fresh granted handle');
     }
     // Deliberately NOT touching DTR/RTS after open: on this board's classic
     // two-transistor auto-reset circuit, Chrome's post-open state (both
@@ -215,40 +357,55 @@ export class MegaGRRL {
     // e.g. parking RTS low — is exactly the combination that holds the
     // ESP32 in reset and would silence ECHO for the whole session. Same
     // rule as the CLI tools (PROTOCOL.md): open the port, leave lines alone.
-    this.port = port;
-    this.writer = port.writable.getWriter();
+    this.port = opened;
+    this.writer = opened.writable.getWriter();
     this.strayBytes = 0;
     this.startReader();
     if (TRACE()) console.log('[mg-wire] port open, polling ECHO at', BAUD);
     const deadline = Date.now() + echoBudgetMs;
     let tries = 0;
     let stray = 0; // bytes the reader saw that never formed a valid ACK
-    while (Date.now() < deadline) {
-      const ackP = this.waitForAck(700);
-      const pkt = packet(PKT.ECHO, new Uint8Array(0));
-      if (TRACE()) console.log(`[mg-wire] tx ECHO #${++tries}:`, hexs(pkt));
-      await this.writer.write(pkt);
-      const ack = await ackP;
-      if (TRACE()) console.log('[mg-wire] ack:', ack ? `${ack.type.toString(16)}/${ack.status.toString(16)}` : 'none');
-      stray = this.strayBytes;
-      if (ack && ack.type === PKT.ECHO && ack.status === ST.OK) {
-        this.connected = true;
-        // Unplug/replug detection: the port event fires on USB removal and
-        // the reader ends on its own; both funnel into onLinkLost, which
-        // tears the zombie link down and auto-reconnects (see below).
-        this.port.addEventListener('disconnect', () => this.onLinkLost('device unplugged'));
-        this.status('connected');
-        return;
+    try {
+      while (Date.now() < deadline) {
+        const ackP = this.waitForAck(700);
+        const pkt = packet(PKT.ECHO, new Uint8Array(0));
+        if (TRACE()) console.log(`[mg-wire] tx ECHO #${++tries}:`, hexs(pkt));
+        await this.writer.write(pkt);
+        const ack = await ackP;
+        if (TRACE()) console.log('[mg-wire] ack:', ack ? `${ack.type.toString(16)}/${ack.status.toString(16)}` : 'none');
+        stray = this.strayBytes;
+        if (ack && ack.type === PKT.ECHO && ack.status === ST.OK) {
+          this.connected = true;
+          // Unplug/replug detection: the port event fires on USB removal and
+          // the reader ends on its own; both funnel into onLinkLost, which
+          // tears the zombie link down and auto-reconnects (see below).
+          this.port.addEventListener('disconnect', () => this.onLinkLost('device unplugged'));
+          this.status('connected');
+          this.lastAckAt = Date.now();
+          this.startHeartbeat();
+          return;
+        }
+        await sleep(300);
       }
-      await sleep(300);
+    } catch (e) {
+      // The device vanished mid-verification (write threw NetworkError):
+      // release the half-open port — a dangling opened port with a writer
+      // lock would make the next open() fail with "already open".
+      await this.disconnect().catch(() => {});
+      throw e;
     }
     // ECHO never answered: release the port so a retry can re-open it
     // (an open-but-dead port would fail the next open() with "Failed to open").
     await this.disconnect();
+    const hint = linuxChromiumUA()
+      ? ' — note: this Chromium build on Linux likely has the glibc >= 2.42 ' +
+        'baud bug (921600 requested, wire lands at 19200/9600, device silent). ' +
+        'Firefox 151+ is the supported browser and is verified working.'
+      : '';
     throw new Error(stray > 32
       ? `device never answered ECHO — link garbled: ${stray} stray bytes on RX, ` +
-        'suspect an RX baud mismatch on this end (device side is answering fine)'
-      : 'device never answered ECHO — power-cycle it, then retry');
+        'suspect an RX baud mismatch on this end (device side is answering fine)' + hint
+      : 'device never answered ECHO — power-cycle it, then retry' + hint);
   }
 
   // ---- USB drop / replug survival -----------------------------------------
@@ -264,6 +421,7 @@ export class MegaGRRL {
     if (!this.connected && this.recovering) return; // second signal (reader end)
     if (!this.connected && !this.recovering) return; // already down, idle
     this.connected = false;
+    this.stopHeartbeat();
     (async () => {
       try { await this.disconnect(); } catch { /* zombie: already gone */ }
       this.startRecovery();
@@ -291,8 +449,10 @@ export class MegaGRRL {
         });
         if (port) {
           // Short ECHO budget: while the node is still coming back the open
-          // or the poll fails fast and the loop just retries.
-          await this.openAndVerify(port, 3000);
+          // or the poll fails fast and the loop just retries. allowForget=
+          // false: a failed open here must never drop the grant, or the
+          // replug that follows could no longer auto-reconnect.
+          await this.openAndVerify(port, 3000, false);
           this.recovering = false;
           this.status('reconnected');
           return;
@@ -305,6 +465,45 @@ export class MegaGRRL {
 
   stopRecovery() {
     this.recovering = false;
+  }
+
+  // Zombie-link detection: a dead USB instance can leave Chrome's port open
+  // with writes vanishing and NO reader-end / disconnect event — the page
+  // would then wait on ACKs that never come while the device keeps playing
+  // its ring buffer. While connected, fire an ECHO every 3 s (the device
+  // answers in ~5 ms); on ACK silence >8 s, send one probe ECHO and watch
+  // for ANY ACK for 2 s (throttled background tabs stay safe: the probe,
+  // not the cadence, decides). No ACK to the probe = zombie -> link loss
+  // and reconnect.
+  startHeartbeat() {
+    this.stopHeartbeat();
+    this.heartbeat = setInterval(async () => {
+      if (!this.connected) { this.stopHeartbeat(); return; }
+      try {
+        if (Date.now() - this.lastAckAt > 8000) {
+          await this.writer?.write(packet(PKT.ECHO, new Uint8Array(0)));
+          const t = Date.now();
+          for (let i = 0; i < 20 && this.connected; i++) {
+            if (this.lastAckAt > t) break; // any ACK since the probe = alive
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          if (!this.connected) return;
+          if (this.lastAckAt > t) return;
+          this.stopHeartbeat();
+          this.onLinkLost('link unresponsive — reconnecting…');
+          return;
+        }
+        // Idle link (no recent ACK): elicit one. Traffic already flowing
+        // (recent ACKs) needs no probe and must not perturb the sender.
+        if (Date.now() - this.lastAckAt > 2500) {
+          await this.writer?.write(packet(PKT.ECHO, new Uint8Array(0)));
+        }
+      } catch { /* link gone; reader/disconnect events handle it */ }
+    }, 3000);
+  }
+
+  stopHeartbeat() {
+    if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
   }
 
   // START is gated device-side: the MegaGRRL only accepts it while the user
@@ -340,6 +539,7 @@ export class MegaGRRL {
   }
 
   async disconnect() {
+    this.stopHeartbeat();
     await this.stop();
     this.queue.length = 0;
     this.connected = false;
@@ -387,8 +587,13 @@ export class MegaGRRL {
       }
     } catch (e) {
       this.queue.length = 0;
-      this.status(String(e.message || e));
-      this.connected = false;
+      // A write/ACK failure mid-stream means the link is gone (unplug, bus
+      // drop, zombie link): tear down and auto-reconnect. Flipping
+      // `connected` here instead would strand the port AND win the race
+      // against the port's disconnect event — onLinkLost() would then see
+      // "already down, idle" and skip recovery entirely (the stranded-link
+      // bug that left "The device has been lost" stuck on the panel).
+      this.onLinkLost(String(e?.message ?? e));
     } finally {
       this.sending = false;
     }

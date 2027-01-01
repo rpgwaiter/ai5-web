@@ -20,7 +20,7 @@
 
 import express from 'express';
 import { WebSocketServer } from 'ws';
-import { createReadStream, existsSync, readdirSync } from 'fs';
+import { createReadStream, existsSync, readdirSync, readFileSync, appendFileSync } from 'fs';
 import { readdir, stat } from 'fs/promises';
 import { createHash } from 'crypto';
 import { fileURLToPath } from 'url';
@@ -48,6 +48,48 @@ const PROGRESS_INTERVAL = 512 * 1024;   // emit progress every 512 KB
 const app = express();
 
 // Static frontend
+// The frontend static mount would otherwise expose server sources and npm
+// metadata to the browser; the client only loads web assets.
+app.use((req, res, next) => {
+  if (/^\/(server\.js|package(-lock)?\.json|node_modules)(\/|$)/.test(req.path)) {
+    return res.status(404).end();
+  }
+  next();
+});
+// Serial-test telemetry: serial-test.html (run in any browser, including the
+// user's) POSTs its log lines + phase results here so an agent can watch a
+// real-Chromium WebSerial run without copy-paste. Mirrored to
+// /tmp/opencode/serial-test.log for tailing.
+const SERIAL_TEST_LOG = '/tmp/opencode/serial-test.log';
+app.post('/api/serial-test-log', express.json({ limit: '64kb' }), (req, res) => {
+  const { run, level, msg } = req.body ?? {};
+  const line = `[${new Date().toISOString().slice(11, 23)}]${run ? ` [run ${run}]` : ''} [${level ?? 'info'}] ${String(msg ?? '').slice(0, 2000)}`;
+  console.log('[serial-test]', line);
+  try { appendFileSync(SERIAL_TEST_LOG, line + '\n'); } catch { /* tmp gone */ }
+  res.json({ ok: true });
+});
+
+// Is the CH340's serial node free right now? Chrome's picker/open can hand
+// out a port another process (or a wedged Chrome handle) still holds; the
+// test page checks this BEFORE a phase so "device silent" is never mistaken
+// for "port busy". Returns {free, holder} — holder is the PID if fuser sees
+// one.
+app.get('/api/port-free', async (_req, res) => {
+  const port = process.env.MG_SERIAL_PORT ?? '/dev/ttyUSB0';
+  try {
+    const { execFile } = await import('child_process');
+    execFile('fuser', [port], (err, stdout, stderr) => {
+      const out = `${stdout}${stderr}`;
+      const m = out.match(/(\d+)/);
+      if (!err) return res.json({ free: false, holder: m ? m[1] : '?' }); // exit 0 = held
+      if (err.code === 1) return res.json({ free: true, holder: null });  // exit 1 = free
+      res.json({ free: null, holder: null, note: `fuser exit ${err.code}: ${out.trim()}` });
+    });
+  } catch {
+    res.json({ free: null, holder: null, note: 'fuser unavailable' });
+  }
+});
+
 app.use(express.static(__dirname));
 // WASM build output (flat dir, see LAYOUT.md)
 app.use('/wasm', express.static(WASM_DIR));
@@ -111,10 +153,53 @@ app.get('/sfx/:file', (req, res) => {
 });
 
 // M86 modules + drum kit for native playback (the game's music and the page's
-// M86 player test tool): static module files plus a name listing for the track
-// dropdown. VGM rips stay served for the calibration tooling.
-app.use('/m86', express.static(HOOT_DIR));
-app.use('/vgm', express.static(VGM_DIR));
+// M86 player test tool). Serve only what the client loads: *.M86 and kit.bin.
+// The M26 legacy modules, PLAY6 COM stubs and drum-sample sources stay on disk
+// for the rebuild tooling but are not served.
+const M86_ROOT = resolve(HOOT_DIR);
+app.get('/m86/:file', (req, res) => {
+  const file = req.params.file;
+  if (!/\.m86$/i.test(file) && file.toLowerCase() !== 'kit.bin') {
+    return res.status(404).end();
+  }
+  const p = join(M86_ROOT, file);
+  if (!resolve(p).startsWith(M86_ROOT + sep)) return res.status(404).end();
+  if (existsSync(p)) return res.sendFile(p);
+  const hit = fileIgnoreCaseIn(M86_ROOT, file);
+  if (hit) return res.sendFile(hit);
+  res.status(404).end();
+});
+// VGM calibration rips are no longer served: production BGM is M86-only and
+// nothing in the frontend fetches /vgm. Re-add a static route here if the
+// calibration tooling ever needs them over HTTP again.
+// Track titles for the M86 dropdown: friendly English rip names when known
+// (vgm-map.json, joined through m86-map.json's shared WAV keys), falling back
+// to the module's own embedded ELF title (m86-titles.json — regenerate with
+// frontend/extract-m86-titles.py when the hoot set changes). Keys are
+// uppercased M86 filenames; all three inputs are small static JSON, read once.
+let m86TitlesCache = null;
+function m86Titles() {
+  if (m86TitlesCache) return m86TitlesCache;
+  const out = {};
+  try {
+    const m86Map = JSON.parse(readFileSync(join(__dirname, 'm86-map.json'), 'utf8'));
+    const vgmMap = JSON.parse(readFileSync(join(__dirname, 'vgm-map.json'), 'utf8'));
+    for (const [wav, m86] of Object.entries(m86Map)) {
+      const rip = vgmMap[String(wav).toUpperCase()] ?? vgmMap[wav];
+      if (rip && m86) out[String(m86).toUpperCase()] = String(rip).replace(/\.vgm$/i, '');
+    }
+  } catch { /* no rip titles */ }
+  try {
+    const embedded = JSON.parse(readFileSync(join(__dirname, 'm86-titles.json'), 'utf8'));
+    for (const [m86, title] of Object.entries(embedded)) {
+      const k = String(m86).toUpperCase();
+      if (title && !out[k]) out[k] = title; // rip title wins; embedded fills gaps
+    }
+  } catch { /* no embedded titles */ }
+  m86TitlesCache = out;
+  return out;
+}
+
 app.get('/api/m86-list', async (_req, res) => {
   let files = [];
   try {
@@ -123,7 +208,7 @@ app.get('/api/m86-list', async (_req, res) => {
     // Directory missing (fresh checkout): empty list; the page falls back
     // to its local file picker.
   }
-  res.json({ files });
+  res.json({ files, titles: m86Titles() });
 });
 
 // Game-files version: a fingerprint of everything the WebSocket server can
@@ -185,7 +270,7 @@ async function gameFilesVersion() {
     for (const entry of entries) {
       const p = join(dirPath, entry.name);
       if (entry.isFile()) {
-        if (isLegacyMusicFile(entry.name)) continue; // fingerprint what is served
+        if (isUnservedFile(entry.name)) continue; // fingerprint what is served
         const s = await stat(p);
         lines.push(`${prefix}${entry.name}\t${s.size}\t${Math.round(s.mtimeMs)}`);
       } else if (entry.isDirectory()) {
@@ -224,16 +309,26 @@ function resolveGamePath(name) {
   return resolved;
 }
 
-// Legacy music artifacts: MUSIC.ARC (the ~1.7 GB PC-98 BGM wav archive) and
-// loose top-level *.WAV files (old SE extracts, oggjack.wav). The OPNA/M86
-// port replaced both: BGM plays from M86 modules (/m86) and SE from the SFX/
-// wavs (/sfx), so nothing ever reads these again. They are excluded from the
-// file list, the version fingerprint and WS downloads so no client re-fetches
-// the archive; the wasm engine never opened them anyway.
-function isLegacyMusicFile(name) {
+// Files the client never needs at runtime. Excluded from the file list, the
+// version fingerprint and WS downloads — nothing is deleted from disk.
+//   * MUSIC.ARC (1.8 GB WAV-BGM archive): the engine has no WAV-BGM backend;
+//     BGM plays from M86 modules via /m86 + m86-map.json.
+//   * EFFECT.ARC: engine fallback lookup only; the page never registers it.
+//   * loose top-level *.WAV: legacy EFFECT.ARC-style extracts; SE plays from
+//     SFX/ via /sfx.
+//   * EXEs/INIs/REG/DLLs: build-time cursor extraction and original-game
+//     codecs; the wasm port reads none of them.
+//   * MUSIC.TXT: track list for humans.
+const UNSERVED_TOP_LEVEL = new Set([
+  'music.arc', 'effect.arc', 'music.txt',
+  'ai5win.exe', 'ai5eng.exe', 'ai5eng_voice.exe',
+  'ai5win.ini', 'ai5eng.ini', 'classic.reg',
+  'libogg-0.dll', 'libvorbis-0.dll', 'libvorbisfile-3.dll',
+]);
+function isUnservedFile(name) {
   if (name.includes('/')) return false;
   const lower = name.toLowerCase();
-  return lower === 'music.arc' || lower.endsWith('.wav');
+  return lower.endsWith('.wav') || UNSERVED_TOP_LEVEL.has(lower);
 }
 
 async function dirStats(dirPath) {
@@ -277,7 +372,7 @@ wss.on('connection', (ws) => {
     const dirs = [];
     for (const entry of entries) {
       if (entry.isFile()) {
-        if (isLegacyMusicFile(entry.name)) continue; // not served anymore
+        if (isUnservedFile(entry.name)) continue; // not served anymore
         const s = await stat(join(GAMES_DIR, entry.name));
         files.push({ name: entry.name, size: s.size });
       } else if (entry.isDirectory()) {
@@ -292,8 +387,8 @@ wss.on('connection', (ws) => {
   // Resolves when the file has been fully sent, errored, or aborted.
   function streamFile(name) {
     return new Promise((resolvePromise) => {
-      if (isLegacyMusicFile(name)) {
-        sendJson({ type: 'error', name, message: 'legacy music files are no longer served (OPNA/M86 playback replaced them)' });
+      if (isUnservedFile(name)) {
+        sendJson({ type: 'error', name, message: 'this file is not served (not needed at runtime — see docs/client-file-report.md)' });
         return resolvePromise();
       }
       let filePath;

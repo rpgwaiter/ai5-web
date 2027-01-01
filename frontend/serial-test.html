@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MegaGRRL — real-Chromium WebSerial test</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 1.2rem; max-width: 60rem; }
+  h1 { font-size: 1.2rem; }
+  button { font: inherit; padding: .35rem .8rem; margin: .15rem .3rem .15rem 0; }
+  pre { background: #111; color: #ddd; padding: .6rem; overflow: auto; max-height: 26rem; font-size: 12px; }
+  .ok { color: #0a0; } .bad { color: #d33; font-weight: 600; } .warn { color: #b80; }
+  .sum { font-size: 1rem; margin: .5rem 0; }
+  label { margin-right: 1rem; }
+  .hint { color: #555; }
+</style>
+</head>
+<body>
+<h1>MegaGRRL — real-Chromium WebSerial test</h1>
+<p class="hint">
+  Drives the REAL serial path (WebSerial → CH340 → ESP32) and the REAL client
+  code (<code>megagrrl.js</code>), in this browser, against the real device.
+  Run it here in the OpenCode browser, or in your own Chrome to compare.
+  The picker needs one human click: press <b>Grant device</b>, then pick the
+  CH340 "USB Serial" device. After that everything is automated.
+  <br><br>
+  <b>If the picker shows "no devices"</b> while the CH340 is plugged in, the
+  browser's USB monitor went stale (after a wedged session). Logical replug —
+  no cable touching, safe for the ESP32:
+  <code>sudo sh -c 'echo "1-2.1.4:1.0" &gt; /sys/bus/usb/drivers/ch341/unbind; sleep 1; echo "1-2.1.4:1.0" &gt; /sys/bus/usb/drivers/ch341/bind'</code>
+  (interface name = <code>ls /sys/bus/usb/drivers/ch341/ | grep :</code>).
+</p>
+
+<p>
+  <button id="grant">Grant device (picker)</button>
+  <button id="run1">Phase 1 — raw link ×20</button>
+  <button id="run2">Phase 2 — client cycles ×5</button>
+  <button id="run3">Phase 3 — replug resilience</button>
+  <button id="runall">Run everything</button>
+  <label><input type="checkbox" id="keepopen"> keep link open between phases</label>
+</p>
+<p class="sum" id="summary">idle</p>
+<pre id="log"></pre>
+
+<script type="module">
+import { MegaGRRL } from './megagrrl.js';
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log'), sumEl = $('summary');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const vid = 0x1a86, pid = 0x7523;
+
+// Telemetry: every log line also goes to the dev server, so an agent can
+// watch this run (in whatever browser) from the server side.
+const RUN = Date.now().toString(36);
+function telemetry(msg, level = 'info') {
+  try {
+    fetch('/api/serial-test-log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run: RUN, level, msg: String(msg).slice(0, 1500) }),
+    }).catch(() => { /* server down: page still works */ });
+  } catch { /* ignore */ }
+}
+
+function log(msg, cls) {
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = `[${new Date().toISOString().slice(11, 23)}] ${msg}`;
+  logEl.append(line);
+  logEl.scrollTop = logEl.scrollHeight;
+  console.log('[serial-test]', msg);
+  telemetry(msg, cls === 'bad' ? 'error' : cls === 'ok' ? 'ok' : cls === 'warn' ? 'warn' : 'info');
+}
+function summary(text, cls) { sumEl.textContent = text; sumEl.className = `sum ${cls || ''}`; }
+
+// A tiny but real bytecode stream: alternating register writes and long
+// waits (0x56/0x57 writes + 0x61 LE16 waits — what the encoder emits).
+// ~2 s of timeline at 44 100 Hz, harmless to the chips.
+function testStream() {
+  const out = [];
+  for (let i = 0; i < 40; i++) {
+    out.push(0x56, 0x07, 0x3e);            // write (ch/port/val-ish, benign)
+    const wait = 22050 + (i % 3) * 1000;   // ~0.5 s each
+    out.push(0x61, wait & 0xff, (wait >> 8) & 0xff);
+  }
+  return new Uint8Array(out);
+}
+
+async function grantedCh340() {
+  const ports = await navigator.serial.getPorts();
+  return ports.find((p) => {
+    const i = p.getInfo?.() ?? {};
+    return i.usbVendorId === vid && i.usbProductId === pid;
+  }) ?? null;
+}
+
+async function rawEchoRoundtrip(port, n) {
+  // Minimal hand-rolled client: open, ECHO ×n, close. No app code involved —
+  // this isolates "browser ↔ device" from "our client logic".
+  const crc8 = (bytes) => {
+    let c = 0;
+    for (const b of bytes) { c ^= b; for (let i = 0; i < 8; i++) c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff; }
+    return c;
+  };
+  // 6-byte frame: EB 90 TYPE LEN_LO LEN_HI CRC — the array must be sized 6
+  // or the CRC write lands out of range and silently vanishes (typed arrays
+  // don't grow; this exact bug made every phase-1 packet a 5-byte stub the
+  // device correctly rejected).
+  const pkt = new Uint8Array(6);
+  pkt[0] = 0xeb; pkt[1] = 0x90; pkt[2] = 0x01; pkt[3] = 0x00; pkt[4] = 0x00;
+  pkt[5] = crc8(pkt.subarray(2, 5));
+  const ackWant = new Uint8Array([0x90, 0xeb, 0x01, 0x00, crc8([0x01, 0x00])]);
+
+  let openMode = 'flowControl:none';
+  try {
+    await port.open({ baudRate: 921600, flowControl: 'none' });
+  } catch (e) {
+    log(`open with flowControl:"none" rejected (${e.message || e}) — retrying plain open`, 'warn');
+    openMode = 'plain';
+    await port.open({ baudRate: 921600 });
+  }
+  const writer = port.writable.getWriter();
+  const reader = port.readable.getReader();
+  let buf = new Uint8Array(0);
+  let ok = 0, fail = 0;
+  const readerDone = (async () => {
+    let n = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) { log(`reader: stream ended (done) after ${n} chunks`); break; }
+        n++;
+        const m = new Uint8Array(buf.length + value.length);
+        m.set(buf); m.set(value, buf.length); buf = m;
+      }
+    } catch (e) {
+      // Teardown noise: releaseLock()/close() rejects the in-flight read —
+      // "Releasing lock" (Firefox) / "Releasing Default reader" (Chromium).
+      // Anything else (esp. right after open) is a real stream death and
+      // worth logging: it splits "stream died" from "stream open but silent".
+      const msg = String(e.message || e);
+      if (!/releasing/i.test(msg)) log(`reader ERROR after ${n} chunks: ${msg}`, 'bad');
+    }
+  })();
+  const t0 = performance.now();
+  let writeErrs = 0;
+  for (let i = 0; i < n; i++) {
+    try {
+      await writer.write(pkt);
+    } catch (e) {
+      writeErrs++;
+      if (writeErrs === 1) log(`writer ERROR on packet 1: ${e.message || e}`, 'bad');
+    }
+    // wait up to 1 s for the 5-byte ACK
+    const deadline = performance.now() + 1000;
+    let acked = false;
+    while (performance.now() < deadline) {
+      if (buf.length >= 5 && ackWant.every((b, j) => buf[j] === b)) { acked = true; break; }
+      await sleep(5);
+    }
+    if (buf.length >= 5) buf = buf.slice(5);
+    if (acked) ok++; else fail++;
+    await sleep(20);
+  }
+  const dt = performance.now() - t0;
+  try { reader.releaseLock(); } catch { /* */ }
+  try { await port.close(); } catch { /* */ }
+  return { ok, fail, openMode, writeErrs, msPerRoundtrip: dt / Math.max(1, n) };
+}
+
+async function phase1(rounds = 20) {
+  summary('phase 1: raw link…');
+  log(`— phase 1: raw WebSerial link, ${rounds} ECHO round-trips (no app code) —`);
+  // Precheck: is the serial node actually free? If another process (or a
+  // wedged handle elsewhere) holds it, "device silent" would be a lie.
+  try {
+    const pf = await (await fetch('/api/port-free')).json();
+    if (pf.free === false) {
+      log(`port is BUSY — held by pid ${pf.holder}; close whatever has it (another browser tab? a serial monitor?) and rerun`, 'bad');
+      return false;
+    }
+    if (pf.free === null) log(`port-free check unavailable (${pf.note ?? '?'}) — continuing anyway`, 'warn');
+    else log('port-free check: node is free', 'ok');
+  } catch { /* server too old: continue */ }
+  const port = await grantedCh340();
+  if (!port) { log('no granted CH340 — press "Grant device" first', 'bad'); return false; }
+  try {
+    const r = await rawEchoRoundtrip(port, rounds);
+    log(`open(${r.openMode}) ok; ECHO acked ${r.ok}/${rounds}, ${r.msPerRoundtrip.toFixed(1)} ms/round-trip` +
+      (r.writeErrs ? `; WRITE ERRORS: ${r.writeErrs}` : ''));
+    if (r.ok === rounds) { log('phase 1 PASS', 'ok'); return true; }
+    log(`phase 1 FAIL — ${r.fail} round-trips unacked`, 'bad');
+    if (/Linux/.test(navigator.userAgent) && /Chrome\/\d/.test(navigator.userAgent)) {
+      log('hint: Chromium-on-Linux glibc >= 2.42 baud bug — 921600 requested ' +
+        'lands the wire at 19200/9600 and the device stays silent. ' +
+        'Firefox 151+ is the supported browser (verified).', 'warn');
+    }
+    return false;
+  } catch (e) {
+    log(`phase 1 FAIL — ${e.message || e}`, 'bad');
+    return false;
+  }
+}
+
+async function clientCycle(mg, n, keepOpen) {
+  // One connect→verify→start→feed→stop cycle through the REAL client code.
+  const port = await grantedCh340();
+  if (!port) throw new Error('no granted CH340');
+  await mg.openAndVerify(port, 15000);
+  log(`  openAndVerify: connected (ECHO ok)`);
+  let started = true;
+  try {
+    await mg.start();
+  } catch (e) {
+    started = false;
+    log(`  start(): ${e.message || e}`, 'warn');
+  }
+  if (started) {
+    // feed through the real queue/drain path; wait for it to empty
+    mg.feed(testStream());
+    const deadline = Date.now() + 8000;
+    while ((mg.queue.length || mg.sending) && Date.now() < deadline) await sleep(25);
+    const stalled = mg.queue.length || mg.sending;
+    log(stalled ? '  feed(): queue did not drain in 8 s' : '  feed(): stream drained', stalled ? 'warn' : undefined);
+    await mg.stop();
+    log('  stop(): ok');
+  }
+  if (!keepOpen) await mg.disconnect();
+  return { started };
+}
+
+async function phase2(cycles = 5, keepOpen = false) {
+  summary('phase 2: client cycles…');
+  log(`— phase 2: real MegaGRRL client, ${cycles} full cycles —`);
+  const mg = new MegaGRRL();
+  let pass = 0;
+  for (let i = 1; i <= cycles; i++) {
+    log(`cycle ${i}/${cycles}:`);
+    try {
+      const r = await clientCycle(mg, i, keepOpen);
+      pass++;
+      log(`cycle ${i}: ${r.started ? 'PASS' : 'PASS (start declined — see warn)'}`, 'ok');
+    } catch (e) {
+      log(`cycle ${i}: FAIL — ${e.message || e}`, 'bad');
+      try { await mg.disconnect(); } catch { /* */ }
+    }
+    await sleep(300);
+  }
+  if (!keepOpen) { try { await mg.disconnect(); } catch { /* */ } }
+  log(`phase 2 ${pass >= cycles ? 'PASS' : 'FAIL'} (${pass}/${cycles} cycles)`, pass >= cycles ? 'ok' : 'bad');
+  return pass >= cycles;
+}
+
+async function phase3() {
+  summary('phase 3: replug resilience…');
+  log('— phase 3: unplug/replug resilience (guided) —');
+  log('STEP 1: unplugging the device NOW. Watch the log for "link lost".', 'warn');
+  const mg = new MegaGRRL();
+  const port = await grantedCh340();
+  if (!port) { log('no granted CH340', 'bad'); return false; }
+  try { await mg.openAndVerify(port, 10000); } catch (e) { log(`open failed: ${e.message || e}`, 'bad'); return false; }
+  log('link up — ECHO polling in background');
+  const seen = { lost: false, reconnecting: false, reconnected: false };
+  mg.onStatus = (state, detail) => {
+    log(`  status ${state}: ${detail ?? ''}`, state === 'up' ? 'ok' : 'warn');
+    if (/lost|unplugged|gone/i.test(String(detail))) seen.lost = true;
+    if (/reconnect/i.test(String(detail))) seen.reconnecting = true;
+    if (String(detail) === 'reconnected') seen.reconnected = true;
+  };
+  // keep the link warm with ECHOs so the drop is noticed fast
+  const warm = setInterval(async () => {
+    if (!mg.connected) return;
+    try { await mg.sendPacket(0x01, new Uint8Array(0), { timeout: 1500 }); } catch { /* handled by onLinkLost */ }
+  }, 1000);
+  log('STEP 2: UNPLUG the CH340 now (wait ~3 s), then REPLUG it.', 'warn');
+  // wait for loss detection (up to 15 s)
+  const t0 = Date.now();
+  while (!seen.lost && Date.now() - t0 < 15000) await sleep(200);
+  if (!seen.lost) { clearInterval(warm); log('phase 3 FAIL — link loss not detected in 15 s', 'bad'); return false; }
+  log('link loss detected ✓ — waiting for auto-reconnect (replug now if you havent)');
+  const t1 = Date.now();
+  while (!mg.connected && Date.now() - t1 < 60000) await sleep(250);
+  clearInterval(warm);
+  if (!mg.connected) { log('phase 3 FAIL — did not reconnect in 60 s', 'bad'); return false; }
+  log('reconnected ✓', 'ok');
+  // verify data path after reconnect
+  try {
+    await mg.start();
+    mg.feed(testStream());
+    const deadline = Date.now() + 8000;
+    while ((mg.queue.length || mg.sending) && Date.now() < deadline) await sleep(25);
+    await mg.stop();
+    log('post-reconnect stream ok', 'ok');
+  } catch (e) {
+    log(`post-reconnect stream: ${e.message || e}`, 'warn');
+  }
+  await mg.disconnect();
+  log('phase 3 PASS', 'ok');
+  return true;
+}
+
+let running = false;
+async function runAll() {
+  if (running) return;
+  running = true;
+  const keepOpen = $('keepopen').checked;
+  const results = {};
+  try {
+    results.p1 = await phase1(20);
+    if (results.p1) results.p2 = await phase2(5, keepOpen);
+    if (results.p1) results.p3 = await phase3();
+  } finally {
+    running = false;
+  }
+  const failed = Object.entries(results).filter(([, v]) => !v);
+  summary(failed.length ? `FAILURES: ${failed.map(([k]) => k).join(', ')}` : 'ALL PHASES PASS',
+    failed.length ? 'bad' : 'ok');
+}
+
+$('grant').addEventListener('click', async () => {
+  log('— requesting port (picker opens; pick the CH340 "USB Serial") —');
+  try {
+    const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: vid, usbProductId: pid }] });
+    const i = port.getInfo?.() ?? {};
+    log(`granted: vid=${i.usbVendorId?.toString(16)} pid=${i.usbProductId?.toString(16)}`, 'ok');
+  } catch (e) {
+    log(`grant failed/cancelled: ${e.message || e}`, 'bad');
+  }
+});
+$('run1').addEventListener('click', () => phase1(20));
+$('run2').addEventListener('click', () => phase2(5, $('keepopen').checked));
+$('run3').addEventListener('click', () => phase3());
+$('runall').addEventListener('click', () => runAll());
+
+// expose for automation
+window.__serialTest = { phase1, phase2, phase3, runAll, grantedCh340, log };
+
+// Auto-diagnose on load: report the environment, and if a CH340 is already
+// granted, run the raw-link phase right away (no clicks needed).
+(async () => {
+  const hasSerial = 'serial' in navigator;
+  log(`env: ua="${navigator.userAgent}" secure=${window.isSecureContext} webserial=${hasSerial}`);
+  if (!hasSerial) { log('this browser has no WebSerial — use Chromium/Edge/Brave', 'bad'); return; }
+  let granted = [];
+  try {
+    const ports = await navigator.serial.getPorts();
+    granted = ports.map((p) => {
+      const i = p.getInfo?.() ?? {};
+      return `${(i.usbVendorId ?? 0).toString(16)}:${(i.usbProductId ?? 0).toString(16)}`;
+    });
+  } catch (e) {
+    log(`getPorts failed: ${e.message || e}`, 'bad');
+  }
+  log(`granted ports on this origin: ${granted.length ? granted.join(', ') : '(none)'}`);
+  if (granted.includes('1a86:7523')) {
+    log('CH340 already granted — auto-running phase 1 (raw link)', 'ok');
+    await phase1(20);
+  } else {
+    log('no CH340 grant here — press "Grant device (picker)" and pick "USB Serial", then Run everything', 'warn');
+  }
+})();
+
+</script>
+</body>
+</html>

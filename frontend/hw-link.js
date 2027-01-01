@@ -62,8 +62,15 @@ class HWLink {
     if (this.hw.connected) {
       await this.hw.disconnect();
       this.hw.onStatus = null;
+      this.owner = null; // disconnecting drops ownership too
       return 'disconnected';
     }
+    // A link that died under its owner (unplug, zombie teardown, failed
+    // auto-reconnect) leaves the owner set but useless — "already has the
+    // device" would be a lie and would brick the button. Stand the stale
+    // owner down silently; the panel's toggle stays checked, and its handler
+    // re-acquires right after this select completes.
+    if (this.owner && !this.hw.connected) this.owner = null;
     if (this.owner) throw new Error(`the ${this.label(this.owner)} panel already has the device`);
     this.hw.onStatus = null; // no owner yet; the button reports the result itself
     await this.hw.select();
@@ -94,6 +101,11 @@ class HWLink {
       throw e;
     }
     this.owner = owner;
+    // Confirm the clean start to the owner. Without this, a status emitted
+    // during start()'s INACTIVE wait ("select Live Stream on the device…")
+    // would linger on the panel even after the session came up — the link
+    // connects in selectDevice() now, before any owner exists to hear it.
+    this.hw.status('connected');
   }
 
   // Give up ownership: stop playback but KEEP the port open, so the device

@@ -4,12 +4,19 @@
 // CRC-8 implementation, so the client's framing, CRC, ACK handling and
 // stop-and-wait chunking are cross-checked end to end:
 //
-//   1. connect(): ECHO poll answers once the device is "up" (and survives a
+//   1. select(): ECHO poll answers once the device is "up" (and survives a
 //      dropped first ping, the booting-device case);
 //   2. start()/stop(): lifecycle packets ACK;
 //   3. feed(): bytecode streams as <=480-byte CMD packets, in order, whole;
 //   4. FULL status: the client backs off ~50 ms and resends the same packet;
-//   5. feed() while disconnected is a no-op (bytecode dropped, no throw).
+//   5. feed() while disconnected is a no-op (bytecode dropped, no throw);
+//   6. picker dismissed ("No port selected"): falls back to the already-
+//      granted port when one exists, friendly error when none does;
+//   7. device lost mid-stream ("The device has been lost."): write failures
+//      tear down and auto-reconnect instead of stranding the link;
+//   8. stale SerialPort handle (open() fails forever after a USB drop):
+//      heal via a fresh granted handle; else forget the dead grant and say
+//      "reload the page"; "already open" names the other tab instead.
 //
 // Run: node frontend/megagrrl.test.mjs
 //
@@ -58,11 +65,13 @@ function crc8(bytes) {
 // with 90 EB ACKs on the readable stream. `echoDrops` ignores that many ECHO
 // packets (booting device); `cmdStatuses` scripts the status of successive
 // CMD packets (default 0 = OK), letting the test inject FULL/CRC retries.
-export function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
+export function makeDevice({ echoDrops = 0, cmdStatuses = [], openFails = false } = {}) {
   const receivedCmds = [];
   const receivedTypes = []; // every frame's type, for packet-sequence checks
   let ackCtrl = null;
   let buf = new Uint8Array(0);
+  let lostState = null; // set by lose(): simulates "The device has been lost"
+  let forgetCalls = 0;
 
   function sendAck(type, status) {
     if (!ackCtrl) return;
@@ -71,6 +80,11 @@ export function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
   }
 
   function onBytes(chunk) {
+    if (lostState) { // every write fails, like a vanished USB device
+      const e = new Error(lostState.message ?? 'The device has been lost.');
+      e.name = lostState.name ?? 'NetworkError';
+      throw e;
+    }
     const merged = new Uint8Array(buf.length + chunk.length);
     merged.set(buf); merged.set(chunk, buf.length);
     buf = merged;
@@ -101,15 +115,40 @@ export function makeDevice({ echoDrops = 0, cmdStatuses = [] } = {}) {
   const port = {
     readable: new ReadableStream({ start(c) { ackCtrl = c; } }),
     writable: new WritableStream({ write(chunk) { onBytes(chunk); } }),
-    open: async () => {},
+    open: async () => {
+      if (openFails) { // a stale handle: open() fails forever, device is fine
+        const e = new Error('The device has been lost.');
+        e.name = 'NetworkError';
+        throw e;
+      }
+    },
     close: async () => { try { ackCtrl?.close(); } catch { /* already */ } },
     addEventListener: () => {},
+    forget: async () => { forgetCalls++; },
+    getInfo: () => ({ usbVendorId: 0x1a86, usbProductId: 0x7523 }),
   };
-  return { port, receivedCmds, receivedTypes };
+  // Simulate the USB device vanishing mid-session: from now on every write
+  // fails with the NetworkError Chrome uses for a lost device.
+  const lose = (message) => { lostState = { message }; };
+  return { port, receivedCmds, receivedTypes, lose, forgetCalls: () => forgetCalls };
 }
 
-export function installSerial(device) {
-  globalThis.navigator.serial = { requestPort: async () => device.port };
+// Installs a fake navigator.serial. `pickerError` (when set) makes
+// requestPort() reject with a NotFoundError carrying that message — the
+// "picker dismissed" path. `granted` is what getPorts() returns: the ports
+// this origin was already approved for (no picker, no gesture needed).
+export function installSerial(device, { pickerError = null, granted = null } = {}) {
+  globalThis.navigator.serial = {
+    requestPort: async () => {
+      if (pickerError) {
+        const e = new Error(pickerError);
+        e.name = 'NotFoundError';
+        throw e;
+      }
+      return device.port;
+    },
+    getPorts: async () => granted ?? (device ? [device.port] : []),
+  };
 }
 
 // ---- tests ----------------------------------------------------------------
@@ -118,8 +157,8 @@ async function testConnect() {
   const device = makeDevice();
   installSerial(device);
   const mg = new MegaGRRL();
-  await mg.connect();
-  check(mg.connected, 'connect(): ECHO poll answers, link up');
+  await mg.select();
+  check(mg.connected, 'select(): ECHO poll answers, link up');
   await mg.disconnect();
 }
 
@@ -129,8 +168,8 @@ async function testConnectBootDropsFirstPing() {
   const device = makeDevice({ echoDrops: 1 });
   installSerial(device);
   const mg = new MegaGRRL();
-  await mg.connect();
-  check(mg.connected, 'connect(): survives a dropped first ECHO ping');
+  await mg.select();
+  check(mg.connected, 'select(): survives a dropped first ECHO ping');
   await mg.disconnect();
 }
 
@@ -138,7 +177,7 @@ async function testLifecycle() {
   const device = makeDevice();
   installSerial(device);
   const mg = new MegaGRRL();
-  await mg.connect();
+  await mg.select();
   await mg.start();
   check(true, 'start(): START packet ACKed');
   await mg.disconnect();
@@ -149,7 +188,7 @@ async function testFeedChunksInOrder() {
   const device = makeDevice();
   installSerial(device);
   const mg = new MegaGRRL();
-  await mg.connect();
+  await mg.select();
   await mg.start();
   // 1200 bytes -> three CMD packets (480 + 480 + 240), stop-and-wait.
   const data = new Uint8Array(1200);
@@ -175,7 +214,7 @@ async function testFullBackoffResends() {
   const device = makeDevice({ cmdStatuses: [0x03, 0x00] }); // FULL then OK
   installSerial(device);
   const mg = new MegaGRRL();
-  await mg.connect();
+  await mg.select();
   await mg.start();
   mg.feed(new Uint8Array([0x56, 0x07, 0x3e, 0x61, 0x10, 0x00]));
   const ok = await waitFor(() => device.receivedCmds.length === 2, 'FULL: chunk resent');
@@ -197,6 +236,99 @@ async function testFeedWhileDisconnectedIsNoop() {
   check(device.receivedCmds.length === 0, 'feed() while disconnected drops bytecode');
 }
 
+async function testPickerDismissedFallsBackToGrantedPort() {
+  // The picker closed without handing us a port ("No port selected") even
+  // though the user meant to select — the real-world complaint. With a
+  // granted CH340 on file, select() must reconnect through it (no picker,
+  // no gesture) instead of reporting failure.
+  const device = makeDevice();
+  installSerial(device, { pickerError: 'No port selected by the user', granted: [device.port] });
+  const mg = new MegaGRRL();
+  await mg.select();
+  check(mg.connected, 'select(): picker dismissed + granted port -> reconnects without the picker');
+  await mg.disconnect();
+}
+
+async function testPickerDismissedNoGrantedPort() {
+  // Picker dismissed and nothing granted: the friendly "click Select
+  // device…" guidance must survive (no silent half-connect).
+  const device = makeDevice();
+  installSerial(device, { pickerError: 'No port selected by the user', granted: [] });
+  const mg = new MegaGRRL();
+  let err = null;
+  try { await mg.select(); } catch (e) { err = e; }
+  check(err && /device picker dismissed/.test(err.message),
+    'select(): picker dismissed + no granted port -> friendly error');
+  check(!mg.connected, 'select(): picker dismissed + no granted port -> stays down');
+}
+
+async function testDeviceLostMidStreamTriggersRecovery() {
+  // The USB device vanishes mid-playback: Chrome errors the writer with
+  // NetworkError "The device has been lost.". The client must tear the link
+  // down and auto-reconnect — NOT just flip `connected` and strand the port
+  // (the bug that left the raw Chrome error stuck on the panel, the button
+  // bricked, and recovery skipped because onLinkLost saw "already down").
+  const device = makeDevice();
+  installSerial(device);
+  const mg = new MegaGRRL();
+  const statuses = [];
+  mg.onStatus = (state, detail) => statuses.push([state, detail]);
+  await mg.select();
+  check(mg.connected, 'device-lost: link up before the drop');
+  device.lose(); // the USB device vanishes under the writer
+  mg.feed(new Uint8Array([0x56, 0x07, 0x3e]));
+  const ok = await waitFor(() => !mg.connected && mg.recovering,
+    'device-lost: teardown + auto-reconnect', 3000);
+  check(ok, 'device-lost: write failure tears down and starts auto-reconnect');
+  check(statuses.some(([s, d]) => s === 'down' && /device has been lost/i.test(String(d))),
+    'device-lost: panel told what happened (Chrome\'s own wording)');
+  mg.stopRecovery(); // don't leave the 60 s reconnect loop running
+  await mg.disconnect();
+}
+
+async function testStaleHandleHealsViaFreshGrantedPort() {
+  // Chrome handed out a SerialPort handle that went stale when the USB
+  // device dropped: open() on it fails forever even though the device itself
+  // is fine. select() must heal via a fresh granted handle, not give up.
+  const zombie = makeDevice({ openFails: true });
+  const fresh = makeDevice();
+  installSerial(zombie, { granted: [zombie.port, fresh.port] });
+  const mg = new MegaGRRL();
+  await mg.select();
+  check(mg.connected, 'stale handle: heals via a fresh granted handle and connects');
+  check(mg.port === fresh.port, 'stale handle: the live handle is the one in use');
+  check(zombie.forgetCalls() === 0, 'stale handle: healed via fresh handle — grant kept');
+  await mg.disconnect();
+}
+
+async function testStaleHandleNoFreshForgetsAndSaysReload() {
+  // Zombie handle and no fresh one on file: drop the dead grant (so the
+  // next select starts clean) and say exactly what to do — reload.
+  const zombie = makeDevice({ openFails: true });
+  installSerial(zombie, { granted: [zombie.port] });
+  const mg = new MegaGRRL();
+  let err = null;
+  try { await mg.select(); } catch (e) { err = e; }
+  check(err && /reload the page/i.test(err.message),
+    'stale handle + no fresh handle -> explicit reload-the-page guidance');
+  check(zombie.forgetCalls() === 1, 'stale handle + no fresh handle -> dead grant forgotten');
+  check(!mg.connected, 'stale handle + no fresh handle -> stays down');
+}
+
+async function testAlreadyOpenGivesTabGuidance() {
+  // "Already open" is a DIFFERENT tab/window legitimately holding the
+  // device: name it, and do NOT forget the grant (the other tab needs it).
+  const busy = makeDevice();
+  busy.port.open = async () => { throw new Error('The port is already open.'); };
+  installSerial(busy, { granted: [busy.port] });
+  const mg = new MegaGRRL();
+  let err = null;
+  try { await mg.select(); } catch (e) { err = e; }
+  check(err && /other tab/i.test(err.message),
+    'already-open -> guidance names the other tab/window');
+  check(busy.forgetCalls() === 0, 'already-open -> grant NOT forgotten');
+}
+
 async function main() {
   await testConnect();
   await testConnectBootDropsFirstPing();
@@ -204,6 +336,12 @@ async function main() {
   await testFeedChunksInOrder();
   await testFullBackoffResends();
   await testFeedWhileDisconnectedIsNoop();
+  await testPickerDismissedFallsBackToGrantedPort();
+  await testPickerDismissedNoGrantedPort();
+  await testDeviceLostMidStreamTriggersRecovery();
+  await testStaleHandleHealsViaFreshGrantedPort();
+  await testStaleHandleNoFreshForgetsAndSaysReload();
+  await testAlreadyOpenGivesTabGuidance();
   if (failures) {
     console.error(`\n${failures} failure(s)`);
     process.exit(1);

@@ -145,3 +145,11 @@ class HWLink {
 }
 
 export const hwLink = new HWLink();
+
+// Debug hook for the passthrough tempo investigation (see megagrrl.js
+// FEED_STATS_ON): set `window.__mgFeedStats = true` before Play to arm a
+// per-packet delivery trace, then call `window.__mgFeed()` any time for a
+// snapshot (delivered bytes/s, FULL/RTT counters, host-queue depth, recent
+// samples). A rate sagging below R with `pendingBytes` draining is the
+// data-gated slow-playback signature.
+if (typeof window !== 'undefined') window.__mgFeed = () => hwLink.hw.feedStats();

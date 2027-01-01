@@ -213,6 +213,63 @@ async function testFeedChunksInOrder() {
   await mg.disconnect();
 }
 
+async function testFeedTelemetry() {
+  // Debug telemetry for the passthrough slow-playback investigation: delivered
+  // byte count + FULL/error/RTT counters are always kept; the per-packet sample
+  // trace records only while window.__mgFeedStats is set. feedStats() exposes
+  // both, and start() (a new session) resets them.
+  const device = makeDevice();
+  installSerial(device);
+  globalThis.window = { __mgFeedStats: true }; // arm the sample trace
+  try {
+    const mg = new MegaGRRL();
+    await mg.select();
+    await mg.start();
+    mg.feed(new Uint8Array(1200)); // -> three CMD packets (480 + 480 + 240)
+    const ok = await waitFor(() => device.receivedCmds.length === 3, 'telemetry: three CMD packets');
+    check(ok, 'telemetry: three CMD packets delivered');
+    if (ok) {
+      const s = mg.feedStats();
+      check(s.deliveredBytes === 1200, `telemetry: deliveredBytes = 1200 (got ${s.deliveredBytes})`);
+      check(s.fulls === 0 && s.errRetries === 0, 'telemetry: no FULL/error retries on a clean stream');
+      check(s.avgRateBps > 0, `telemetry: avgRateBps > 0 (got ${s.avgRateBps})`);
+      check(s.sampleCount === 3, `telemetry: one sample per packet (got ${s.sampleCount})`);
+      const bytes = s.recent.map((x) => x.bytes);
+      check(bytes.join(',') === '480,960,1200',
+        `telemetry: cumulative sample bytes 480/960/1200 (got ${bytes.join(',')})`);
+      check(s.avgAckRttMs >= 0 && s.maxAckRttMs >= 0 &&
+            Number.isFinite(s.avgAckRttMs) && Number.isFinite(s.maxAckRttMs),
+        'telemetry: ACK RTT counters sane');
+      await mg.start(); // new session
+      const s2 = mg.feedStats();
+      check(s2.deliveredBytes === 0 && s2.sampleCount === 0, 'telemetry: start() resets delivery stats');
+    }
+    await mg.disconnect();
+  } finally {
+    delete globalThis.window; // don't leak the flag into other tests
+  }
+}
+
+async function testFeedTelemetryCountsFullsAndGatesSamples() {
+  // A FULL reply bumps `fulls` but is NOT delivered (only OK ACKs count toward
+  // deliveredBytes); with the flag off, no samples are recorded at all.
+  const device = makeDevice({ cmdStatuses: [0x03, 0x00] }); // FULL then OK
+  installSerial(device);
+  const mg = new MegaGRRL(); // no window.__mgFeedStats -> trace off
+  await mg.select();
+  await mg.start();
+  mg.feed(new Uint8Array([0x56, 0x07, 0x3e, 0x61, 0x10, 0x00])); // 6 bytes
+  const ok = await waitFor(() => device.receivedCmds.length === 2, 'telemetry2: chunk resent after FULL');
+  check(ok, 'telemetry: FULL then OK resent');
+  if (ok) {
+    const s = mg.feedStats();
+    check(s.fulls === 1, `telemetry: fulls = 1 (got ${s.fulls})`);
+    check(s.deliveredBytes === 6, `telemetry: only the OK packet counts as delivered (got ${s.deliveredBytes})`);
+    check(s.sampleCount === 0, 'telemetry: no samples recorded while the flag is off');
+  }
+  await mg.disconnect();
+}
+
 async function testFullBackoffResends() {
   // First CMD answers FULL (device stream full); the client must resend the
   // same chunk and succeed on the second try.
@@ -479,6 +536,8 @@ async function main() {
   await testConnectBootDropsFirstPing();
   await testLifecycle();
   await testFeedChunksInOrder();
+  await testFeedTelemetry();
+  await testFeedTelemetryCountsFullsAndGatesSamples();
   await testFullBackoffResends();
   await testFullStormSurvives();
   await testNoAckRetriesStayBounded();

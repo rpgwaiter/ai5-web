@@ -74,6 +74,15 @@ const QUEUE_LIMIT = 1 << 20;  // 1 MiB of bytecode; overflow => link is dead
 // link is logged as hex. Helps tell "device never got my bytes" from "device
 // answered but I parsed it wrong" from "baud mismatch garbage".
 const TRACE = () => typeof window !== 'undefined' && window.__mgTrace === true;
+// Feed telemetry (debug aid): `window.__mgFeedStats = true` before Play arms a
+// per-packet delivery trace on the link; `window.__mgFeed()` (installed by
+// hw-link.js) returns a live snapshot. Root-causes the "passthrough plays 5-10%
+// slow" report: the device plays data-gated when its ring starves (the chip
+// holds its last state through a stall, so notes sustain longer and the tempo
+// drops while pitch stays correct). If that is what is heard, delivered bytes/s
+// must sit below the song's consumption rate R (~2727 B/s avg, 4053 peak over
+// the real tracks) and the host queue drains toward zero. See TODO.md "tempo".
+const FEED_STATS_ON = () => typeof window !== 'undefined' && window.__mgFeedStats === true;
 const hexs = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join(' ');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -121,6 +130,12 @@ export class MegaGRRL {
     this.heartbeat = null;     // zombie-link detector interval handle
     // Optional status callback: (state, detail) for the UI diag line.
     this.onStatus = null;
+    // Feed telemetry (debug aid; see FEED_STATS_ON). `bytes` counts CMD payload
+    // bytes the device has ACKed OK — actually delivered, not just queued.
+    // `t0` is the ms of the first delivered CMD byte of the session (reset by
+    // start()). `samples` is a per-packet {t,bytes,pending,fulls} trace, only
+    // recorded while window.__mgFeedStats is set; bounded, newest last.
+    this.deliveryStats = { t0: 0, bytes: 0, fulls: 0, errRetries: 0, rttSum: 0, rttN: 0, rttMax: 0, samples: [] };
   }
 
   // ---- link layer ---------------------------------------------------------
@@ -202,24 +217,77 @@ export class MegaGRRL {
     for (;;) {
       if (stale?.()) return null;
       const ackP = this.waitForAck(timeout); // arm BEFORE writing
+      const writeAt = performance.now();
       await this.writer.write(pkt);
       const ack = await ackP;
       if (!ack || ack.type !== type) { // no ACK / stale -> retry (error budget)
+        this.deliveryStats.errRetries++;
         if (++i >= tries) break;
         continue;
       }
       if (ack.status === ST.FULL) {
         // Device ring full: back off and resend the same packet. This is the
         // driver catching up, not a failure — keep the error budget intact.
+        this.deliveryStats.fulls++;
         if (++full >= FULL_TRIES) break;
         await sleep(50);
         continue;
       }
+      if (type === PKT.CMD) this._feedDelivered(payload.length, performance.now() - writeAt);
       return ack;
     }
     throw new Error(full >= FULL_TRIES
       ? `type 0x${type.toString(16)}: device ring full for ${Math.round((FULL_TRIES * 50) / 1000)}s — not draining`
       : `type 0x${type.toString(16)} failed after ${tries} tries`);
+  }
+
+  // ---- feed telemetry (debug aid; see FEED_STATS_ON) ----------------------
+  //
+  // Counters are always kept (a few adds per packet); the per-packet sample
+  // trace is only recorded while window.__mgFeedStats is set, so a production
+  // page pays ~nothing. feedStats() snapshots everything for the console.
+
+  _feedReset() {
+    this.deliveryStats = { t0: 0, bytes: 0, fulls: 0, errRetries: 0, rttSum: 0, rttN: 0, rttMax: 0, samples: [] };
+  }
+
+  // One CMD packet ACKed OK: it and its payload reached the device. `rttMs` is
+  // that successful write's latency. Records a sample when tracing is armed.
+  _feedDelivered(nBytes, rttMs) {
+    const f = this.deliveryStats;
+    const now = performance.now();
+    if (!f.t0) f.t0 = now;
+    f.bytes += nBytes;
+    f.rttSum += rttMs; f.rttN++;
+    if (rttMs > f.rttMax) f.rttMax = rttMs;
+    if (FEED_STATS_ON()) {
+      f.samples.push({ t: +((now - f.t0) / 1000).toFixed(3), bytes: f.bytes, pending: this.pendingBytes, fulls: f.fulls });
+      if (f.samples.length > 4000) f.samples.splice(0, 2000); // ~5 min of packets
+    }
+  }
+
+  // Snapshot for `window.__mgFeed()`. `avgRateBps` is the session-wide average
+  // delivered B/s; for the instantaneous rate take consecutive `recent`
+  // samples (Δbytes/Δt) and watch `pendingBytes`: a queue draining toward zero
+  // while the rate sags below R is the data-gated (slow) playback signature.
+  feedStats() {
+    const f = this.deliveryStats;
+    const el = f.t0 ? (performance.now() - f.t0) / 1000 : 0;
+    return {
+      elapsedSec: +el.toFixed(2),
+      deliveredBytes: f.bytes,
+      avgRateBps: el ? Math.round(f.bytes / el) : 0,
+      fulls: f.fulls,
+      errRetries: f.errRetries,
+      avgAckRttMs: f.rttN ? +(f.rttSum / f.rttN).toFixed(2) : 0,
+      maxAckRttMs: Math.round(f.rttMax),
+      pendingBytes: this.pendingBytes,
+      sampleCount: f.samples.length,
+      recent: f.samples.slice(-12),
+      // Full (bounded) per-packet trace, live by reference: consecutive entries
+      // give the windowed delivery rate (Δbytes/Δt) across the whole session.
+      samples: f.samples,
+    };
   }
 
   // ---- session ------------------------------------------------------------
@@ -559,6 +627,7 @@ export class MegaGRRL {
     // already on the wire can still land, and the device's ring reset drops
     // it if the driver hasn't consumed it yet.
     this.clearQueue();
+    this._feedReset(); // fresh session: new delivery stats
     const deadline = Date.now() + 60000;
     for (;;) {
       const a = await this.sendPacket(PKT.START);

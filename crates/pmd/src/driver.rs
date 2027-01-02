@@ -2445,6 +2445,10 @@ impl Driver {
             } else {
                 self.cmdload(0, true)
             };
+            if self.trace_events {
+                self.event_trace
+                    .push((self.fm_time, 9, 8, cmd & 0x3f, self.rhythm.len_cnt));
+            }
             return;
         }
     }

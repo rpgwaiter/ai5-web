@@ -18,6 +18,9 @@ result
 audio/
 # PC-98 YU-NO music rips (VGM) for OPNA emulator testing
 vgm/
+# Sound-effect review renders (copyrighted EFFECT.DAT/EFFECT.ARC audio),
+# hosted under frontend/ so the dev server serves them without a restart.
+frontend/sfx-review/
 # Programmatic-play screenshots (play example output)
 screenshots/
 

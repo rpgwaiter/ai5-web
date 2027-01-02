@@ -38,13 +38,14 @@ fn main() {
             5 => "END".to_string(),
             6 => format!("tie   flags={:#x} note={:#x}", *a, *b),
             7 => format!("tone  {}", *a),
+            8 => format!("DRUM  mask={:#04x} len={}", *a, *b),
             _ => format!("kind={kind} a={a} b={b}"),
         };
         writeln!(fw, "t={t:12.1} {name:4} {s}").unwrap();
     }
     let mut count = [0usize; 10];
     for (_, p, kind, _, _) in &d.event_trace {
-        if *kind == 2 || *kind == 3 {
+        if *kind == 2 || *kind == 3 || *kind == 8 {
             count[*p as usize] += 1;
         }
     }

@@ -266,6 +266,10 @@ pub fn drain_audio_events() -> String {
     MIXER.with(|slot| {
         let mut m = slot.borrow_mut();
         for e in events.iter() {
+            web_sys::console::log_1(
+                &format!("[se-debug-all] ch={} kind={:?} name={:?} gain={} ms={} stop={}",
+                    e.channel, e.kind, e.name, e.gain, e.ms, e.stop).into(),
+            );
             let ch = e.channel as u32;
             let is_voice = e.channel >= 4;
             // OPNA effect SE: a bare `seNN.wav` request whose id is in the
@@ -277,6 +281,9 @@ pub fn drain_audio_events() -> String {
                 && matches!(e.kind, ai5_core::audio::AudioEventKind::Play)
                 && se_effect_id(&e.name).map_or(false, |id| m.se_play_effect(ch, id).is_ok())
             {
+                web_sys::console::log_1(
+                    &format!("[se-debug] {:?} ch={} -> OPNA", e.name, ch).into(),
+                );
                 continue;
             }
             // Every other play reaches the page: BGM needs its module
@@ -284,6 +291,11 @@ pub fn drain_audio_events() -> String {
             // registered before the engine can decode them.
             let needs_page = matches!(e.kind, ai5_core::audio::AudioEventKind::Play);
             if needs_page {
+                if ch != 0 && !is_voice {
+                    web_sys::console::log_1(
+                        &format!("[se-debug] {:?} ch={} -> forwarded to page", e.name, ch).into(),
+                    );
+                }
                 if n_fwd > 0 {
                     forward.push(',');
                 }
@@ -298,6 +310,10 @@ pub fn drain_audio_events() -> String {
                     } else if let Err(_err) =
                         m.se_play(ch, &registered_file(&e.name).unwrap_or_default())
                     {
+                        web_sys::console::log_1(
+                            &format!("[se-debug] {:?} ch={} -> PCM/fallthrough (err)", e.name, ch)
+                                .into(),
+                        );
                         // Missing or undecodable clip: stay silent, like a
                         // failed fetch on the old Web Audio path (docs §7).
                     }

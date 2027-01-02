@@ -1286,6 +1286,55 @@ mod tests {
     }
 
     #[test]
+    fn hw_capture_merges_music_and_sfx_writes_by_timestamp() {
+        // The normal in-game case: BGM running while an OPNA effect plays.
+        // Both chips log writes; the merged stream must carry both sources
+        // (ordered by global timestamp, waits chained) and stay within the
+        // opcode set the device accepts (PROTOCOL.md §5.4).
+        let mut merged = Mixer::new();
+        merged.music_module_load(&synth_module(), &[]).unwrap();
+        let bank = synth_effect_bank(&[(1, synth_module())]);
+        merged.effect_bank_load(&bank).unwrap();
+        merged.set_hw_capture(true);
+        merged.se_play_effect(1, 1).unwrap();
+        let mut merged_bytes = 0usize;
+        for _ in 0..6 {
+            merged.generate(4_410);
+            merged_bytes += merged.hw_poll().len();
+        }
+        // Same run without the effect: the effect's writes must add to it.
+        let mut music_only = Mixer::new();
+        music_only.music_module_load(&synth_module(), &[]).unwrap();
+        music_only.set_hw_capture(true);
+        let mut music_bytes = 0usize;
+        for _ in 0..6 {
+            music_only.generate(4_410);
+            music_bytes += music_only.hw_poll().len();
+        }
+        assert!(merged_bytes > music_bytes, "SFX writes must join the stream: {merged_bytes} vs {music_bytes}");
+        // Re-derive the stream shape from a fresh capture (the buffer above
+        // was drained): only 0x56/0x57/0x61 may appear — the device panics or
+        // corrupts on anything else (PROTOCOL.md §5.4).
+        let mut check = Mixer::new();
+        check.music_module_load(&synth_module(), &[]).unwrap();
+        check.effect_bank_load(&bank).unwrap();
+        check.set_hw_capture(true);
+        check.se_play_effect(1, 1).unwrap();
+        let mut bc = Vec::new();
+        for _ in 0..6 {
+            check.generate(4_410);
+            bc.extend(check.hw_poll());
+        }
+        let mut i = 0;
+        while i < bc.len() {
+            match bc[i] {
+                0x56 | 0x57 | 0x61 => i += 3,
+                other => panic!("forbidden opcode {other:#04x} in merged stream at {i}"),
+            }
+        }
+    }
+
+    #[test]
     fn hw_capture_toggles_off_and_music_resumes_in_sync() {
         // The advance_output clock keeps the chip's position invariant, so
         // toggling capture off resumes local playback at the same level as

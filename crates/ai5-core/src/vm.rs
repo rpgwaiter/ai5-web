@@ -993,6 +993,13 @@ impl Vm {
                 if now >= deadline {
                     self.pending_wait = Some(target);
                     self.park(ParkReason::TimeBudget);
+                    // Debug visibility: record the wait's absolute target and
+                    // the clock it stalled at, so a stuck wait chain shows up
+                    // in the syscall trace instead of reading as a silent hang.
+                    self.trace.push(format!(
+                        "wait: park target={target} now={now} remain={}",
+                        target.wrapping_sub(now)
+                    ));
                     return park_err(ParkReason::TimeBudget);
                 }
             }

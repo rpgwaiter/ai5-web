@@ -41,6 +41,7 @@ done
 shopt -s nullglob
 m86=( "$SRC_HOOT"/*.M86 )
 [[ ${#m86[@]} -gt 0 ]] || { echo "missing (required): $SRC_HOOT/*.M86" >&2; fail=1; }
+[[ -f $SRC_HOOT/EFFECT.DAT ]] || { echo "missing (required): $SRC_HOOT/EFFECT.DAT (PC-98 OPNA SE bank)" >&2; fail=1; }
 for f in "${optional[@]}"; do
   [[ -f $f ]] || echo "warning: optional file absent, skipping: $f" >&2
 done
@@ -56,6 +57,7 @@ for f in "${required[@]}" "${optional[@]}"; do
 done
 cp -rp "$SRC_GAME/SFX" "$STAGE/$ROOT/game/"
 cp -p "${m86[@]}" "$SRC_HOOT/kit.bin" "$STAGE/$ROOT/hoot/"
+[[ -f $SRC_HOOT/EFFECT.DAT ]] && cp -p "$SRC_HOOT/EFFECT.DAT" "$STAGE/$ROOT/hoot/"
 
 cat > "$STAGE/$ROOT/README.txt" <<'EOF'
 YU-NO web game files — non-voice runtime set (Japanese + English variants).
@@ -73,6 +75,10 @@ Deployment
     *.M86 + kit.bin                  M86 music modules — the game's BGM
                                      (/m86 route). Without hoot/ the game
                                      plays silently.
+    EFFECT.DAT                       PC-98 OPNA sound-effect bank — 55 PLAY6
+                                     mini-modules, one per `seNN.wav` slot
+                                     (/effect.dat route). Without it SE is
+                                     silent (no PCM fallback is served).
 
 Deliberately excluded
   VOICE_A/B/C   voice clips (~700 MB, ~31k files) — opt-in via the page's

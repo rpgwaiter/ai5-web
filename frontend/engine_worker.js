@@ -78,6 +78,10 @@ import('/wasm/yuno_web.js').then(async (mod) => {
             case 'mixer_module_load':     return mod.mixer_module_load(args[0], args[1]);
             case 'mixer_music_stop':      return mod.mixer_music_stop();
             case 'mixer_se_play_name':    return mod.mixer_se_play_name(args[0], args[1]);
+            // PC-98 OPNA SE bank (EFFECT.DAT): loaded once at boot; `seNN.wav`
+            // SE requests then render through the chip in-engine (drain_audio_events).
+            case 'mixer_effect_bank_load': return mod.mixer_effect_bank_load(args[0]);
+            case 'mixer_se_play_effect':  return mod.mixer_se_play_effect(args[0], args[1]);
             case 'mixer_se_stop':         return mod.mixer_se_stop(args[0]);
             case 'mixer_voice_push':      return mod.mixer_voice_push(args[0], args[1], args[2]);
             case 'mixer_voice_play':      return mod.mixer_voice_play(args[0]);

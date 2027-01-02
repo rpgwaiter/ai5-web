@@ -448,7 +448,6 @@
         <div style="margin-top:4px;"><button id="hw-select" type="button" title="Pick the MegaGRRL's serial device (WebSerial picker) and verify it answers ECHO. Selection is separate from the checkbox: select once, then tick “music to MegaGRRL (serial)” to route game music. Click again to disconnect.">Select device…</button></div>
         <div id="hw-status" style="font-size:11px;color:#ffb86c;margin-top:4px;user-select:text;" title="MegaGRRL status / errors — selectable, copy freely"></div>
         <div id="audio-diag" style="font-size:11px;color:#aaa;margin-top:4px;user-select:text;"></div>
-        <div id="audio-engine-note">YM2608 emulation for music (VGM rips), in-engine SE/voice mixing; per-source gains above. MegaGRRL: routes music register writes to the device's real YM2608 over WebSerial (Chrome/Edge); SE/voice stay local; ADPCM drum samples cannot cross the wire, so M86 drums are silent on the device. The device is shared with the M86 player panel's toggle — the last one enabled owns it.</div>
       </details>
       <details class="panel" open>
         <summary>M86 player (OPNA test)</summary>

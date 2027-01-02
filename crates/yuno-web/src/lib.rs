@@ -132,6 +132,41 @@ fn effect_archive_entry(name: &str) -> Option<Vec<u8>> {
     arc.read_by_name(&entry, Compression::Raw).ok()
 }
 
+/// Load the PC-98 `EFFECT.DAT` OPNA sound-effect bank. Returns the number of
+/// effects parsed. The page fetches it once at boot (like the M86 music);
+/// after this, `seNN.wav` SE requests render through the OPNA chip instead of
+/// the PCM path.
+#[wasm_bindgen]
+pub fn mixer_effect_bank_load(data: &[u8]) -> Result<usize, String> {
+    MIXER.with(|m| m.borrow_mut().effect_bank_load(data))
+}
+
+/// Play PC-98 OPNA effect `id` on VM channel `ch` (see
+/// [`Mixer::se_play_effect`]).
+#[wasm_bindgen]
+pub fn mixer_se_play_effect(ch: u32, id: u32) -> Result<(), String> {
+    MIXER.with(|m| m.borrow_mut().se_play_effect(ch, id as u16))
+}
+
+/// Map an SE clip name to its `EFFECT.DAT` id. The PC-98 scripts request
+/// sound effects as bare `seNN.wav` (the Windows `EFFECT.ARC` stores the same
+/// slots as `SENN.WAV`); the OPNA bank indexes them by the numeric id, so
+/// `se07.wav` → 7. Returns `None` for any other shape (`sfx\...`, voice, …),
+/// which falls through to the PCM path.
+fn se_effect_id(name: &str) -> Option<u16> {
+    let base = name.replace('\\', "/");
+    let base = base.rsplit('/').next().unwrap_or(&base);
+    let stem = match base.rfind('.') {
+        Some(dot) => &base[..dot],
+        None => base,
+    };
+    let digits = stem.strip_prefix("se").or_else(|| stem.strip_prefix("SE"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
 #[wasm_bindgen]
 pub fn mixer_se_stop(ch: u32) {
     MIXER.with(|m| m.borrow_mut().se_stop(ch))
@@ -233,10 +268,20 @@ pub fn drain_audio_events() -> String {
         for e in events.iter() {
             let ch = e.channel as u32;
             let is_voice = e.channel >= 4;
-            let _ = is_voice;
-            // Every play reaches the page too: BGM needs its VGM fetched,
-            // voices their OGG decoded, and SFX clips their bytes registered
-            // before the engine can decode them.
+            // OPNA effect SE: a bare `seNN.wav` request whose id is in the
+            // loaded EFFECT.DAT bank renders through the chip in-engine, so
+            // it never reaches the page (no fetch, no PCM). Anything else
+            // (`sfx\` clips, ids the bank lacks) falls through to the page.
+            if !is_voice
+                && ch != 0
+                && matches!(e.kind, ai5_core::audio::AudioEventKind::Play)
+                && se_effect_id(&e.name).map_or(false, |id| m.se_play_effect(ch, id).is_ok())
+            {
+                continue;
+            }
+            // Every other play reaches the page: BGM needs its module
+            // fetched, voices their OGG decoded, and SFX clips their bytes
+            // registered before the engine can decode them.
             let needs_page = matches!(e.kind, ai5_core::audio::AudioEventKind::Play);
             if needs_page {
                 if n_fwd > 0 {
@@ -1323,7 +1368,7 @@ impl M86PlayerWasm {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, M86PlayerWasm, VgmPlayerWasm};
+    use super::{base64_encode, drain_audio_events, se_effect_id, M86PlayerWasm, VgmPlayerWasm, LAST_VM, MIXER};
 
     #[test]
     fn base64_encodes_known_vectors() {
@@ -1449,5 +1494,66 @@ mod tests {
         let out3 = p.generate(44_100);
         let peak3 = out3.iter().map(|s| s.abs()).max().unwrap_or(0);
         assert!(peak3 > 100, "local playback resumes after capture (peak {peak3})");
+    }
+
+    #[test]
+    fn se_effect_id_maps_script_names() {
+        // The PC-98 scripts request SE as bare `seNN.wav`; the OPNA bank
+        // indexes those by id. Anything else falls through to the PCM path.
+        assert_eq!(se_effect_id("se01.wav"), Some(1));
+        assert_eq!(se_effect_id("se66.wav"), Some(66));
+        assert_eq!(se_effect_id("SE07.WAV"), Some(7));
+        assert_eq!(se_effect_id("SFX\\se12.wav"), Some(12));
+        assert_eq!(se_effect_id("se100.wav"), Some(100));
+        // Not OPNA effect slots.
+        assert_eq!(se_effect_id("sfx\\SFX001.wav"), None);
+        assert_eq!(se_effect_id("VOICE_A\\0001.wav"), None);
+        assert_eq!(se_effect_id("seX.wav"), None);
+        assert_eq!(se_effect_id("se.wav"), None);
+        assert_eq!(se_effect_id("yuno_50.wav"), None);
+        assert_eq!(se_effect_id(""), None);
+    }
+
+    #[test]
+    fn drain_routes_se_names_through_the_opna_bank() {
+        use ai5_core::vm::{GameFiles, Vm};
+        use crate::mixer::testutil::{synth_effect_bank, synth_finite_module};
+
+        struct NoFiles;
+        impl GameFiles for NoFiles {
+            fn mes(&mut self, _name: &str) -> Option<Vec<u8>> { None }
+            fn data(&mut self, _name: &str) -> Option<Vec<u8>> { None }
+            fn cg(&mut self, _name: &str) -> Option<Vec<u8>> { None }
+            fn save(&mut self, _name: &str) -> Option<Vec<u8>> { None }
+        }
+
+        // Bank holding effect 7: a `se07.wav` request must be consumed
+        // in-engine (rendered through the chip), never forwarded to the page.
+        let bank = synth_effect_bank(&[(7, synth_finite_module())]);
+        MIXER.with(|m| m.borrow_mut().effect_bank_load(&bank).unwrap());
+
+        let mut vm = Vm::new(Box::new(NoFiles));
+        vm.audio.play(1, "se07.wav", false, 0);
+        LAST_VM.with(|s| *s.borrow_mut() = Some(vm));
+        let forwarded = drain_audio_events();
+        assert_eq!(forwarded, "[]", "OPNA effect SE must not reach the page: {forwarded}");
+        assert!(MIXER.with(|m| m.borrow().sfx_active()), "effect slot is playing");
+        // It renders: audio comes out of the mixer.
+        let mut peak = 0i32;
+        for _ in 0..10 {
+            let out = MIXER.with(|m| m.borrow_mut().generate(4410));
+            peak = peak.max(out.iter().map(|&s| s.abs() as i32).max().unwrap_or(0));
+        }
+        assert!(peak > 200, "OPNA effect must carry signal: {peak}");
+
+        // Ids the bank lacks (`se08`) and `sfx\` clip names fall through to
+        // the page (fetch + PCM there), as JSON.
+        let mut vm = Vm::new(Box::new(NoFiles));
+        vm.audio.play(1, "se08.wav", false, 0);
+        vm.audio.play(1, "sfx\\SFX001.wav", false, 0);
+        LAST_VM.with(|s| *s.borrow_mut() = Some(vm));
+        let forwarded = drain_audio_events();
+        assert!(forwarded.contains("se08.wav"), "unknown id forwards: {forwarded}");
+        assert!(forwarded.contains("SFX001.wav"), "sfx clip forwards: {forwarded}");
     }
 }

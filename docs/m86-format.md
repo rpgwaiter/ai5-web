@@ -232,6 +232,58 @@ exactly. Note this gate order differs from `lfo_calc`, whose delay/speed gates
 are the Search-rip-verified check-then-decrement form (with `speed_cnt` reloaded
 to `speed-1`); the two were pinned independently and must not be "unified".
 
+## EFFECT.DAT: the PC-98 sound-effect modules
+
+The PC-98 release ships its sound effects as `EFFECT.DAT` (found inside the
+`yuno_j` resource volume on disk J; the volume directory is the encrypted
+20-byte-record layout documented in `tools/` notes — ROR8 rolling-key XOR from
+seed `0x55`). The file is **not** a PCM bank: every entry is a complete
+PLAY6/"ELF" mini-module in the exact format above, interpreted by the same
+driver code path as the music (the engine loads it with the script's
+`(load "effect.dat" …)` and the `Not entry effect:%04Xh` error in `ai5x.exe`
+is the directory lookup failing).
+
+```text
+u16   count (=55)
+count × (id u16, offset u16)   directory; ids 1..0x42, gapped (55 present)
+each entry at offset:
+  u16   len            = offset of the "ELF " trailer (= entry size − 5)
+  10×u16 part pointers (FM1-6, SSG1-3, RHY; the usual 0xffff = absent)
+  10×u16 loop pointers (0xffff = no loop)
+  u8    bar, u8 flags
+  u16   copy of partptr[0]   (the music modules carry partptr[0] here too;
+                              docs/m86-format.md's "zero" field is this copy)
+  tone table + part streams at 0x2e …
+  "ELF " u8 at len   (version byte 0x20, same as the music modules)
+```
+
+Every one of the 55 entries parses with `pmd::Header::parse` and renders
+through the music driver unchanged (`examples/sfx_validate`): a single FM part
+carries the effect, the remaining parts are `74`/`93` stubs that end
+immediately. The part pointers are stacked one byte apart (FM1 → `74`, FM2 →
+the real stream), so FM1 ends at once and FM2 plays the effect. Entry bodies
+are tiny (85–957 bytes of blob); a few use SSG (E003/E017/E024/E038/E043/
+E046/E066), the rest are FM-only.
+
+Consequences:
+
+- The effects need no new player — `pmd::Driver` + `opna::Opna` already render
+  them exactly as the PC-98 hardware would, drum kit not required (no rhythm
+  parts).
+- `EFFECT.DAT` is a game asset: it is packaged like the music (served from the
+  game-files store), never committed.
+- The Windows release's `EFFECT.ARC` (`SE01.WAV`…`SE66.WAV`, 22.05 kHz PCM) is
+  a **different** effect set — the 2000 re-release re-synthesised the SFX. The
+  script SE names (`seNN.wav`) map to the PC-98 effect ids numerically
+  (`seNN.wav` → entry `NN`); waveform comparison confirms the two sets are not
+  the same audio, so the numeric map is a slot correspondence, not a
+  byte-identical port. The mapping is nonetheless complete in practice: the
+  Windows scripts request exactly 51 ids (`examples/se_names` over MES.ARC),
+  `EFFECT.ARC` contains exactly those 51 files, and none of the PC-98
+  directory's gaps (ids 29, 44, 45, 52–59) is ever requested — every SE the
+  game plays has an OPNA effect. (Ids the bank somehow lacks still fall
+  through to the PCM path, which stays silent in the web port.)
+
 ## Provenance and licensing
 
 Format facts were derived empirically from the YU-NO module set (Hoot archive,

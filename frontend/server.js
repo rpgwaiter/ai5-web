@@ -175,6 +175,15 @@ app.get('/m86/:file', (req, res) => {
   if (hit) return res.sendFile(hit);
   res.status(404).end();
 });
+
+// The PC-98 OPNA sound-effect bank (EFFECT.DAT: 55 PLAY6 mini-modules, one per
+// `seNN.wav` slot). Lives beside the M86 music in the hoot store; the page
+// loads it once at boot so `seNN.wav` SE requests render through the chip.
+app.get('/effect.dat', (req, res) => {
+  const p = join(M86_ROOT, 'EFFECT.DAT');
+  if (!existsSync(p)) return res.status(404).end();
+  res.type('application/octet-stream').sendFile(p);
+});
 // VGM calibration rips are no longer served: production BGM is M86-only and
 // nothing in the frontend fetches /vgm. Re-add a static route here if the
 // calibration tooling ever needs them over HTTP again.

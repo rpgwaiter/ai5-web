@@ -117,6 +117,86 @@ impl PcmSource {
     }
 }
 
+/// Parsed `EFFECT.DAT`: the PC-98 release's OPNA sound-effect bank. Every
+/// entry is a complete PLAY6/"ELF" mini-module (see docs/m86-format.md §
+/// "EFFECT.DAT"), rendered through the same `pmd` driver + `opna` chip as the
+/// music. The directory is `u16 count` + `count × (id u16, offset u16)`; each
+/// entry starts with `u16 len` (the offset of its `ELF ` trailer, = size − 5).
+pub struct EffectBank {
+    /// effect id → module bytes (the entry inclusive of the trailer).
+    modules: HashMap<u16, Vec<u8>>,
+}
+
+impl EffectBank {
+    /// Parse an `EFFECT.DAT` image. Returns the bank, or an error naming the
+    /// first malformed entry (a bad directory offset or missing trailer).
+    pub fn parse(data: &[u8]) -> Result<EffectBank, String> {
+        if data.len() < 4 {
+            return Err("EFFECT.DAT too small".into());
+        }
+        let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+        let dir_end = 2 + count * 4;
+        if dir_end > data.len() {
+            return Err("EFFECT.DAT directory beyond EOF".into());
+        }
+        let mut modules = HashMap::with_capacity(count);
+        for i in 0..count {
+            let id = u16::from_le_bytes([data[2 + i * 4], data[3 + i * 4]]);
+            let off = u16::from_le_bytes([data[4 + i * 4], data[5 + i * 4]]) as usize;
+            if off + 2 > data.len() {
+                return Err(format!("effect {id}: offset beyond EOF"));
+            }
+            let len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+            // The module is the entry plus its 5-byte "ELF \0" trailer.
+            if off + len + 5 > data.len() {
+                return Err(format!("effect {id}: entry beyond EOF"));
+            }
+            if &data[off + len..off + len + 3] != b"ELF" {
+                return Err(format!("effect {id}: no ELF trailer"));
+            }
+            modules.insert(id, data[off..off + len + 5].to_vec());
+        }
+        Ok(EffectBank { modules })
+    }
+
+    pub fn get(&self, id: u16) -> Option<&[u8]> {
+        self.modules.get(&id).map(|v| v.as_slice())
+    }
+
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+}
+
+/// One playing OPNA sound effect: a `pmd` driver plus its own chip, advanced
+/// sample-accurately inside [`Mixer::generate`] exactly like the music module.
+/// Real-time advancement (rather than one-shot PCM render) is what puts the
+/// effect's register writes on the hardware-capture timeline with correct
+/// timestamps, so MegaGRRL hears the effect interleaved with the BGM.
+struct SfxSlot {
+    driver: pmd::Driver,
+    chip: opna::Opna,
+    /// VM channel this effect occupies (so a new effect / stop on the same
+    /// channel replaces it, mirroring the PCM SE behaviour).
+    ch: u32,
+    /// `hw chip gen_nat − sfx chip gen_nat` at effect start. Added to captured
+    /// write timestamps to place them on the global capture timeline (the two
+    /// chips advance at the same rate, so the offset is constant).
+    delta: u64,
+    /// Frames left to let the chip's release envelope ring after the driver
+    /// reports stopped. The driver stops at the part's key-on command, but the
+    /// chip keeps decaying; dropping the slot instantly would cut the tail with
+    /// a click. `u32::MAX` = not started yet.
+    tail: u32,
+}
+
+/// Release-tail grace after a driver stops (~0.25 s at the mix rate).
+const SFX_TAIL_FRAMES: u32 = MIX_RATE / 4;
+
 pub struct Mixer {
     music: Option<VgmPlayer>,
     /// Chip owned by the mixer for module-only playback (no VGM loaded).
@@ -125,6 +205,10 @@ pub struct Mixer {
     module: Option<pmd::Driver>,
     se: HashMap<u32, PcmSource>,
     voice: HashMap<String, PcmSource>,
+    /// Parsed `EFFECT.DAT` OPNA sound-effect bank (id → module bytes).
+    effects: Option<EffectBank>,
+    /// Playing OPNA sound effects (usually one — the VM only uses CH_SE0).
+    sfx: Vec<SfxSlot>,
     gains: [f32; GAIN_GROUPS],
     /// Per-rip loudness calibration (RMS ratio vs the known-good recording,
     /// clamped); see `vgm_calibrate`. 1.0 = uncalibrated.
@@ -165,6 +249,8 @@ impl Default for Mixer {
             module: None,
             se: HashMap::new(),
             voice: HashMap::new(),
+            effects: None,
+            sfx: Vec::new(),
             gains: [1.0, 1.0, 1.0],
             music_gain: 1.0,
             music_fade: None,
@@ -381,6 +467,61 @@ impl Mixer {
         if let Some(src) = self.se.get_mut(&ch) {
             src.playing = false;
         }
+        // An OPNA effect on this channel stops with it (C `channel_stop`).
+        self.sfx.retain(|s| s.ch != ch);
+    }
+
+    /// Load the PC-98 `EFFECT.DAT` OPNA sound-effect bank. Returns the number
+    /// of effects parsed. Idempotent — a second load replaces the bank (and
+    /// any playing effects, whose module bytes came from the old bank).
+    pub fn effect_bank_load(&mut self, data: &[u8]) -> Result<usize, String> {
+        let bank = EffectBank::parse(data)?;
+        let n = bank.len();
+        self.effects = Some(bank);
+        self.sfx.clear();
+        Ok(n)
+    }
+
+    /// Play PC-98 effect `id` (an `EFFECT.DAT` directory id) on VM channel
+    /// `ch`, rendered live through the `pmd` driver + a dedicated `opna` chip.
+    /// Errors when the bank is unloaded or has no such effect, so the caller
+    /// can fall back to the PCM path.
+    pub fn se_play_effect(&mut self, ch: u32, id: u16) -> Result<(), String> {
+        let module = self
+            .effects
+            .as_ref()
+            .and_then(|b| b.get(id))
+            .ok_or_else(|| format!("no OPNA effect {id}"))?
+            .to_vec();
+        let driver = pmd::Driver::load(&module)?;
+        let mut chip = opna::Opna::new();
+        // Log this chip's writes for hardware capture; drop anything stale.
+        chip.set_trace_writes(true);
+        chip.take_write_log();
+        // Timestamp offset onto the global capture timeline: the hw chip's
+        // position now minus this fresh chip's (0). The two advance at the
+        // same rate, so writes captured later line up with the BGM stream.
+        let hw_nat = self
+            .hw_chip_mut()
+            .map(|c| c.position().1)
+            .unwrap_or(0);
+        // Replace any effect already running on this channel (PCM SE above
+        // also just takes over its channel).
+        self.sfx.retain(|s| s.ch != ch);
+        self.sfx.push(SfxSlot {
+            driver,
+            chip,
+            ch,
+            delta: hw_nat,
+            tail: u32::MAX,
+        });
+        Ok(())
+    }
+
+    /// True while at least one OPNA sound effect is still rendering (used by
+    /// the harness/tests; the page does not poll it during normal play).
+    pub fn sfx_active(&self) -> bool {
+        !self.sfx.is_empty()
     }
 
     /// Store a decoded voice clip (the page decodes the fan-pack OGG; there
@@ -393,6 +534,11 @@ impl Mixer {
     }
 
     pub fn voice_play(&mut self, name: &str) {
+        // C plays voices on a shared SDL_mixer channel (`Mix_PlayChannel`,
+        // audio_sdl_mixer.c:111), so a new clip replaces whatever was
+        // playing there — spamming through dialogue never overlaps lines.
+        // The sources here are keyed by name, so stop them all first.
+        self.voice_stop_all();
         if let Some(src) = self.voice.get_mut(name) {
             src.reset();
         }
@@ -533,16 +679,64 @@ impl Mixer {
         } else {
             0
         };
-        // Hardware passthrough: encode whatever the chip logged this block
-        // and hand it to the page. Runs after the music section so the
-        // writes above are already in the log.
-        if self.hw_capture {
-            if let Some(chip) = self.hw_chip_mut() {
-                let log = chip.take_write_log();
-                if !log.is_empty() {
-                    self.hw_pending.extend(hw_encode(&log, self.hw_base, &mut self.hw_last));
+        // OPNA sound effects: each playing effect is a pmd driver + its own
+        // chip, advanced sample-accurately here exactly like the music module
+        // so its register writes land on the capture timeline. Locally the
+        // chip renders into `sfx`; under passthrough the clock still advances
+        // (writes are captured, the device synthesizes). Finished slots are
+        // dropped only after their writes are captured below.
+        let mut sfx = vec![0i16; frames * 2];
+        let mut sfx_finished: Vec<usize> = Vec::new();
+        for (idx, slot) in self.sfx.iter_mut().enumerate() {
+            let mut done = 0usize;
+            while done < frames {
+                let next = slot.driver.samples_until_next_tick(MIX_RATE) as usize;
+                let chunk = next.min(frames - done).max(1);
+                slot.driver.render(&mut slot.chip, chunk as u32, MIX_RATE);
+                if self.hw_capture {
+                    slot.chip.advance_output(chunk as u32, MIX_RATE);
+                } else {
+                    slot.chip.generate(&mut sfx[done * 2..(done + chunk) * 2], chunk as u32);
+                }
+                done += chunk;
+            }
+            if slot.driver.stopped() {
+                // Let the chip's release envelope ring out before dropping the
+                // slot (cutting it instantly would click). The driver no longer
+                // ticks, but the chip still renders/advances above.
+                if slot.tail == u32::MAX {
+                    slot.tail = SFX_TAIL_FRAMES;
+                }
+                slot.tail = slot.tail.saturating_sub(frames as u32);
+                if slot.tail == 0 {
+                    sfx_finished.push(idx);
                 }
             }
+        }
+        // Hardware passthrough: encode whatever the chips logged this block
+        // and hand it to the page. Music and effect writes are merged by
+        // timestamp into one stream — the device consumes a single sequential
+        // bytecode timeline, so out-of-order writes would collapse the waits.
+        // Runs over the finished slots too, so their last writes are captured.
+        if self.hw_capture {
+            let mut all_logs: Vec<(u64, u32, u8)> = Vec::new();
+            if let Some(chip) = self.hw_chip_mut() {
+                all_logs.extend(chip.take_write_log());
+            }
+            for slot in self.sfx.iter_mut() {
+                for (t, a, d) in slot.chip.take_write_log() {
+                    all_logs.push((t.saturating_add(slot.delta), a, d));
+                }
+            }
+            if !all_logs.is_empty() {
+                all_logs.sort_by_key(|e| e.0);
+                self.hw_pending
+                    .extend(hw_encode(&all_logs, self.hw_base, &mut self.hw_last));
+            }
+        }
+        // Drop finished effects back-to-front so indices stay valid.
+        for idx in sfx_finished.into_iter().rev() {
+            self.sfx.remove(idx);
         }
         if let Some(f) = self.music_fade {
             self.music_fade_elapsed += 1;
@@ -591,8 +785,11 @@ impl Mixer {
                 (0.0, 0.0)
             };
             let s = se_acc[f] * gs + voice_acc[f] * gv;
-            out[f * 2] = (soft_clip(ml + s) * 32767.0) as i16;
-            out[f * 2 + 1] = (soft_clip(mr + s) * 32767.0) as i16;
+            // OPNA effect audio (stereo chip output) joins at the SE gain.
+            let sl = sfx[f * 2] as f32 / 32768.0 * gs;
+            let sr = sfx[f * 2 + 1] as f32 / 32768.0 * gs;
+            out[f * 2] = (soft_clip(ml + s + sl) * 32767.0) as i16;
+            out[f * 2 + 1] = (soft_clip(mr + s + sr) * 32767.0) as i16;
         }
         out
     }
@@ -749,8 +946,78 @@ pub fn resample(pcm: &[i16], from: u32, to: u32) -> Vec<i16> {
     out
 }
 
+/// Shared test fixtures: used by the mixer tests below and by the SE-routing
+/// test in `lib.rs` (which needs a valid `EFFECT.DAT` image).
+#[cfg(test)]
+pub(crate) mod testutil {
+    /// Minimal one-note looping M86 module (same recipe as the pmd driver's
+    /// own test fixture): tone 0, note C, loops forever.
+    pub(crate) fn synth_module() -> Vec<u8> {
+        let mut d = vec![0u8; 0x100];
+        for i in 1..10 {
+            d[2 + 2 * i..4 + 2 * i].copy_from_slice(&0xffffu16.to_le_bytes());
+        }
+        d[0x2e..0x32].copy_from_slice(&[0x04; 4]); // DT
+        d[0x32..0x36].copy_from_slice(&[0x10; 4]); // TL
+        d[0x36..0x3a].copy_from_slice(&[0x1f; 4]); // KS/AR
+        d[0x3a..0x3e].copy_from_slice(&[0x00; 4]); // AM/DR
+        d[0x3e..0x42].copy_from_slice(&[0x00; 4]); // SR
+        d[0x42..0x46].copy_from_slice(&[0x0f; 4]); // SL/RR
+        d[0x46] = 0x30; // FB/ALG
+        d[0x60] = 0x71; // tone command
+        d[0x61] = 0x00; // tone 0
+        d[0x62] = 0x0c; // note: C
+        d[0x63] = 0x40; // length 64 ticks
+        d[0x64] = 0x74; // end -> loop_ptr
+        let magic = 0xf0usize;
+        d[0..2].copy_from_slice(&(magic as u16).to_le_bytes());
+        d[2..4].copy_from_slice(&0x60u16.to_le_bytes()); // FM1
+        d[0x16..0x18].copy_from_slice(&0x62u16.to_le_bytes()); // loop -> note
+        d[0x2a] = 0x40;
+        d[magic..magic + 4].copy_from_slice(b"ELF ");
+        d
+    }
+
+    /// A finite one-note module: like [`synth_module`] but every loop pointer
+    /// is 0xffff, so the part ends after its single note (and the absent parts
+    /// end at their injected end-of-stream command) and the driver reports
+    /// `stopped` — the SFX-cleanup path. Real EFFECT.DAT entries likewise set
+    /// all loop pointers to 0xffff.
+    pub(crate) fn synth_finite_module() -> Vec<u8> {
+        let mut d = synth_module();
+        for i in 0x16..0x2a {
+            d[i] = 0xff;
+        }
+        d
+    }
+
+    /// Build an `EFFECT.DAT` image: `u16 count` + `count × (id u16, off u16)`
+    /// directory followed by the module entries back to back.
+    pub(crate) fn synth_effect_bank(modules: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let count = modules.len();
+        let dir_end = 2 + count * 4;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        let mut cur = dir_end;
+        let mut offs = Vec::with_capacity(count);
+        for (_, m) in modules {
+            offs.push(cur);
+            cur += m.len();
+        }
+        for (i, (id, _)) in modules.iter().enumerate() {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(offs[i] as u16).to_le_bytes());
+        }
+        for (_, m) in modules {
+            out.extend_from_slice(m);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testutil::{synth_effect_bank, synth_finite_module, synth_module};
     use super::*;
 
     fn wav16(pcm: &[i16], rate: u32) -> Vec<u8> {
@@ -816,6 +1083,25 @@ mod tests {
         m.set_voice_enabled(true);
         let on = m.generate(4);
         assert!(on[0].abs() > 7000);
+    }
+
+    #[test]
+    fn voice_play_replaces_the_previous_line() {
+        // C plays voices on one SDL_mixer channel: a new clip replaces
+        // whatever was playing (audio_sdl_mixer.c:111). Spamming through
+        // dialogue must never overlap two lines — the second start cuts the
+        // first, even mid-clip.
+        let mut m = Mixer::new();
+        m.set_voice_enabled(true);
+        m.voice_push("VOICE_A\\0001.wav", &[16384; 16], 44100);
+        m.voice_push("VOICE_A\\0002.wav", &[16384; 16], 44100);
+        m.voice_play("VOICE_A\\0001.wav");
+        m.generate(4); // first line is audible on its own
+        m.voice_play("VOICE_A\\0002.wav"); // second line interrupts it
+        let out = m.generate(4);
+        // Only the second clip sounds: one 16384 sample at unity gain, not
+        // the doubled level two overlapping lines would sum to.
+        assert!(out[0].abs() > 7000 && out[0].abs() < 25000, "{}", out[0]);
     }
 
     #[test]
@@ -905,34 +1191,6 @@ mod tests {
     }
 
     // ---- MegaGRRL hardware passthrough ------------------------------------
-
-    /// Minimal one-note looping M86 module (same recipe as the pmd driver's
-    /// own test fixture): tone 0, note C, loops forever.
-    fn synth_module() -> Vec<u8> {
-        let mut d = vec![0u8; 0x100];
-        for i in 1..10 {
-            d[2 + 2 * i..4 + 2 * i].copy_from_slice(&0xffffu16.to_le_bytes());
-        }
-        d[0x2e..0x32].copy_from_slice(&[0x04; 4]); // DT
-        d[0x32..0x36].copy_from_slice(&[0x10; 4]); // TL
-        d[0x36..0x3a].copy_from_slice(&[0x1f; 4]); // KS/AR
-        d[0x3a..0x3e].copy_from_slice(&[0x00; 4]); // AM/DR
-        d[0x3e..0x42].copy_from_slice(&[0x00; 4]); // SR
-        d[0x42..0x46].copy_from_slice(&[0x0f; 4]); // SL/RR
-        d[0x46] = 0x30; // FB/ALG
-        d[0x60] = 0x71; // tone command
-        d[0x61] = 0x00; // tone 0
-        d[0x62] = 0x0c; // note: C
-        d[0x63] = 0x40; // length 64 ticks
-        d[0x64] = 0x74; // end -> loop_ptr
-        let magic = 0xf0usize;
-        d[0..2].copy_from_slice(&(magic as u16).to_le_bytes());
-        d[2..4].copy_from_slice(&0x60u16.to_le_bytes()); // FM1
-        d[0x16..0x18].copy_from_slice(&0x62u16.to_le_bytes()); // loop -> note
-        d[0x2a] = 0x40;
-        d[magic..magic + 4].copy_from_slice(b"ELF ");
-        d
-    }
 
     #[test]
     fn hw_encode_maps_ports_and_scales_timebase() {
@@ -1093,5 +1351,97 @@ mod tests {
         assert_eq!(bc[0], 0x56);
         // The first VGM command is 0x56 0xa4 0x3f (latch block/fnum).
         assert_eq!(&bc[0..3], &[0x56, 0xa4, 0x3f]);
+    }
+
+    // ---- OPNA sound effects (EFFECT.DAT) -----------------------------------
+
+    #[test]
+    fn effect_bank_parses_directory() {
+        let data = synth_effect_bank(&[(7, synth_finite_module()), (42, synth_finite_module())]);
+        let bank = EffectBank::parse(&data).unwrap();
+        assert_eq!(bank.len(), 2);
+        assert!(bank.get(7).is_some());
+        assert!(bank.get(42).is_some());
+        assert!(bank.get(99).is_none());
+        // The stored module is the entry plus its "ELF \0" trailer.
+        let m7 = bank.get(7).unwrap();
+        assert_eq!(&m7[m7.len() - 5..], &[0x45, 0x4c, 0x46, 0x20, 0x00]);
+    }
+
+    #[test]
+    fn effect_bank_rejects_bad_data() {
+        assert!(EffectBank::parse(&[]).is_err());
+        assert!(EffectBank::parse(&[1, 0]).is_err()); // count=1, no directory
+        // A valid directory whose entry lacks the ELF trailer.
+        let bad = synth_effect_bank(&[(1, vec![0u8; 16])]);
+        assert!(EffectBank::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn opna_sfx_renders_audio() {
+        let mut m = Mixer::new();
+        let bank = synth_effect_bank(&[(1, synth_module())]); // loops forever
+        assert_eq!(m.effect_bank_load(&bank).unwrap(), 1);
+        m.se_play_effect(1, 1).unwrap();
+        let mut peak = 0i32;
+        for _ in 0..5 {
+            let out = m.generate(4410); // 100 ms blocks (driver interleaving)
+            peak = peak.max(out.iter().map(|&s| s.abs() as i32).max().unwrap_or(0));
+        }
+        assert!(peak > 200, "OPNA SFX must carry signal: {peak}");
+        assert!(m.sfx_active(), "looping effect stays active");
+    }
+
+    #[test]
+    fn opna_sfx_finite_stops_and_frees_slot() {
+        let mut m = Mixer::new();
+        let bank = synth_effect_bank(&[(1, synth_finite_module())]);
+        m.effect_bank_load(&bank).unwrap();
+        m.se_play_effect(1, 1).unwrap();
+        assert!(m.sfx_active());
+        let mut saw_audio = false;
+        for _ in 0..40 {
+            let out = m.generate(4410);
+            if out.iter().any(|&s| s.abs() > 200) {
+                saw_audio = true;
+            }
+            if !m.sfx_active() {
+                break;
+            }
+        }
+        assert!(saw_audio, "finite SFX must produce sound");
+        assert!(!m.sfx_active(), "finite SFX slot is freed when the driver stops");
+    }
+
+    #[test]
+    fn opna_sfx_captures_writes_under_hw_capture() {
+        let mut m = Mixer::new();
+        let bank = synth_effect_bank(&[(1, synth_module())]);
+        m.effect_bank_load(&bank).unwrap();
+        m.set_hw_capture(true);
+        m.se_play_effect(1, 1).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            m.generate(4410);
+            got.extend(m.hw_poll());
+        }
+        assert!(!got.is_empty(), "SFX register writes must reach hw_poll");
+        assert!(
+            got.iter().any(|&b| b == 0x56 || b == 0x57),
+            "captured SFX stream must contain chip-write opcodes"
+        );
+    }
+
+    #[test]
+    fn se_play_effect_replaces_same_channel() {
+        let mut m = Mixer::new();
+        let bank = synth_effect_bank(&[(1, synth_module()), (2, synth_module())]);
+        m.effect_bank_load(&bank).unwrap();
+        m.se_play_effect(1, 1).unwrap();
+        m.se_play_effect(1, 2).unwrap(); // same channel replaces
+        assert!(m.sfx_active());
+        // Only one effect on channel 1.
+        let out = m.generate(4410);
+        assert!(out.iter().any(|&s| s != 0));
     }
 }

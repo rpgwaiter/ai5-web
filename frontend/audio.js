@@ -173,6 +173,28 @@ export class AudioPlayer {
 
   // ---- SE: register SFX bytes, then let the engine play them ----
 
+  // The PC-98 OPNA sound-effect bank (EFFECT.DAT): 55 PLAY6 mini-modules, one
+  // per `seNN.wav` slot. Loaded once at boot; after this the engine renders SE
+  // requests through the YM2608 chip (docs/m86-format.md §EFFECT.DAT) instead
+  // of the PCM path, which the web port does not serve. Failure is non-fatal:
+  // SE simply stays silent, as before.
+  async loadEffectBank() {
+    if (this.effectBankLoaded) return;
+    try {
+      const res = await fetch('/effect.dat');
+      if (!res.ok) {
+        console.warn(`[audio] effect.dat fetch ${res.status}; SE silent`);
+        return;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const n = await this.callEngine('mixer_effect_bank_load', [bytes]);
+      this.effectBankLoaded = true;
+      console.log(`[audio] OPNA effect bank loaded (${n} effects)`);
+    } catch (err) {
+      console.warn(`[audio] effect bank load failed: ${err}`);
+    }
+  }
+
   async playSe(ch, name) {
     if (!/^sfx[\\/]/i.test(name)) return; // SE##.WAV: EFFECT.ARC, in-engine
     if (this.sfxReady.has(name)) return;  // engine already decoded and played

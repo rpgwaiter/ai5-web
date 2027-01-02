@@ -431,8 +431,15 @@ impl Driver {
             fm3_slot_keyon: 0,
             fm3_alg: 0,
             adpcm_c1: 0x02,
-            part_playing_bit: 0x07ff,
-            part_loop_bit: 0x07ff,
+            // Part bits: FM1-6 = 0-5, SSG1-3 = 6-8, RHYTHM = 9 (0x3ff). The
+            // C reference also has ADPCM-melody / FM_EX parts, but this
+            // dialect hardcodes their pointers to 0xffff (docs/m86-format.md),
+            // so their bits must not be in the mask — an orphaned bit never
+            // clears and `stopped` (part_playing_bit == 0) would never fire for
+            // a finite module. Nonexistent parts here auto-end on the first
+            // tick (cmdload injects 0x74 at end-of-stream) and clear their bit.
+            part_playing_bit: 0x03ff,
+            part_loop_bit: 0x03ff,
             loop_dec: 0,
             loop_cnt: 0,
             stopped: false,

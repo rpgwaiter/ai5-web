@@ -808,6 +808,9 @@ async function runTitleScript() {
       }
     }
     await callEngine('set_yuno_english', [english]);
+    // Load the PC-98 OPNA SE bank before the title script runs (SE can fire
+    // during the intro). Non-fatal: SE stays silent if it is absent.
+    await audioPlayer.loadEffectBank();
     gameStatus.textContent = `Running ${variant.label} title script… (in the engine worker — the page stays responsive)`;
     logInput('starting title script run (START.MES) in the engine worker');
     // Stream the intro in chunked runs (streaming.js): each chunk renders one

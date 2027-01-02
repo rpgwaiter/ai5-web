@@ -18,7 +18,7 @@
 { pkgs, url ? "https://files.based.radio/Mine/yuno-game-files.zip" }:
 
 let
-  hash = "sha256-ETuoPCUBt0RVOfkL9dIFKW/C+0WHb4BdNufyzpewB0U=";
+  hash = "sha256-SbvS4p374gpV614LKjF8/+50OkW45+mYli4X7hlwkC8=";
 in
 pkgs.runCommand "yuno-game-files" {
   src = pkgs.fetchurl { inherit url hash; };

@@ -895,7 +895,8 @@ impl Vm {
              var32: [{}]\n\
              var4 (set flags): [{}]\n\
              flags: 0x{:04x}  menu_box: ({}, {}, {})\n\
-             text cols: ({}, {})",
+             text cols: ({}, {})\n\
+             gfx: screen={} DST_SURFACE={} hidden={} pal_nonzero={}/256 surf_nonzero={}",
             self.ip.code, self.ip.ptr,
             self.mem.mes_name(),
             self.steps, self.clock_ms,
@@ -914,6 +915,16 @@ impl Vm {
             self.mem.get16(SYSVAR16_OFF as i64 + 136 * 2).unwrap_or(0),
             self.mem.get16(SYSVAR16_OFF as i64 + 137 * 2).unwrap_or(0),
             self.sv16(sys16::TEXT_START_X), self.sv16(sys16::TEXT_END_X),
+            self.graphics.screen,
+            self.sv16(sys16::DST_SURFACE),
+            self.graphics.hidden,
+            self.graphics.palette.iter().filter(|c| c[0] != 0 || c[1] != 0 || c[2] != 0).count(),
+            self.graphics
+                .surfaces
+                .iter()
+                .map(|s| s.pixels.iter().filter(|&&p| p != 0).count().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
         );
         if !self.text_draw_log.is_empty() {
             s.push_str("\ntext draws (recent):");

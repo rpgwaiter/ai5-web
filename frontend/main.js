@@ -700,16 +700,30 @@ const VARIANTS = {
   en: { label: 'English', mes: 'zMES.ARC', data: 'zDATA.ARC', bg: 'zBG.ARC' },
 };
 
+// Tombstoned (deleted) save slots, upper-case. Loaded from IndexedDB at boot
+// and after every delete so the boot registration and the needed-files set can
+// skip them; a deleted slot must not be resurrected from the server's copy.
+let deletedSaves = new Set();
+async function loadDeletedSaves() {
+  deletedSaves = new Set(await saveStore.deletedNames());
+  return deletedSaves;
+}
+
 // The files the page actually plans to use for the selected variant: its
 // three archives plus the first save slot. The downloader's "Download all"
 // fetches only this set — legacy music files are gone from the server and
-// voice clips stay opt-in via their own button.
+// voice clips stay opt-in via their own button. Slots the player deleted are
+// tombstoned (saves.js) and stay out of the set so they are not re-fetched.
 function neededGameFiles() {
   const variant = VARIANTS[variantSelect ? variantSelect.value : 'jp'] || VARIANTS.jp;
-  return [variant.mes, variant.data, variant.bg, 'FLAG00'];
+  return [variant.mes, variant.data, variant.bg, 'FLAG00'].filter(
+    (n) => !deletedSaves.has(n.toUpperCase()),
+  );
 }
 downloader.setNeeded(neededGameFiles());
 variantSelect?.addEventListener('change', () => downloader.setNeeded(neededGameFiles()));
+// Tombstones load async; re-apply the needed set once they are known.
+loadDeletedSaves().then(() => downloader.setNeeded(neededGameFiles()));
 
 // Register a cached file with the engine. `cacheName` is the file as stored
 // in IndexedDB; `engineName` is the logical name the engine reads under
@@ -752,16 +766,21 @@ async function runTitleScript() {
     // FLAG00 (save data) is optional. When present, the title screen shows
     // the full menu (resume/erase/copy/rename) over the sunset backdrop;
     // without it the game boots "fresh" (reduced menu). A missing save warns.
-    try {
-      await registerCachedFile('FLAG00');
-    } catch {
-      downloader.log('FLAG00 not cached — booting without save data');
+    // A deleted (tombstoned) slot is treated as missing, not resurrected.
+    await loadDeletedSaves();
+    if (!deletedSaves.has('FLAG00')) {
+      try {
+        await registerCachedFile('FLAG00');
+      } catch {
+        downloader.log('FLAG00 not cached — booting without save data');
+      }
     }
     // The other save slots work the same way: C opens FLAG%02u on demand
     // from the game directory, which the browser cannot, so register
     // whatever the player has cached. Slots never downloaded are skipped.
     for (let slot = 1; slot < 100; slot++) {
       const name = `FLAG${String(slot).padStart(2, '0')}`;
+      if (deletedSaves.has(name)) continue;
       const buffer = await downloader.getFile(name);
       if (buffer) {
         await callEngine('register_file', [name, new Uint8Array(buffer)], [buffer]);
@@ -1054,12 +1073,15 @@ const saveDlAllBtn = document.getElementById('save-dl-all-btn');
 const saveClearBtn = document.getElementById('save-clear-btn');
 
 // Save slots the engine can see, unioned with the browser's saved copies.
+// Tombstoned (deleted) slots are excluded so a deleted save stays gone from
+// the list even while the server still ships it.
 async function saveSlotNames() {
   const engine = JSON.parse(await callEngine('list_saves'));
   const browser = await saveStore.list();
+  const deleted = await loadDeletedSaves();
   const names = new Set();
-  for (const n of engine) names.add(n.toUpperCase());
-  for (const e of browser) names.add(e.name.toUpperCase());
+  for (const n of engine) if (!deleted.has(n.toUpperCase())) names.add(n.toUpperCase());
+  for (const e of browser) if (!deleted.has(e.name.toUpperCase())) names.add(e.name.toUpperCase());
   return [...names].sort();
 }
 
@@ -1130,10 +1152,13 @@ async function downloadAllSaves() {
 }
 
 // Delete from every browser store: the save database, the game-file cache
-// (shipped saves live there), and the engine's overlay and registry.
+// (shipped saves live there), and the engine's overlay and registry. A
+// tombstone is recorded so the server-shipped copy is not re-fetched.
 async function deleteSave(name) {
   await saveStore.remove(name);
   await downloader.deleteFile(name);
+  await loadDeletedSaves();
+  downloader.setNeeded(neededGameFiles());
   await refreshSaves();
 }
 

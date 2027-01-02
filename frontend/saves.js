@@ -18,10 +18,17 @@ export function base64ToBytes(b64) {
 
 function openDb() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open('yuno-saves', 1);
+    // v2 adds the 'deleted' tombstone store: a save the player deleted must
+    // stay deleted even though the server still ships the slot (FLAG00 is a
+    // "needed" game file and would otherwise be re-fetched and resurrected).
+    const req = indexedDB.open('yuno-saves', 2);
     req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains('saves')) {
-        req.result.createObjectStore('saves', { keyPath: 'name' });
+      const db = req.result;
+      if (!db.objectStoreNames.contains('saves')) {
+        db.createObjectStore('saves', { keyPath: 'name' });
+      }
+      if (!db.objectStoreNames.contains('deleted')) {
+        db.createObjectStore('deleted');
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -38,7 +45,8 @@ export class SaveStore {
   }
 
   // Persist one save file and re-register it with the engine. The timestamp
-  // feeds the save manager's "last saved" column.
+  // feeds the save manager's "last saved" column. A fresh write clears any
+  // deletion tombstone so the slot comes back.
   async persist(name, bytes) {
     const db = await openDb();
     await new Promise((resolve, reject) => {
@@ -47,6 +55,7 @@ export class SaveStore {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    await this.clearDeleted(name);
     db.close();
     await this.callEngine('register_file', [name, bytes]);
     console.log(`[saves] persisted ${name} (${bytes.length} bytes)`);
@@ -98,7 +107,8 @@ export class SaveStore {
   }
 
   // Delete one browser save: the IndexedDB entry plus the engine-side
-  // overlay and registry copy, so the game sees the slot as missing.
+  // overlay and registry copy, so the game sees the slot as missing. Records
+  // a tombstone so the server-shipped copy is not re-fetched and resurrected.
   async remove(name) {
     const db = await openDb();
     await new Promise((resolve, reject) => {
@@ -108,8 +118,62 @@ export class SaveStore {
       tx.onerror = () => reject(tx.error);
     });
     db.close();
+    await this.markDeleted(name);
     await this.callEngine('forget_save', [name]);
     await this.callEngine('unregister_file', [name]);
+  }
+
+  // --- deletion tombstones -------------------------------------------------
+  // A deleted slot must stay deleted: FLAG00 is in the downloader's "needed"
+  // set, so without a tombstone the next boot re-fetches it from the server
+  // and the save comes back. `persist` clears the tombstone (a fresh save
+  // legitimately brings a slot back).
+
+  async markDeleted(name) {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('deleted', 'readwrite');
+      tx.objectStore('deleted').put(name.toUpperCase(), name.toUpperCase());
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }
+
+  async clearDeleted(name) {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('deleted', 'readwrite');
+      tx.objectStore('deleted').delete(name.toUpperCase());
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }
+
+  async isDeleted(name) {
+    const db = await openDb();
+    const hit = await new Promise((resolve, reject) => {
+      const tx = db.transaction('deleted', 'readonly');
+      const req = tx.objectStore('deleted').get(name.toUpperCase());
+      req.onsuccess = () => resolve(req.result !== undefined);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return hit;
+  }
+
+  // Every tombstoned slot name (upper-case), for the boot filter and the list.
+  async deletedNames() {
+    const db = await openDb();
+    const names = await new Promise((resolve, reject) => {
+      const tx = db.transaction('deleted', 'readonly');
+      const req = tx.objectStore('deleted').getAllKeys();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return names.map(String);
   }
 
   // Delete every browser save. Returns how many were removed.

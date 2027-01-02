@@ -31,3 +31,5 @@ screenshots/
 node_modules/
 
 **__pycache__
+
+go.sh
